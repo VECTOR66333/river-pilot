@@ -76,7 +76,7 @@ class ComposerModelPickerTest {
     }
 
     @Test
-    fun composerStartsSingleRowAndAnimatesToTwoRowsOnFocus() {
+    fun emptyComposerKeepsBothRowsAndModelSelectorAcrossFocusChanges() {
         var modelClicks = 0
         var attachClicks = 0
         compose.setContent {
@@ -109,24 +109,10 @@ class ComposerModelPickerTest {
             }
         }
 
-        // Unfocused with empty text: compact single-row pill with no model chip.
-        compose.onNodeWithTag("composer-model").assertDoesNotExist()
-        val collapsedComposer =
-            compose.onNodeWithTag("composer").assertIsDisplayed().getBoundsInRoot()
-        val collapsedAttach = compose.onNodeWithTag("attach").assertIsDisplayed().getBoundsInRoot()
-        val collapsedSend = compose.onNodeWithTag("send").assertIsDisplayed().getBoundsInRoot()
-        assertEquals(collapsedAttach.top.value, collapsedComposer.top.value, 1f)
-        assertEquals(collapsedSend.top.value, collapsedComposer.top.value, 1f)
-        assertTrue(
-            "Text sits beside attach when collapsed",
-            collapsedComposer.left >= collapsedAttach.right - 1.dp,
-        )
-        assertTrue(
-            "Text stays clear of send when collapsed",
-            collapsedComposer.right <= collapsedSend.left + 1.dp,
-        )
-
-        // Focusing expands into two rows and reveals the model selector pill.
+        val idle = compose.onNodeWithTag("composer").assertIsDisplayed().getBoundsInRoot()
+        val selector = compose.onNodeWithTag("composer-model").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(idle.bottom <= selector.top)
+        assertTrue(idle.bottom <= compose.onNodeWithTag("send").getBoundsInRoot().top)
         compose.onNodeWithTag("composer").performClick()
         compose.waitForIdle()
         val expandedComposer = compose.onNodeWithTag("composer").getBoundsInRoot()
@@ -161,13 +147,11 @@ class ComposerModelPickerTest {
         assertEquals(1, attachClicks)
         assertEquals(1, modelClicks)
 
-        // Clearing focus while empty collapses cleanly back to a single row.
+        assertEquals(selector, model)
         compose.onNodeWithTag("clear-focus").performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag("composer-model").assertDoesNotExist()
-        val recollapsedComposer = compose.onNodeWithTag("composer").getBoundsInRoot()
-        val recollapsedAttach = compose.onNodeWithTag("attach").getBoundsInRoot()
-        assertEquals(recollapsedAttach.top.value, recollapsedComposer.top.value, 1f)
+        assertEquals(idle, compose.onNodeWithTag("composer").getBoundsInRoot())
+        assertEquals(selector, compose.onNodeWithTag("composer-model").getBoundsInRoot())
     }
 
     @Test
@@ -390,7 +374,7 @@ class ComposerModelPickerTest {
         val width = mutableStateOf(320.dp)
         compose.setContent {
             RiverPilotTheme {
-                Box(Modifier.width(width.value)) {
+                Box(Modifier.width(width.value).height(80.dp)) {
                     ConversationComposer(
                         text = "",
                         onChange = {},
@@ -438,7 +422,7 @@ class ComposerModelPickerTest {
                         modelLabel = ComposerModelLabel("claude-opus-5"),
                         canChooseModel = true,
                         onChooseModel = {},
-                        keepExpanded = true,
+                        modelPickerOpen = true,
                     )
                 }
             }
@@ -467,12 +451,11 @@ class ComposerModelPickerTest {
     }
 
     @Test
-    fun shortViewportAnimatesSmoothlyThroughIntermediateFramesOnExpandAndCollapse() {
-        val keepExpanded = mutableStateOf(false)
-        compose.mainClock.autoAdvance = false
+    fun shortViewportRecoversBothRowsWithoutTyping() {
+        val height = mutableStateOf(180.dp)
         compose.setContent {
             RiverPilotTheme(dark = true) {
-                Box(Modifier.width(360.dp).height(180.dp)) {
+                Box(Modifier.width(360.dp).height(height.value)) {
                     ConversationComposer(
                         text = "",
                         onChange = {},
@@ -488,41 +471,18 @@ class ComposerModelPickerTest {
                         modelLabel = ComposerModelLabel("claude-opus-5"),
                         canChooseModel = true,
                         onChooseModel = {},
-                        keepExpanded = keepExpanded.value,
                     )
                 }
             }
         }
-        compose.mainClock.advanceTimeByFrame()
-        val collapsedTop = compose.onNodeWithTag("attach").getBoundsInRoot().top.value
-
-        keepExpanded.value = true
-        val expandSamples = mutableListOf<Float>()
-        repeat(15) {
-            compose.mainClock.advanceTimeBy(32L)
-            expandSamples.add(compose.onNodeWithTag("attach").getBoundsInRoot().top.value)
-        }
-        val expandedTop = expandSamples.last()
-        assertTrue(
-            "Attach moves down on expand ($collapsedTop -> $expandedTop)",
-            expandedTop > collapsedTop + 40f,
-        )
-        assertTrue(
-            "Expansion animates through intermediate frames: $expandSamples",
-            expandSamples.any { it > collapsedTop + 4f && it < expandedTop - 4f },
-        )
-
-        keepExpanded.value = false
-        val collapseSamples = mutableListOf<Float>()
-        repeat(15) {
-            compose.mainClock.advanceTimeBy(32L)
-            collapseSamples.add(compose.onNodeWithTag("attach").getBoundsInRoot().top.value)
-        }
-        val recollapsedTop = collapseSamples.last()
-        assertEquals(collapsedTop, recollapsedTop, 1f)
-        assertTrue(
-            "Collapse animates through intermediate frames: $collapseSamples",
-            collapseSamples.any { it > collapsedTop + 4f && it < expandedTop - 4f },
-        )
+        val selector = compose.onNodeWithTag("composer-model")
+        val initial = selector.assertIsDisplayed().getBoundsInRoot()
+        compose.runOnIdle { height.value = 80.dp }
+        selector.assertDoesNotExist()
+        val field = compose.onNodeWithTag("composer").getBoundsInRoot()
+        assertTrue(field.left >= compose.onNodeWithTag("attach").getBoundsInRoot().right)
+        assertTrue(field.right <= compose.onNodeWithTag("send").getBoundsInRoot().left)
+        compose.runOnIdle { height.value = 180.dp }
+        assertEquals(initial, selector.assertIsDisplayed().getBoundsInRoot())
     }
 }

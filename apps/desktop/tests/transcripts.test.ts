@@ -2226,6 +2226,36 @@ describe('transcript cache', () => {
     });
     expect(cache.get('peer-fork').items.map((entry) => entry.seq)).toEqual([10, 11, 12, 13]);
   });
+
+  it('rebuilds a peer fork when thread completion arrives without an items array', async () => {
+    const latest = [item(50, { threadId: 'peer-fork' }), item(51, { threadId: 'peer-fork' })];
+    const fetchPage = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page([], null, 'peer-fork'))
+      .mockResolvedValueOnce(page(latest, 50, 'peer-fork'));
+    const cache = createTranscriptCache(fetchPage, undefined, (id) => id === 'peer-fork');
+    const copyingPeer = {
+      id: 'peer-fork',
+      host: 'remote',
+      forkedFrom: { threadId: 'source', eventSeq: 51 },
+      setup: { state: 'preparing', detail: 'Copying history' },
+    } as Thread;
+    const readyPeer = {
+      id: 'peer-fork',
+      host: 'remote',
+      forkedFrom: { threadId: 'source', eventSeq: 51 },
+    } as Thread;
+
+    cache.apply({ kind: 'thread', threadId: 'peer-fork', thread: copyingPeer });
+    await cache.ensure('peer-fork');
+    expect(cache.get('peer-fork').items).toEqual([]);
+
+    // Peer tail completion emits a thread event without `items`.
+    cache.apply({ kind: 'thread', threadId: 'peer-fork', thread: readyPeer });
+    await vi.waitFor(() => expect(cache.get('peer-fork').items).toHaveLength(2));
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    expect(cache.get('peer-fork').before).toBe(50);
+  });
 });
 
 describe('transcript item merge', () => {

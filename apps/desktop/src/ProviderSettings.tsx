@@ -142,6 +142,19 @@ export function accountOf(provider: ProviderConfig): string {
   return provider.credential.startsWith('session:') ? provider.credential.slice(8) : '';
 }
 
+/** ChatGPT and the River Pilot plan each use one sign-in per computer. */
+export function singleAccountProvider(
+  preset: ProviderPreset,
+  providers: readonly ProviderConfig[],
+) {
+  const hosted = preset.billing?.product === 'river_pilot';
+  if (!preset.signIn || (!hosted && preset.signIn !== 'chatgpt')) return undefined;
+  const original = providers.find((provider) => accountOf(provider) === preset.signIn);
+  if (original || !hosted) return original;
+  // Older builds could add more accounts. The original may have been removed.
+  return providers.find((provider) => provider.preset === preset.id && accountOf(provider));
+}
+
 /** The wire APIs a group's providers speak, as one line: `Responses, Messages and Interactions`. */
 function apiList(group: readonly ProviderConfig[]): string {
   const labels = [...new Set(group.map((provider) => API_LABELS[provider.api] ?? provider.api))];

@@ -513,11 +513,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     fun composerModelPillOpensModelSheetUpdatesLabelAndDisablesOffline() {
         connect()
         val key = open(host.runningThread)
-        // Unfocused with an empty draft: collapsed single-row pill.
-        compose.onNodeWithTag("composer-model").assertDoesNotExist()
-        // Focusing the composer expands to two rows and reveals the inline model selector pill.
-        compose.onNodeWithTag("composer").performClick()
-        compose.waitForIdle()
+        // An empty draft can change model without summoning the keyboard.
         compose
             .onNodeWithTag("composer-model")
             .assertIsDisplayed()

@@ -444,8 +444,11 @@ export function ThreadChat({
   );
   // Placeholders appear only once a load has been slow for a beat, never
   // for the ordinary case where the page is cached or arrives at once.
-  const loadingShown = useDelayedFlag(!history.loaded, 300);
-  const waitingLong = useDelayedFlag(!history.loaded, 10_000);
+  // While a fork is still copying its history, `useTranscript` is paused;
+  // do not trip the message-load timeout or offer a no-op Retry button.
+  const copyingShown = useDelayedFlag(copyingFork && !history.loaded, 300);
+  const loadingShown = useDelayedFlag(!copyingFork && !history.loaded, 300);
+  const waitingLong = useDelayedFlag(!copyingFork && !history.loaded, 10_000);
   const restoringShown = useDelayedFlag(restoring, 300);
   const [contents, updateDraft] = useComposerDraft(thread, fail);
   const { text: draft, attachments } = contents;
@@ -1750,6 +1753,7 @@ export function ThreadChat({
           <div className="messages-floor" ref={floor}>
             <div className="messages-content" ref={content}>
               <div data-transcript-history>
+                {copyingShown && !history.error && <p role="status">Copying history…</p>}
                 {loadingShown && !history.error && (waitingLong || !turnsShown) && (
                   <p role="status">
                     {waitingLong ? (

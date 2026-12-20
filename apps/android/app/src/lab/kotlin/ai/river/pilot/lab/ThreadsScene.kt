@@ -4,7 +4,10 @@ import ai.river.pilot.AppTab
 import ai.river.pilot.R
 import ai.river.pilot.ThreadAlertChoice
 import ai.river.pilot.kit.Action
+import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.WarpSection
@@ -31,13 +34,13 @@ import ai.river.pilot.ui.ThreadListContent
 import ai.river.pilot.ui.ThreadNotificationOptions
 import ai.river.pilot.ui.ThreadPanes
 import ai.river.pilot.ui.ThreadRowActions
+import ai.river.pilot.ui.headerButtonGap
 import ai.river.pilot.ui.retiredIndex
 import ai.river.pilot.ui.retiredMatches
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.SnackbarHostState
@@ -128,7 +131,13 @@ private fun LabDock(tab: AppTab, newScene: String = "new", waiting: Int = 4) {
 }
 
 @Composable
-internal fun LabTab(tab: AppTab, content: @Composable (Dp, (Boolean) -> Unit) -> Unit) {
+internal fun LabTab(
+    tab: AppTab,
+    hosts: List<HostState> = emptyList(),
+    owner: String? = null,
+    onSelect: (String?) -> Unit = {},
+    content: @Composable (Dp, (Boolean) -> Unit) -> Unit,
+) {
     val open = LocalOpenScene.current
     var scrolled by remember { mutableStateOf(false) }
     RootTabsFrame(
@@ -138,17 +147,38 @@ internal fun LabTab(tab: AppTab, content: @Composable (Dp, (Boolean) -> Unit) ->
         pillCount = 0,
         onQuestions = { open("inbox") },
         controls = {
-            Box(Modifier.fillMaxWidth(.45f), contentAlignment = Alignment.CenterEnd) {
+            Row(
+                Modifier.weight(1f).padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val multiple = hosts.size > 1
                 ConnectionStatusButton(
-                    "Studio Mac",
+                    hosts.firstOrNull { it.id == owner }?.name
+                        ?: if (multiple) stringResource(R.string.sidebar_all_computers)
+                        else "Studio Mac",
                     connected = true,
                     offline = false,
                     syncing = false,
                     showHost = true,
-                    compact = scrolled,
+                    compact = multiple,
                     onSettings = { open("settings") },
                     onOffline = { open("offline") },
                 )
+                if (multiple) {
+                    Spacer(Modifier.width(4.dp))
+                    Box(Modifier.weight(1f)) {
+                        ComputerPickerContent(
+                            hosts,
+                            owner ?: ThreadGrouping.ALL_HOSTS,
+                            owner,
+                            pairedName = { null },
+                            onSelect = {
+                                onSelect(it.takeUnless { id -> ThreadGrouping.isAllHosts(id) })
+                            },
+                            connections = { { ConnectionState.Open } },
+                        )
+                    }
+                }
             }
         },
         dock = { LabDock(tab) },
@@ -261,10 +291,11 @@ private fun RowScope.ThreadControls(
             }
         }
     }
-    val chief = computers.hosts.first().thread("chief")
-    if (samples.placement == Placement.Active && chief != null) {
-        ChiefButton(chief.unread) { open("chief") }
-        Spacer(Modifier.width(8.dp))
+    val chief =
+        computers.hosts.first().thread("chief")?.takeIf { samples.placement == Placement.Active }
+    if (chief != null) {
+        ChiefButton(chief.unread, joined = true) { open("chief") }
+        Spacer(Modifier.width(headerButtonGap))
     }
     Box {
         SidebarOptionsContent(
@@ -292,6 +323,7 @@ private fun RowScope.ThreadControls(
             arrange = { owner, sections, close ->
                 WarpForm(samples, owner, sections, onClose = close)
             },
+            joined = chief != null,
             initiallyOpen = id == "sidebar" || id == "sidebar-limited",
             initialStopHost = "studio".takeIf { id == "stop-all" },
             initialScopeStop = true.takeIf { id == "stop-all-scope" },

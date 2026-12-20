@@ -3,6 +3,7 @@ package ai.river.pilot.kit
 import java.util.Locale
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -116,6 +117,49 @@ class DashboardSearchParityTest {
         assertEquals("Analysis", copy.card.thread)
         val both = mapOf("a" to source, "b" to source).searchDocuments(DocSegment.Briefs, owners)
         assertEquals(copy.copy(hostId = "b"), both.single())
+    }
+
+    @Test
+    fun selectedComputerFiltersOwnersBeforeLimitingHitsAndRetainsTheReplicaSource() {
+        val other = List(30) { BriefSummary("other-$it", "Report $it", host = "a") }
+        val copy = BriefSummary("report", "Report", host = "b", threadId = "owner")
+        val plan = PlanSummary("plan", "Report plan", host = "b", threadId = "owner")
+        val sources = mapOf("a" to HostDocsState(briefs = other + copy, plans = listOf(plan)))
+        fun search(owner: String) =
+            DashboardSearch(
+                listOf(row("a", "Unrelated"), row("b", "Analysis")),
+                listOf(pr),
+                emptyList(),
+                documents = sources,
+                ownerFilter = owner,
+            )
+        val a = search("a")
+        assertEquals(25, a.matches("report").briefs.size)
+        assertTrue(a.matches("report").plans.isEmpty())
+        assertEquals(0, a.matches("analysis").count)
+        assertTrue(a.matches("repair").pullRequests.isEmpty())
+        val b = search("b")
+        val results = b.matches("report")
+        for (doc in listOf(results.briefs.single(), results.plans.single())) {
+            assertEquals("b", doc.ownerId)
+            assertEquals("a", doc.hostId)
+            assertEquals("Analysis", doc.card.thread)
+        }
+        assertEquals(pr, b.matches("repair").pullRequests.single())
+    }
+
+    @Test
+    fun returningComputerRejectsAnAllComputersIndexEvenWithoutDocuments() {
+        val rows = listOf(row("a", "Result A"), row("b", "Result B"))
+        fun index(owner: String?) =
+            DashboardSearch(rows, emptyList(), emptyList(), ownerFilter = owner)
+        val selected = index("b")
+        assertTrue(selected.matchesScope("b", emptyMap()))
+        assertEquals("b", selected.matches("result").threads.single().hostId)
+        assertFalse(selected.matchesScope(null, emptyMap()))
+        val fallback = index(null)
+        assertEquals(2, fallback.matches("result").threads.size)
+        assertFalse(fallback.matchesScope("b", emptyMap()))
     }
 
     @Test

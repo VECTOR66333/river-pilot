@@ -108,23 +108,30 @@ class DashboardSearch(
     history: List<HostedHistory>,
     private val locale: Locale = Locale.getDefault(),
     val documents: Map<String, HostDocsState> = emptyMap(),
+    private val ownerFilter: String? = null,
 ) {
+    fun matchesScope(owner: String?, sources: Map<String, HostDocsState>): Boolean =
+        ownerFilter == owner && documents == sources
+
     private val marks = Regex("\\p{M}+")
     private fun normalized(text: String) =
         Normalizer.normalize(text.lowercase(locale), Normalizer.Form.NFKD).replace(marks, "")
 
-    private val threadTitles = threads.map { it to listOf(normalized(it.thread.title)) }
-    private val placements = threads.map { it to listOfNotNull(it.warpName, it.searchFolder).map(::normalized) }
+    private val scopedThreads = threads.filter { ownerFilter == null || it.hostId == ownerFilter }
+    private val threadTitles = scopedThreads.map { it to listOf(normalized(it.thread.title)) }
+    private val placements = scopedThreads.map { it to listOfNotNull(it.warpName, it.searchFolder).map(::normalized) }
     private val owners = threads.associate { it.key to it.thread.title }
     private val briefs = documentIndex(DocSegment.Briefs)
     private val plans = documentIndex(DocSegment.Plans)
-    private val pullRequests = prs.map { row ->
+    private val pullRequests = prs.filter { ownerFilter == null || it.threadKey.host == ownerFilter }.map { row ->
         row to listOfNotNull(row.pr.title, row.pr.number?.let { "#$it" }, row.pr.threadTitle, owners[row.threadKey]).map(::normalized)
     }
     private val addresses = prs.associate { it.id to normalized(it.pr.url) }
-    private val results = history.map { it to listOf(normalized(it.entry.text), normalized(it.entry.threadTitle)) }
+    private val results = history.filter { ownerFilter == null || it.key.host == ownerFilter }
+        .map { it to listOf(normalized(it.entry.text), normalized(it.entry.threadTitle)) }
 
     private fun documentIndex(segment: DocSegment) = documents.searchDocuments(segment, owners)
+        .filter { ownerFilter == null || it.ownerId == ownerFilter }
         .map { doc -> IndexedDocument(doc, ::normalized) }
 
     fun matches(query: String): DashboardMatches {

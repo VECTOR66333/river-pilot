@@ -58,7 +58,7 @@ internal fun dashboardReady(id: String): String =
         "chat-docs" -> "plan-plan-restart"
         "docs-unsupported" -> "docs-unsupported"
         "docs-retry" -> "docs-error"
-        "docs-multiple" -> "docs-computer"
+        "docs-multiple" -> "sidebar-host"
         "plan" -> "plan-build-caption"
         "plan-idle" -> "plan-build"
         "build-confirm" -> "plan-build-confirm"
@@ -104,6 +104,7 @@ private class DashboardSession(val id: String, fixture: DashboardFixture) {
     private val host = fixture.hosts.first().id
     val segment =
         mutableStateOf(if (id.startsWith("brief")) DocSegment.Briefs else DocSegment.Plans)
+    var ownerFilter by mutableStateOf<String?>(null)
     var document by mutableStateOf<DocRef?>(null)
     var pages by mutableStateOf(emptyList<DocRef>())
     var marks by mutableStateOf(emptyMap<String, BriefMarks.Mark>())
@@ -269,7 +270,12 @@ internal fun DashboardScene(id: String) {
         }
         else ->
             state.SaveableStateProvider("docs") {
-                LabTab(AppTab.Docs) { bottom, scroll ->
+                LabTab(
+                    AppTab.Docs,
+                    fixture.hosts,
+                    session.ownerFilter,
+                    { session.ownerFilter = it },
+                ) { bottom, scroll ->
                     DocumentGrid(session, fixture, bottom, scroll)
                 }
             }
@@ -298,6 +304,7 @@ private fun DocumentGrid(
     DocsContent(
         bottomClearance = bottom,
         hostId = host.takeIf { id == "chat-docs" },
+        ownerFilter = session.ownerFilter,
         known = fixture.hosts,
         ready = fixture.hosts.filter { it.snapshot?.capabilities?.documents == true },
         docsByHost = docs,

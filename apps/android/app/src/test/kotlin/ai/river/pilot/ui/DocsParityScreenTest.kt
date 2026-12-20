@@ -210,6 +210,28 @@ class DocsParityScreenTest {
     }
 
     @Test
+    fun computerPickerStaysOnTheLeftAndKeepsEachTabsSelection() {
+        start()
+        waitFor("plan-pa")
+        val left = compose.onNodeWithTag("settings").fetchSemanticsNode().boundsInRoot.left
+        for (tab in listOf(AppTab.Docs, AppTab.PullRequests, AppTab.Search)) {
+            compose.onNodeWithTag("tab-${tab.name}").performClick()
+            val status = compose.onNodeWithTag("settings").fetchSemanticsNode().boundsInRoot
+            assertEquals(left, status.left)
+            val picker = compose.onNodeWithTag("sidebar-host").assertTextContains("All computers")
+            assertTrue(status.right <= picker.fetchSemanticsNode().boundsInRoot.left)
+            picker.performClick()
+            compose.onNodeWithTag("sidebar-host-b").performClick()
+            picker.assertTextContains("Laptop")
+        }
+        compose.onNodeWithTag("tab-Threads").performClick()
+        compose.onNodeWithTag("sidebar-host").assertTextContains("Desk")
+        compose.onNodeWithTag("tab-Docs").performClick()
+        compose.onNodeWithTag("sidebar-host").assertTextContains("Laptop")
+        compose.onNodeWithTag("plan-pa").assertDoesNotExist()
+    }
+
+    @Test
     fun multipleComputersRetryIndependentlyAndSelectionKeepsTheRightRoute() {
         relay.failList = true
         start()
@@ -223,8 +245,8 @@ class DocsParityScreenTest {
         compose
             .onNodeWithTag("plan-pb")
             .assertContentDescriptionContains("Laptop", substring = true)
-        compose.onNodeWithTag("docs-computer").performClick()
-        compose.onNodeWithTag("docs-computer-b").performClick()
+        compose.onNodeWithTag("sidebar-host").performClick()
+        compose.onNodeWithTag("sidebar-host-b").performClick()
         compose.onNodeWithTag("plan-pa").assertDoesNotExist()
         compose.onNodeWithTag("plan-pb").performClick()
         assertEquals(AppRoute.Plan("b", "pb"), model.currentRoute)
@@ -234,8 +256,8 @@ class DocsParityScreenTest {
             .onNodeWithTag("plan-source")
             .assertTextContains("Laptop · Updated", substring = true)
         compose.onNodeWithTag("doc-back").performClick()
-        compose.onNodeWithTag("docs-computer").performClick()
-        compose.onNodeWithTag("docs-computer-all").performClick()
+        compose.onNodeWithTag("sidebar-host").performClick()
+        compose.onNodeWithTag("sidebar-host-all").performClick()
         compose.onNodeWithTag("plan-pa").assertIsDisplayed()
         assertEquals("a", model.orderingHost)
     }
@@ -244,7 +266,7 @@ class DocsParityScreenTest {
     fun chatScopeNeverAsksTheOtherComputer() {
         start(scoped = "b")
         waitFor("plan-pb")
-        compose.onNodeWithTag("docs-computer").assertDoesNotExist()
+        compose.onNodeWithTag("sidebar-host").assertDoesNotExist()
         compose.onNodeWithTag("docs-briefs").performClick()
         compose.onNodeWithTag("brief-rb").performClick()
         assertEquals(AppRoute.Brief("b", "rb"), model.currentRoute)

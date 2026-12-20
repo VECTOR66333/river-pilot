@@ -305,8 +305,8 @@ export function createTranscriptCache(
     if (entry.request) {
       entry.again = 'rebuild';
       entry.resetReadThrough = true;
-    } else if (entry.state.loaded) {
-      void load(threadId, [], false, undefined, 'rebuild');
+    } else if (entry.state.loaded || (entry.state.error && listeners.has(threadId))) {
+      void load(threadId, [], false, undefined, entry.state.loaded ? 'rebuild' : false);
     }
   };
   const markDeleted = (threadId: string, id: string) => {
@@ -848,9 +848,10 @@ export function createTranscriptCache(
         if (entries.delete(event.threadId)) notify(event.threadId);
         return;
       }
+      let completedFork = false;
       if (event.kind === 'thread' && event.thread) {
         if (isCopyingFork(event.thread)) copying.add(event.threadId);
-        else copying.delete(event.threadId);
+        else completedFork = copying.delete(event.threadId);
       }
       if ((event.kind === 'item' || event.kind === 'notification') && copying.has(event.threadId)) {
         return;
@@ -871,10 +872,8 @@ export function createTranscriptCache(
         }
       }
       if (
-        event.kind === 'thread' &&
-        event.items &&
-        event.thread?.forkedFrom &&
-        !event.thread.setup
+        completedFork ||
+        (event.kind === 'thread' && event.items && event.thread?.forkedFrom && !event.thread.setup)
       ) {
         rebuildFork(event.threadId);
       }

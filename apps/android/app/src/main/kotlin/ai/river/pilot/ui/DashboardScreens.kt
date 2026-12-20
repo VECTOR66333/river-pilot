@@ -117,19 +117,20 @@ internal fun AppModel.dashboardRows(): List<HostedPR> {
 }
 
 @Composable
-fun PullRequestsScreen(model: AppModel, bottomClearance: Dp, onHeaderScrolled: (Boolean) -> Unit) {
-    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+fun PullRequestsScreen(model: AppModel, bottomClearance: Dp, owner: String?, onHeaderScrolled: (Boolean) -> Unit) {
+    val allHosts by model.store.hosts.collectAsStateWithLifecycle()
+    val hosts = allHosts.filter { owner == null || it.id == owner }
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val loaded = hosts.isNotEmpty() && hosts.all { it.id in boards && it.id !in errors }
 
     val rows = model.dashboardRows()
-    val groups = remember(rows) { rows.groupBy { it.pr.stage } }
+    val groups = remember(rows, owner) { rows.filter { owner == null || it.threadKey.host == owner }.groupBy { it.pr.stage } }
     val scope = rememberCoroutineScope()
     PullRequestsContent(
         groups, dashboardActions(model), bottomClearance, onHeaderScrolled, loaded,
-        truncated = boards.values.any { it.totalPRs > it.prs.size || it.truncated },
+        truncated = boards.any { (id, board) -> (owner == null || id == owner) && (board.totalPRs > board.prs.size || board.truncated) },
         onRefresh = { scope.launch { model.dashboard.refresh(model.store) } },
     ) {
         dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
@@ -188,15 +189,17 @@ fun SearchScreen(
     bottomClearance: Dp,
     cachedIndex: DashboardSearch? = null,
     onIndexReady: (DashboardSearch) -> Unit = {},
+    owner: String? = null,
     onHeaderScrolled: (Boolean) -> Unit,
 ) {
     val computers = rememberThreadComputers(model)
-    val hosts = computers.hosts
+    val hosts = computers.hosts.filter { owner == null || it.id == owner }
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
     val connection = computers.connection
     val docs by model.docs.hosts.collectAsStateWithLifecycle()
-    val documentHosts = hosts.filter { it.snapshot?.capabilities?.documents == true }
+    // A linked computer can supply the only copy of another computer's document.
+    val documentHosts = computers.hosts.filter { it.snapshot?.capabilities?.documents == true }
     val ready = documentHosts.filter {
         it.hasCurrentSnapshot && it.id in computers.liveHosts
     }
@@ -225,15 +228,20 @@ fun SearchScreen(
 
     val locale = LocalConfiguration.current.locales[0]
     val prs = model.dashboardRows()
-    val history = remember(hosts, boards) {
-        HostedHistory.merged(hosts.flatMap { host ->
+    val history = remember(computers.hosts, boards, owner) {
+        HostedHistory.merged(computers.hosts.flatMap { host ->
             model.dashboard.snapshot(host, model.store)?.history.orEmpty().map { HostedHistory(host.id, it) }
-        })
+        }).filter { owner == null || it.key.host == owner }
     }
-    val index by produceState<DashboardSearch?>(cachedIndex, threads, prs, history, locale, documents) {
-        val built = withContext(Dispatchers.Default) { DashboardSearch(threads, prs, history, locale, documents) }
-        value = built
-        onIndexReady(built)
+    val index by key(owner) {
+        val seed = cachedIndex?.takeIf { it.matchesScope(owner, documents) }
+        produceState<DashboardSearch?>(seed, threads, prs, history, locale, documents) {
+            val built = withContext(Dispatchers.Default) {
+                DashboardSearch(threads, prs, history, locale, documents, ownerFilter = owner)
+            }
+            value = built
+            onIndexReady(built)
+        }
     }
     val now by produceState(Instant.now()) {
         while (true) { value = Instant.now(); kotlinx.coroutines.delay(60_000) }
@@ -241,7 +249,7 @@ fun SearchScreen(
     val scope = rememberCoroutineScope()
     SearchContent(
         // Don't show a cached document from a forgotten computer while rebuilding the index.
-        index = index?.takeIf { it.documents == documents },
+        index = index?.takeIf { it.matchesScope(owner, documents) },
         hosts = hosts, history = history, now = now,
         bottomClearance = bottomClearance, onHeaderScrolled = onHeaderScrolled,
         actions = dashboardActions(model),
@@ -257,7 +265,7 @@ fun SearchScreen(
         documentError = failedDocuments.isNotEmpty(),
         silentSince = computers.silentSince,
         liveHosts = computers.liveHosts,
-        truncated = boards.values.any { it.moreHistory || it.truncated },
+        truncated = boards.any { (id, board) -> (owner == null || id == owner) && (board.moreHistory || board.truncated) },
     ) {
         dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
             model.store.resync()

@@ -324,7 +324,8 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         host.publishOffline()
         settled { model.store.host(host.id)?.online == false }
         val cached = compose.onNodeWithTag("thread-${key.thread}")
-        cached.assertTextContains("Offline")
+        cached.assertIsDisplayed()
+        assertFalse(hasText("Offline", substring = true).matches(cached.fetchSemanticsNode()))
         assertEquals(
             "Offline, Unread",
             cached.fetchSemanticsNode().config[SemanticsProperties.StateDescription],

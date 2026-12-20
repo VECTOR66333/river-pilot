@@ -7,7 +7,7 @@ import {
 } from './ChatgptControls';
 import type { Availability } from './model-availability';
 import { PresetNotice } from './ProviderSettings';
-import { firstRunPatch } from './Welcome';
+import { setUpSignIn } from './Welcome';
 import type { Config, ProviderPreset } from './types';
 
 /**
@@ -126,9 +126,7 @@ export function SetupPrompt({
     setBusy(preset.id);
     setError('');
     try {
-      const patch = firstRunPatch(preset, config);
-      if (Object.keys(patch).length) await setUp(patch);
-      setChosen(preset);
+      setChosen(await setUpSignIn(preset, config, setUp));
     } catch (error) {
       setError(String(error));
       released();

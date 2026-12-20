@@ -50,9 +50,10 @@ enum class ChildWork {
 
 private val RiverPilotThread.workForParent: ChildWork?
     get() {
+        if (delegation == "finished" || placement == Placement.Retired) return null
         val reviewer = role?.kind == "reviewer"
         return when {
-            !reviewer && (delegation == "finished" || indicator?.conversation == true) -> null
+            !reviewer && indicator?.conversation == true -> null
             status.isBusy -> ChildWork.Working
             status != ThreadStatus.Idle -> ChildWork.Blocked
             reviewer -> null

@@ -539,12 +539,12 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         connect()
         compose.onNodeWithTag("new-message").performClick()
         settled { model.messageDraft(null).ready }
-        compose.onNodeWithText("New thread").assertIsDisplayed()
-        val header = compose.onNodeWithText("New message").getBoundsInRoot()
+        val header = compose.onNodeWithText("New Thread").assertIsDisplayed().getBoundsInRoot()
         val cancel = compose.onNodeWithText("Cancel").getBoundsInRoot()
         val editor = compose.onNodeWithTag("new-message-text").getBoundsInRoot()
-        assertTrue(header.right <= cancel.left)
-        assertEquals(26f, header.left.value, 1f)
+        assertTrue(cancel.right <= header.left)
+        val list = compose.onNodeWithTag("new-message-list").getBoundsInRoot()
+        assertEquals((list.left + list.right).value, (header.left + header.right).value, 2f)
         assertTrue(header.bottom <= editor.top)
         val prompt = "Review build timing"
         compose.onNodeWithTag("new-message-text").performTextInput(prompt)

@@ -5,10 +5,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import org.junit.Rule
 import org.junit.Test
@@ -73,6 +75,7 @@ class NewWorkInteractionTest {
         compose.runOnIdle { scene.value = "offline-new" }
         tag("new-message-text").performTextInput("Check the logs.")
         tag("new-message-send").performClick()
+        tag("new-message-list").performScrollToNode(hasText("Check the logs."))
         compose.onNodeWithText("Check the logs.").assertIsDisplayed()
         compose.runOnIdle { scene.value = "new" }
         compose.onNodeWithText("Check the logs.").assertDoesNotExist()

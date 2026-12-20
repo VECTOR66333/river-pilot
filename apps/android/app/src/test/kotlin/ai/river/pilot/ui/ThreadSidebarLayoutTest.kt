@@ -11,6 +11,7 @@ import ai.river.pilot.kit.ThreadIndicator
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.ThreadSyncStatus
 import ai.river.pilot.kit.ThreadWait
 import ai.river.pilot.kit.WarpSection
 import android.app.Application
@@ -348,6 +349,33 @@ class ThreadSidebarLayoutTest {
             stack.clear()
             route.value = null
         }
+    }
+
+    @Test
+    fun reconnectingReplacesTheSubtitleUntilTheThreadIsLive() {
+        val offline = mutableStateOf(true)
+        compose.setContent {
+            RiverPilotTheme {
+                ThreadHeading(
+                    thread,
+                    HostState("host", "Computer", !offline.value, 0),
+                    "Computer",
+                    reconnecting =
+                        if (offline.value) ThreadSyncStatus.Reconnecting("lost") else null,
+                )
+            }
+        }
+        val subtitle = compose.onNodeWithTag("thread-connection", useUnmergedTree = true)
+        val heading = compose.onNodeWithTag("thread-heading")
+        assertTrue(
+            heading
+                .fetchSemanticsNode()
+                .boundsInRoot
+                .contains(subtitle.fetchSemanticsNode().boundsInRoot.center)
+        )
+        compose.runOnIdle { offline.value = false }
+        subtitle.assertDoesNotExist()
+        compose.onNodeWithText("Computer", substring = true).assertIsDisplayed()
     }
 
     @Test

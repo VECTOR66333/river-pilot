@@ -615,7 +615,9 @@ internal fun ThreadListContent(
                                 owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses) -> stringResource(R.string.connection_syncing)
                                 effectiveHostConnection(row.hostId, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting &&
                                     !isBackgroundRetrying(row.hostId, hostConnections, pairingStatuses) -> stringResource(R.string.connection_connecting)
-                                else -> stringResource(R.string.connection_offline)
+                                // Only a mixed list needs to distinguish offline rows from live ones.
+                                unified && liveHosts.isNotEmpty() -> stringResource(R.string.connection_offline)
+                                else -> null
                             },
                             pullRequests = pullRequests[row.key].orEmpty(),
                             waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
@@ -1185,8 +1187,9 @@ internal fun ThreadRowView(
     val pullRequest = threadPRBadge(pullRequests, live)
     val mark = row.displayMark(silentSince, live)
     val label = thread.markLabel(mark, row.alerts, waitingOn, connectionLabel)
+    val computer = row.hostName.takeIf { showHost || connectionLabel != null }
     val state = listOfNotNull(
-        connectionLabel.takeUnless { mark == ThreadMark.Cached },
+        if (!live && mark != ThreadMark.Cached) connectionLabel ?: stringResource(R.string.connection_offline) else null,
         label,
         thread.badgeLabels(),
         if (live) row.activity else null,
@@ -1256,7 +1259,7 @@ internal fun ThreadRowView(
                 thread = thread,
                 mark = mark.takeIf { placement == Placement.Active },
                 online = online,
-                computer = row.hostName.takeIf { showHost || !live },
+                computer = computer,
                 syncing = syncing,
                 detail = detail,
                 inlineTime = inlineTime,
@@ -1282,7 +1285,7 @@ internal fun ThreadRowView(
                         thread = thread,
                         mark = mark.takeIf { placement == Placement.Active },
                         online = online,
-                        computer = row.hostName.takeIf { showHost || !live },
+                        computer = computer,
                         syncing = syncing,
                         detail = detail,
                         inlineTime = inlineTime,

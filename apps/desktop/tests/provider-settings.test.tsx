@@ -5,13 +5,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { act as action, backend } from '../src/api';
 import type { ChatgptAccount, ChatgptStatus } from '../src/ChatgptControls';
-import { DaemonCapabilities } from '../src/hooks';
+import { DaemonCapabilities, OpenSettings } from '../src/hooks';
 import { problemOf, problemText } from '../src/providerCheck';
 import { search } from '../src/AddProvider';
 import { loadPresets } from '../src/ProviderSettings';
 import { resetProviderLimitsForTest } from '../src/providerLimits';
 import { resetProviderBillingForTests } from '../src/providerBilling';
 import { Settings } from '../src/Settings';
+import { SetupAddProvider } from '../src/SetupAddProvider';
 import {
   defaultConfig,
   type Config,
@@ -1154,7 +1155,13 @@ it('says a local server is not running in its own words', async () => {
   expect(action).not.toHaveBeenCalled();
 });
 
-it('goes straight to sign-in for a sign-in preset, and takes it back when canceled', async () => {
+const pilot = {
+  ...PRESETS[0],
+  billing: { accountUrl: 'https://hosted.example/account', product: 'river_pilot' },
+};
+
+it('starts the first River Pilot sign-in and takes it back when canceled', async () => {
+  host.presets = [pilot];
   const providers = own([]);
   await show({ providers, signIns: {} });
   await openSheet();
@@ -1219,6 +1226,74 @@ it('adds another account of a sign-in in use, named apart from the first', async
       providers: [...providers, { ...hosted('hosted-2', account, 'Hosted 2') }],
     },
   ]);
+});
+
+it('opens the signed-in River Pilot account to switch without saving a second one', async () => {
+  host.presets = [pilot];
+  native.statuses.hosted = { ...signedOut(), signedIn: true, ready: true };
+  const provider = { ...hosted('primary'), preset: undefined };
+  await show({ providers: [provider], signIns: { hosted: signIn } });
+  await openSheet();
+  await choose('Hosted');
+  expect(sheet()).toBeNull();
+  expect(button('Sign out', row(provider.id)).disabled).toBe(false);
+  expect(native.calls.map(([command]) => command)).not.toContain('sign_in_begin');
+  expect(action).not.toHaveBeenCalled();
+});
+
+it('opens account settings from the setup picker after a canceled River Pilot sign-in', async () => {
+  const open = vi.fn();
+  const setUp = vi.fn();
+  await act(async () =>
+    root.render(
+      <OpenSettings value={open}>
+        <SetupAddProvider
+          config={{ ...defaultConfig, providers: [hosted('primary')], signIns: { hosted: signIn } }}
+          presets={[pilot]}
+          chatgpt={chatgptAccount()}
+          setUp={setUp}
+          close={close}
+          fail={fail}
+        />
+      </OpenSettings>,
+    ),
+  );
+  await choose('Hosted');
+  expect(close).toHaveBeenCalledOnce();
+  expect(open).toHaveBeenCalledExactlyOnceWith({ page: 'endpoints', providerId: 'primary' });
+  expect(setUp).not.toHaveBeenCalled();
+});
+
+it('keeps both older River Pilot accounts removable and reuses the remaining one', async () => {
+  host.presets = [pilot];
+  const first = hosted('primary');
+  const second = hosted('secondary', 'hosted-alt', 'Hosted 2');
+  const signIns = { hosted: signIn, 'hosted-alt': { ...signIn, name: 'Hosted 2' } };
+  await show({ providers: [first, second], signIns });
+  await openSheet();
+  await choose('Hosted');
+  expect(sheet()).toBeNull();
+  expect(action).not.toHaveBeenCalled();
+  await click(labelled('Remove primary'));
+  expect(patches()).toEqual([{ providers: [second] }]);
+  await remount({ providers: [second], signIns });
+  await openSheet();
+  await choose('Hosted');
+  expect(sheet()).toBeNull();
+  expect(action).not.toHaveBeenCalled();
+  await click(labelled('Remove secondary'));
+  expect(patches()).toEqual([{ providers: [] }]);
+});
+
+it('still connects a local gateway beside a River Pilot account', async () => {
+  const gateway = preset('gateway', 'local', 0);
+  host.presets = [pilot, gateway];
+  const providers = own([hosted()]);
+  await show({ providers, signIns: { hosted: signIn } });
+  await openSheet();
+  await choose('Gateway');
+  await click(button('Connect', sheet()!));
+  expect(patches()).toEqual([{ providers: [...providers, ...gateway.providers] }]);
 });
 
 it('opens the one ChatGPT account there is rather than adding another', async () => {

@@ -64,7 +64,7 @@ internal fun chatReady(id: String): String =
         "inline-work" -> "inline-work"
         "work" -> "work-details"
         "work-expanded" -> "tool-output-spike-3"
-        "offline-chat" -> "sync-status"
+        "offline-chat" -> "thread-connection"
         "dictation-ready" -> "dictate"
         "dictation-listening",
         "dictation-review" -> "dictation-preview"
@@ -255,7 +255,15 @@ internal fun ChatScene(id: String) {
     }
     ConversationScaffold(
         onBack = { open("threads") },
-        title = { ThreadHeading(heading, host, null) },
+        reconnecting = !chat.online,
+        title = {
+            ThreadHeading(
+                heading,
+                host,
+                null,
+                reconnecting = if (chat.online) null else ThreadSyncStatus.Reconnecting("offline"),
+            )
+        },
         actions = {
             if (!chat.online)
                 ConnectionStatusButton(
@@ -304,7 +312,6 @@ internal fun ChatScene(id: String) {
     ) {
         Column(Modifier.weight(1f).fillMaxWidth()) {
             ChatTranscript(chat, focus, openPr)
-            if (!chat.online) ThreadSyncStrip(ThreadSyncStatus.HostAway(host.name, null))
             chat.request?.let { request ->
                 RequestDock(
                     sample.request ?: request,
@@ -629,12 +636,11 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
                     .takeIf { question == null },
             canChooseModel = chat.online,
             onChooseModel = { chat.overlay = Overlay.Model },
-            keepExpanded = chat.overlay == Overlay.Model,
+            modelPickerOpen = chat.overlay == Overlay.Model,
             dictation = voice,
             onQueueAfterTurn = if (thread.isRunning) ({ send(true) }) else null,
             sendOptionsOpen = chat.id == "send-options",
             composerFocus = focus,
-            hasAttachments = question == null && chat.attachments.isNotEmpty(),
             attachments = {
                 if (question == null)
                     ComposerAttachments(chat.attachments, attacher) {

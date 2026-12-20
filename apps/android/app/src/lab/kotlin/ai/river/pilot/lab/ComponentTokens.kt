@@ -190,7 +190,6 @@ internal fun IconSamples() {
             R.drawable.ic_pull_request to "Pull requests",
             R.drawable.ic_chief to "Chief",
             R.drawable.ic_more_horiz to "More",
-            R.drawable.ic_composer_model to "Model",
             R.drawable.ic_dictate to "Dictate",
             R.drawable.ic_thread_arrow_up to "Send",
             R.drawable.ic_transcript_error to "Error",

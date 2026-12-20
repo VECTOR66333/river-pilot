@@ -235,6 +235,27 @@ impl Store {
              ) WHERE revision=1",
             [],
         )?;
+        // Keep only the final snapshot of each `kind='item'` event at its first
+        // sequence position so streaming snapshots and `whole_idle` re-inserts
+        // are not copied redundantly into `events` on every fork.
+        tx.execute(
+            "UPDATE temp.fork_events
+             SET body=json_object(
+                'kind','item',
+                'threadId',?1,
+                'item',json((SELECT body FROM temp.fork_items WHERE n=temp.fork_events.n))
+             )
+             WHERE json_extract(body,'$.kind')='item'
+                AND n IN (SELECT n FROM temp.fork_items)",
+            [&thread.id],
+        )?;
+        tx.execute(
+            "DELETE FROM temp.fork_events
+             WHERE json_extract(body,'$.kind')='item'
+                AND json_extract(body,'$.item.id') IS NOT NULL
+                AND n NOT IN (SELECT n FROM temp.fork_items)",
+            [],
+        )?;
         let pending = rows(
             &tx,
             "SELECT call.body FROM temp.fork_events AS call
@@ -398,16 +419,28 @@ impl Store {
 
     fn copy_staged_history(&mut self, id: &str) -> Result<Duration> {
         let mut longest = Duration::ZERO;
-        let mut pause = false;
-        for (start, end) in chunks(&rows_and_sizes(&self.conn, "fork_events")?) {
-            if pause {
-                std::thread::sleep(CHUNK_PAUSE);
+        let mut prev_elapsed: Option<Duration> = None;
+        let mut last_long_yield = Instant::now();
+        let mut yield_between_chunks = |prev: Option<Duration>| {
+            if let Some(elapsed) = prev {
+                let pause = chunk_pause(elapsed, last_long_yield.elapsed());
+                std::thread::sleep(pause);
+                if pause >= CHUNK_PAUSE_BUSY {
+                    last_long_yield = Instant::now();
+                }
             }
-            pause = true;
+        };
+        for (start, end) in chunks(&rows_and_sizes(&self.conn, "fork_events")?) {
+            yield_between_chunks(prev_elapsed);
             let started = Instant::now();
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let expected: i64 = tx.query_row(
+                "SELECT count(*) FROM temp.fork_events WHERE n BETWEEN ?1 AND ?2",
+                params![start, end],
+                |row| row.get(0),
+            )?;
             let inserted = i64::try_from(tx.execute(
                 "INSERT INTO events(at,thread_id,body)
                  SELECT at,?1,body FROM temp.fork_events WHERE n BETWEEN ?2 AND ?3 ORDER BY n",
@@ -419,23 +452,28 @@ impl Store {
                 params![id, first, first + inserted - 1],
                 |row| row.get(0),
             )?;
-            if inserted != end - start + 1 || stored != inserted {
+            if inserted != expected || stored != inserted {
                 bail!(
-                    "Fork events {start}..={end} were written out of order: {stored} of {inserted} at seq {first}"
+                    "Fork events {start}..={end} were written out of order: {stored} of {inserted} (expected {expected}) at seq {first}"
                 );
             }
             tx.execute(
-                "UPDATE temp.fork_events SET seq=?1+n-?2 WHERE n BETWEEN ?2 AND ?3",
+                "WITH numbered AS (
+                    SELECT n, ?1 + row_number() OVER (ORDER BY n) - 1 AS new_seq
+                    FROM temp.fork_events WHERE n BETWEEN ?2 AND ?3
+                 )
+                 UPDATE temp.fork_events
+                 SET seq=(SELECT new_seq FROM numbered WHERE numbered.n=temp.fork_events.n)
+                 WHERE n BETWEEN ?2 AND ?3",
                 params![first, start, end],
             )?;
             tx.commit()?;
-            longest = longest.max(started.elapsed());
+            let elapsed = started.elapsed();
+            longest = longest.max(elapsed);
+            prev_elapsed = Some(elapsed);
         }
         for (start, end) in chunks(&rows_and_sizes(&self.conn, "fork_items")?) {
-            if pause {
-                std::thread::sleep(CHUNK_PAUSE);
-            }
-            pause = true;
+            yield_between_chunks(prev_elapsed);
             let started = Instant::now();
             let tx = self
                 .conn
@@ -448,7 +486,9 @@ impl Store {
                 params![id, start, end],
             )?;
             tx.commit()?;
-            longest = longest.max(started.elapsed());
+            let elapsed = started.elapsed();
+            longest = longest.max(elapsed);
+            prev_elapsed = Some(elapsed);
         }
         Ok(longest)
     }
@@ -469,9 +509,24 @@ pub(crate) fn copying(thread: &Thread) -> bool {
 const CHUNK_BYTES: i64 = 1 << 20;
 const CHUNK_ROWS: usize = 500;
 
-/// Longer than SQLite's longest busy-handler sleep (100 ms), so a writer
-/// waiting on the lock gets it between chunks.
-const CHUNK_PAUSE: Duration = Duration::from_millis(120);
+/// Brief yield between fast, uncontended chunks so a waiting writer can enter
+/// on its first SQLite busy retry without stretching long forks into 45 s stalls.
+const CHUNK_PAUSE_IDLE: Duration = Duration::from_millis(5);
+/// Longer than SQLite's longest busy-handler sleep (100 ms), used whenever a
+/// chunk ran slowly or `CHUNK_LONG_YIELD_INTERVAL` elapsed since the last long
+/// yield so a writer already in busy backoff is guaranteed bounded progress
+/// well below `DEFAULT_BUSY_TIMEOUT` (5 s).
+const CHUNK_PAUSE_BUSY: Duration = Duration::from_millis(120);
+const CHUNK_CONTENDED: Duration = Duration::from_millis(50);
+const CHUNK_LONG_YIELD_INTERVAL: Duration = Duration::from_millis(500);
+
+pub(crate) fn chunk_pause(previous_chunk: Duration, since_long_yield: Duration) -> Duration {
+    if previous_chunk >= CHUNK_CONTENDED || since_long_yield >= CHUNK_LONG_YIELD_INTERVAL {
+        CHUNK_PAUSE_BUSY
+    } else {
+        CHUNK_PAUSE_IDLE
+    }
+}
 
 pub(crate) struct PreparedFork {
     source: String,

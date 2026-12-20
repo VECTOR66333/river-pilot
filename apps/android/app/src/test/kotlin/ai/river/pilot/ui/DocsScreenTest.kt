@@ -392,7 +392,7 @@ class DocsScreenTest {
         compose.runOnUiThread { model.selectedPR = row }
         compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
         compose.onNodeWithTag("pr-check-0").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Open on GitHub").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Open in browser").performScrollTo().assertIsDisplayed()
         assertEquals(emptyList<String>(), requests)
     }
 

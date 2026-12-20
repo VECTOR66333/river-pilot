@@ -1,7 +1,7 @@
 import { useContext, useLayoutEffect, useRef } from 'react';
 import { AddProvider } from './AddProvider';
 import type { ChatgptAccount } from './ChatgptControls';
-import { DaemonCapabilities } from './hooks';
+import { DaemonCapabilities, OpenSettings } from './hooks';
 import { useModelCatalog } from './model-catalog';
 import { useAddable, type ProviderCatalog } from './ProviderSettings';
 import type { Config, ProviderPreset } from './types';
@@ -31,6 +31,7 @@ export function SetupAddProvider({
   const { addable } = useAddable(presets);
   const catalog: ProviderCatalog = useModelCatalog(config);
   const capabilities = useContext(DaemonCapabilities);
+  const openSettings = useContext(OpenSettings);
   // The list as it stands now, for work the sheet finishes after the render that started it.
   const latest = useRef(config.providers);
   useLayoutEffect(() => {
@@ -64,8 +65,11 @@ export function SetupAddProvider({
       remove={(ids) =>
         save({ providers: latest.current.filter((provider) => !ids.includes(provider.id)) })
       }
-      // There is no provider list to show it in here: the wizard goes on from what was added.
-      show={close}
+      // A new provider advances the wizard. An existing account needs its settings instead.
+      show={(providerId, source) => {
+        close();
+        if (source === 'existing') openSettings?.({ page: 'endpoints', providerId });
+      }}
       close={close}
       fail={fail}
     />

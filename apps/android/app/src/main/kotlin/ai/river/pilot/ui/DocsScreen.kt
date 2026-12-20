@@ -67,7 +67,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -144,6 +143,7 @@ fun DocsScreen(
     model: AppModel,
     bottomClearance: Dp,
     hostId: String? = null,
+    ownerFilter: String? = null,
     preloadedPlans: List<PlanSummary>? = null,
     preloadedBriefs: List<BriefSummary>? = null,
     preloadedPreviews: Map<String, DocPreview> = emptyMap(),
@@ -181,6 +181,7 @@ fun DocsScreen(
     DocsContent(
         bottomClearance = bottomClearance,
         hostId = hostId,
+        ownerFilter = ownerFilter,
         known = known,
         ready = ready,
         docsByHost = docsByHost,
@@ -224,14 +225,14 @@ internal fun DocsContent(
     preloadedPlans: List<PlanSummary>? = null,
     preloadedBriefs: List<BriefSummary>? = null,
     preloadedPreviews: Map<String, DocPreview> = emptyMap(),
+    ownerFilter: String? = null,
     initialFilter: BriefFilter = BriefFilter.All,
     initialMenu: String? = null,
 ) {
     var segment by segmentState
     var filter by rememberSaveable { mutableStateOf(initialFilter) }
-    var selection by rememberSaveable { mutableStateOf<String?>(null) }
-    // Chat owns its scope. The root's picker never changes the Threads tab's selection.
-    val selected = hostId ?: selection?.takeIf { id -> known.any { it.id == id } }
+    // Chat limits the sources; the tab filters by owner after combining replicas.
+    val selected = hostId ?: ownerFilter
     val sources = known.filter { hostId == null || it.id == hostId }
     val ids = sources.map { it.id }
     val loaded = preloadedPlans != null || ids.any { docsByHost[it]?.loaded == true }
@@ -288,9 +289,6 @@ internal fun DocsContent(
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.fillMaxWidth()) {
-                    if (hostId == null && known.size > 1 && preloadedPlans == null) {
-                        DocsPicker(known, selected, ::name) { selection = it }
-                    }
                     if (supported) {
                         DocsSegmentSwitch(segment = segment, onChange = { segment = it })
                         if (segment == DocSegment.Briefs && listed.isNotEmpty()) {
@@ -494,55 +492,6 @@ internal fun unreadBriefCount(model: AppModel, hosts: List<HostState>): Int {
             .mapTo(mutableSetOf()) { it.id }
     val briefs = remember(lists, live) { lists.listedDocs(ids, DocSegment.Briefs, live) }
     return remember(briefs, marks) { briefs.count { marks.shows(BriefFilter.Unread, it) } }
-}
-
-@Composable
-private fun DocsPicker(
-    hosts: List<HostState>,
-    selected: String?,
-    name: (String) -> String,
-    choose: (String?) -> Unit,
-) {
-    val all = stringResource(R.string.sidebar_all_computers)
-    var open by remember { mutableStateOf(false) }
-    Box {
-        TextButton(
-            onClick = { open = true },
-            modifier = Modifier.testTag("docs-computer").widthIn(max = 190.dp),
-        ) {
-            Text(
-                selected?.let(name) ?: all,
-                Modifier.weight(1f, fill = false),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Icon(Icons.Filled.KeyboardArrowDown, null)
-        }
-        PilotMenu(open, { open = false }) {
-            PilotMenuItem(
-                ThreadGlyph.Computer,
-                all,
-                selected = selected == null,
-                onClick = {
-                    open = false
-                    choose(null)
-                },
-                modifier = Modifier.testTag("docs-computer-all"),
-            )
-            for (host in hosts) {
-                PilotMenuItem(
-                    ThreadGlyph.Computer,
-                    name(host.id),
-                    selected = selected == host.id,
-                    onClick = {
-                        open = false
-                        choose(host.id)
-                    },
-                    modifier = Modifier.testTag("docs-computer-${host.id}"),
-                )
-            }
-        }
-    }
 }
 
 @Composable

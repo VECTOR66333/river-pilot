@@ -187,22 +187,21 @@ internal fun ChiefGlyph(modifier: Modifier) {
 }
 
 @Composable
-internal fun ChiefButton(unread: Boolean, onClick: () -> Unit) {
+internal fun ChiefButton(unread: Boolean, joined: Boolean = false, onClick: () -> Unit) {
     val label = stringResource(R.string.sidebar_chief)
     val state = stringResource(R.string.sidebar_unread)
-    Surface(
-        onClick = onClick,
+    HeaderButton(
+        "chief-card",
+        if (joined) HeaderSlot.Start else HeaderSlot.Single,
+        onClick,
         modifier =
-            Modifier.size(44.dp).testTag("chief-card").semantics {
+            Modifier.semantics {
                 contentDescription = label
                 if (unread) stateDescription = state
             },
-        shape = CircleShape,
-        color = RiverPilotPalette.card,
-        border = BorderStroke(0.5.dp, RiverPilotPalette.border),
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            ChiefGlyph(Modifier.size(20.dp))
+        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+            ChiefGlyph(Modifier.size(24.dp))
             if (unread)
                 Spacer(
                     Modifier.align(Alignment.TopEnd)

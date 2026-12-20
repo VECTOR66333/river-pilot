@@ -321,6 +321,10 @@ internal enum class ThreadGlyph(private val path: String, private val mirror: Bo
     Copy("M8 8h13v13H8zM4 16H3V3h13v1"),
     Up("M12 20V4M5 11l7-7 7 7"),
     Down("M12 4v16M5 13l7 7 7-7"),
+    Folder("M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2zM3 10h18"),
+    Layers("M12 3l10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"),
+    Browser("M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0M17 7l-3 7-7 3 3-7z"),
+    Link("M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"),
     Computer("M4 4h16v13H4zM2 20h20");
 
     val image by lazy {

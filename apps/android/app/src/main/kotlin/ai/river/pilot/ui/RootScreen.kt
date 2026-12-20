@@ -127,7 +127,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 
 private val rootControlSize = 34.dp
-private val barButtonSize = 44.dp
+private val rootControlInset = (RiverPilotMetrics.touchTarget - rootControlSize) / 2
 private val bodyRadius = 28.dp
 
 @Composable
@@ -236,7 +236,10 @@ private fun ColumnScope.PairedShell(model: AppModel) {
     var composing by rememberSaveable { mutableStateOf(false) }
     var questions by rememberSaveable { mutableStateOf(false) }
     var selectedRequest by rememberSaveable { mutableStateOf<String?>(null) }
-    // Keep search index warm across thread/settings pushes so Back has zero flash.
+    // Filtering another tab must not change the sidebar's ordering computer.
+    var filters by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
+    val filter = filters[model.selectedTab.name]
+    // Search checks the effective computer and current sources before reusing this index.
     var cachedSearchIndex by remember { mutableStateOf<DashboardSearch?>(null) }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -267,6 +270,8 @@ private fun ColumnScope.PairedShell(model: AppModel) {
                     composing = composing && !utility,
                     onComposing = { composing = it },
                     onQuestions = { model.select(model.selectedTab); questions = true },
+                    filter = filter,
+                    onFilter = { filters = filters + (model.selectedTab.name to it) },
                     cachedSearchIndex = cachedSearchIndex,
                     onCachedSearchIndex = { cachedSearchIndex = it },
                 )
@@ -378,6 +383,8 @@ private fun RootTabsShell(
     composing: Boolean,
     onComposing: (Boolean) -> Unit,
     onQuestions: () -> Unit,
+    filter: String?,
+    onFilter: (String) -> Unit,
     cachedSearchIndex: DashboardSearch?,
     onCachedSearchIndex: (DashboardSearch?) -> Unit,
 ) {
@@ -400,6 +407,8 @@ private fun RootTabsShell(
     }
     observer?.let { SideEffect { it.onRootTabsShellComposed() } }
     val threads = tab == AppTab.Threads
+    val selected = if (threads) model.orderingHost else filter?.takeIf { id -> computers.entries.any { it.id == id } } ?: ThreadGrouping.ALL_HOSTS
+    val owner = selected.takeUnless { ThreadGrouping.isAllHosts(it) }
     val page = if (tab == AppTab.Threads) "tab/Threads/$placement/${model.orderingHost}" else "tab/${tab.name}"
     var headerScrolled by remember(page) { mutableStateOf(false) }
     val history = model.store.placementUndo
@@ -426,29 +435,34 @@ private fun RootTabsShell(
         pillCount = if (showPill) requests else 0,
         onQuestions = onQuestions,
         controls = {
-            val rootHostId = resolveRootHostId(model.orderingHost, hosts, model.pairings)
-            if (threads) {
-                val entries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
-                val hasPicker = entries.size > 1 || (!ThreadGrouping.isAllHosts(model.orderingHost) && model.orderingHost != rootHostId)
-                Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ConnectionStatus(model, rootHostId, onSettings = { model.showSettings = true }, showHost = true, compact = hasPicker)
-                    if (hasPicker) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.weight(1f)) { ComputerPicker(model, hosts, rootHostId) }
+            val rootHostId = resolveRootHostId(selected, hosts, model.pairings)
+            val hasPicker = computers.entries.size > 1 || (owner != null && owner != rootHostId)
+            Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                ConnectionStatus(model, rootHostId, onSettings = { model.showSettings = true }, showHost = true, compact = hasPicker)
+                if (hasPicker) {
+                    Spacer(Modifier.width(4.dp))
+                    Box(Modifier.weight(1f)) {
+                        ComputerPickerContent(computers.entries, selected, rootHostId,
+                            pairedName = { model.pairingFor(it)?.hostName },
+                            onSelect = if (threads) model::chooseOrderingHost else onFilter,
+                        ) {
+                            { id -> effectiveHostConnection(id, computers.connection, computers.hostConnections, computers.pairingStatuses) }
+                        }
                     }
                 }
-                if (placement == Placement.Active && chief != null) {
-                    ChiefButton(chief.thread.unread) { model.selectThread(chief.key) }
-                    Spacer(Modifier.width(8.dp))
+            }
+            if (threads) {
+                val shortcut = chief?.takeIf { placement == Placement.Active }
+                if (shortcut != null) {
+                    ChiefButton(shortcut.thread.unread, joined = true) { model.selectThread(shortcut.key) }
+                    Spacer(Modifier.width(headerButtonGap))
                 }
                 Box {
-                    SidebarOptions(model, placement, onPlacement, onQuestions) {
+                    SidebarOptions(model, shortcut != null, placement, onPlacement, onQuestions) {
                         history.review()
                         expanded = true
                     }
                 }
-            } else Box(Modifier.fillMaxWidth(.45f), contentAlignment = Alignment.CenterEnd) {
-                ConnectionStatus(model, rootHostId, onSettings = { model.showSettings = true }, showHost = true, compact = headerScrolled)
             }
         },
         banner = { UpdateBanner(model.updates) },
@@ -463,9 +477,9 @@ private fun RootTabsShell(
         screens.SaveableStateProvider(page) {
             when (tab) {
                 AppTab.Threads -> ThreadListScreen(model, placement, bottomClearance, notices) { onPlacement(Placement.Active) }
-                AppTab.Docs -> DocsScreen(model, bottomClearance) { headerScrolled = it }
-                AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
-                AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, onCachedSearchIndex) { headerScrolled = it }
+                AppTab.Docs -> DocsScreen(model, bottomClearance, ownerFilter = owner) { headerScrolled = it }
+                AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance, owner) { headerScrolled = it }
+                AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, onCachedSearchIndex, owner) { headerScrolled = it }
             }
         }
     }
@@ -501,23 +515,26 @@ internal fun RootTabsFrame(
             Box(
                 Modifier.fillMaxWidth().background(pageColor).windowInsetsPadding(TopAppBarDefaults.windowInsets)
                     .heightIn(min = 64.dp)
-                    .padding(horizontal = if (tab == AppTab.Threads) 14.dp else RiverPilotMetrics.pageMargin),
+                    .padding(horizontal = 14.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    val title = when (tab) {
-                        AppTab.Threads -> null // The selected computer is the title.
-                        AppTab.Docs -> R.string.tab_docs
-                        AppTab.PullRequests -> R.string.tab_pull_requests
-                        AppTab.Search -> R.string.tab_search
+                val stacked = tab != AppTab.Threads && density.fontScale >= 1.4f
+                Column(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        controls()
+                        if (!stacked && tab != AppTab.Threads) Text(
+                            stringResource(tab.titleResource),
+                            modifier = Modifier.weight(.65f).semantics { heading() },
+                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                            style = if (headerScrolled) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                            color = RiverPilotPalette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    if (title != null) Text(
-                        stringResource(title),
-                        modifier = Modifier.weight(1f).padding(end = 8.dp).semantics { heading() },
-                        style = if (headerScrolled) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
-                        color = RiverPilotPalette.ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    if (stacked) Text(
+                        stringResource(tab.titleResource),
+                        Modifier.padding(vertical = 4.dp).semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium, color = RiverPilotPalette.ink,
                     )
-                    controls()
                 }
             }
         },
@@ -548,21 +565,6 @@ internal fun RootTabsFrame(
                 dock()
             }
         }
-    }
-}
-
-@Composable
-private fun ComputerPicker(model: AppModel, hosts: List<HostState>, connectedHost: String?) {
-    val entries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
-    ComputerPickerContent(
-        entries, model.orderingHost, connectedHost,
-        pairedName = { model.pairingFor(it)?.hostName },
-        onSelect = model::chooseOrderingHost,
-    ) {
-        val connection by model.store.connection.collectAsStateWithLifecycle()
-        val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
-        val statuses by model.pairingStatuses.collectAsStateWithLifecycle()
-        return@ComputerPickerContent { id -> effectiveHostConnection(id, connection, hostConnections, statuses) }
     }
 }
 
@@ -623,6 +625,7 @@ internal fun ComputerPickerContent(
 @Composable
 private fun SidebarOptions(
     model: AppModel,
+    joined: Boolean,
     placement: Placement,
     onPlacement: (Placement) -> Unit,
     onQuestions: () -> Unit,
@@ -642,6 +645,7 @@ private fun SidebarOptions(
     SidebarOptionsContent(
         computers, directHostIds, stopAllBusy, placement, onPlacement, onQuestions,
         model.showRequestPill, model::chooseRequestPill,
+        joined = joined,
         preferredHost = { model.unifiedOrderingHost(computers.hosts) },
         runScope = { stop, targets -> model.runStopOrResumeAll(stop, targets) },
         moveOptions = { close ->
@@ -668,6 +672,7 @@ internal fun SidebarOptionsContent(
     moveOptions: @Composable (close: () -> Unit) -> Unit,
     arrange: @Composable (String, List<WarpSection>, () -> Unit) -> Unit,
     initiallyOpen: Boolean = false,
+    joined: Boolean,
     initialStopHost: String? = null,
     initialScopeStop: Boolean? = null,
 ) {
@@ -683,21 +688,13 @@ internal fun SidebarOptionsContent(
     }
     val explicitTarget = when { !unified -> hosts.firstOrNull { it.id == saved }; !multiComputer -> hosts.singleOrNull(); else -> null }
     val reachable = (if (unified && multiComputer) onlineHosts.isNotEmpty() else explicitTarget != null && onlineHosts.any { it.id == explicitTarget.id }) && !stopAllBusy
-    Surface(
-        onClick = { open = true },
-        modifier = Modifier.size(barButtonSize).testTag("sidebar-options"),
-        shape = CircleShape,
-        color = RiverPilotPalette.card,
-        border = BorderStroke(0.5.dp, RiverPilotPalette.border),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                painterResource(R.drawable.ic_more_horiz),
-                contentDescription = stringResource(R.string.sidebar_options),
-                modifier = Modifier.size(20.dp),
-                tint = RiverPilotPalette.ink,
-            )
-        }
+    HeaderButton("sidebar-options", if (joined) HeaderSlot.End else HeaderSlot.Single, onClick = { open = true }) {
+        Icon(
+            painterResource(R.drawable.ic_more_horiz),
+            contentDescription = stringResource(R.string.sidebar_options),
+            modifier = Modifier.size(24.dp),
+            tint = RiverPilotPalette.ink,
+        )
     }
     PilotMenu(open, { open = false }, width = 336.dp) {
         if (placement != Placement.Retired) {
@@ -1033,13 +1030,13 @@ internal fun ConnectionStatusButton(
         }
         Surface(
             onClick = if (offline) onOffline else onSettings,
-            modifier = target.height(barButtonSize),
+            modifier = target.height(RiverPilotMetrics.touchTarget),
             shape = CircleShape,
             color = RiverPilotPalette.card,
             border = BorderStroke(0.5.dp, RiverPilotPalette.border),
         ) {
             Row(
-                Modifier.padding(start = 5.dp, end = if (compact) 5.dp else 14.dp),
+                Modifier.padding(start = rootControlInset, end = if (compact) rootControlInset else 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(Modifier.size(rootControlSize).background(RiverPilotPalette.ink, CircleShape), contentAlignment = Alignment.Center) {

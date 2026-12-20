@@ -1,5 +1,6 @@
 package ai.river.pilot.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,10 +18,12 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -65,6 +68,7 @@ internal fun PilotSheet(
     locked: Boolean = false,
     dismissOnBack: Boolean = true,
     fillViewport: Boolean = false,
+    containerColor: Color = RiverPilotPalette.colors.canvas,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     LocalSheetCount.current?.let { count ->
@@ -95,7 +99,7 @@ internal fun PilotSheet(
         scrimColor = Color.Black.copy(alpha = 0.50f),
         // Keep Material's expand/collapse accessibility actions without the visible grabber.
         dragHandle = { Spacer(Modifier.width(48.dp).height(4.dp)) },
-        containerColor = RiverPilotPalette.colors.canvas,
+        containerColor = containerColor,
         contentColor = RiverPilotPalette.ink,
     ) {
         val keyboard = WindowInsets.ime.getBottom(density) > 0
@@ -170,6 +174,64 @@ internal fun SheetHeader(
                 trailing?.invoke()
             }
             if (stacked) headingText(Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+internal fun CenteredSheetHeader(
+    title: String,
+    label: String,
+    onNavigate: () -> Unit,
+    modifier: Modifier = Modifier,
+    leading: Boolean = false,
+    enabled: Boolean = true,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+        val side = 86.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val stacked = maxWidth < side * 2 + 116.dp
+        val button: @Composable () -> Unit = {
+            TextButton(
+                onClick = onNavigate,
+                enabled = enabled,
+                modifier = modifier.heightIn(min = RiverPilotMetrics.touchTarget),
+                shape = CircleShape,
+                colors =
+                    ButtonDefaults.textButtonColors(
+                        containerColor = RiverPilotPalette.card,
+                        contentColor = RiverPilotPalette.ink,
+                    ),
+                border = BorderStroke(0.5.dp, RiverPilotPalette.colors.border),
+                contentPadding = PaddingValues(horizontal = 16.dp),
+            ) {
+                Text(label, style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+        Column {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = if (leading) Arrangement.Start else Arrangement.End,
+            ) {
+                button()
+            }
+            if (stacked)
+                Text(
+                    title,
+                    Modifier.fillMaxWidth().semantics { heading() },
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+        }
+        if (!stacked) {
+            Text(
+                title,
+                Modifier.align(Alignment.Center).padding(horizontal = side).semantics { heading() },
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.titleMedium,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
     }
 }

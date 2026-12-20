@@ -100,9 +100,10 @@ sit beside it in its preset file, and NOTICE lists them.
 Providers add up: each one adds its models to the model picker, under its
 own heading, and any number can stand side by side, more than one of a kind
 too. Adding a preset again names the new providers apart (**OpenAI 2**), and
-any provider can be renamed. Adding a sign-in preset again adds another
-account beside the first, with its own sign-in; ChatGPT's sign-in holds one
-account per host.
+any provider can be renamed. Adding a sign-in preset again normally adds
+another account. For ChatGPT and the River Pilot plan, **Add provider**
+opens the existing account on this computer instead. Sign out there to
+switch accounts. Accounts saved by earlier versions stay available.
 
 At first run, River Pilot offers **Use your own providers** beside a **Sign in to
 …** button for each sign-in preset marked `firstRun`, and chooses neither for

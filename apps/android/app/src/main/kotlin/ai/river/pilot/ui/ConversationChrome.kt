@@ -3,9 +3,6 @@ package ai.river.pilot.ui
 import ai.river.pilot.R
 import ai.river.pilot.kit.ActionFeedback
 import ai.river.pilot.kit.ModelList
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,7 +16,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.foundation.border
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,14 +41,12 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -61,10 +58,7 @@ import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.lerp
-import androidx.compose.ui.util.lerp
 
 internal object ConversationColors {
     private val dark: Boolean @Composable get() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -141,6 +135,21 @@ private fun JumpToLatest(modifier: Modifier, onClick: () -> Unit) {
     }
 }
 
+// The card and its controls use the same neutral light/dark pair in both entry points.
+@Composable
+internal fun ComposerSurface(focused: Boolean, content: @Composable () -> Unit) {
+    RiverPilotTheme(dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = ConversationColors.card,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = if (focused) 0.20f else 0.11f)),
+            shadowElevation = 1.dp,
+            content = content,
+        )
+    }
+}
+
 private enum class ComposerSlot {
     Attachments,
     TextField,
@@ -157,13 +166,11 @@ internal fun ConversationComposer(
     onAttach: (() -> Unit)? = null, canAttach: Boolean = false,
     /** Inline model selector label; null when model selection is unavailable or while answering a question. */
     modelLabel: ComposerModelLabel? = null, canChooseModel: Boolean = false, onChooseModel: (() -> Unit)? = null,
-    /** Keeps the composer expanded while an associated modal (such as the model sheet) is open. */
-    keepExpanded: Boolean = false,
+    modelPickerOpen: Boolean = false,
     dictation: DictationControls? = null,
     sendOptionsOpen: Boolean = false,
     onQueueAfterTurn: (() -> Unit)? = null,
     composerFocus: FocusRequester = remember { FocusRequester() },
-    hasAttachments: Boolean = false,
     attachments: @Composable () -> Unit = {},
 ) {
     LocalChatRecompositionObserver.current?.let { observer ->
@@ -174,9 +181,6 @@ internal fun ConversationComposer(
     dictation?.problem?.let { problem ->
         DictationProblem(problem, dictation)
     }
-    val colors = MaterialTheme.colorScheme
-    val control = ConversationColors.control
-    val controlBorder = ConversationColors.controlBorder
     val placeholder = when {
         writtenAnswer -> "Or answer in your own words…"
         onQueueAfterTurn != null -> stringResource(R.string.conversation_hold_to_queue)
@@ -189,34 +193,22 @@ internal fun ConversationComposer(
     val ime = WindowInsets.ime
     val imeVisible by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
     var hadIme by remember { mutableStateOf(false) }
-    LaunchedEffect(imeVisible, keepExpanded, text.isEmpty()) {
+    LaunchedEffect(imeVisible, modelPickerOpen, text.isEmpty()) {
         if (imeVisible) {
             hadIme = true
         } else if (hadIme) {
             hadIme = false
-            if (!keepExpanded && text.isEmpty()) {
+            if (!modelPickerOpen && text.isEmpty()) {
                 focusManager.clearFocus()
             }
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
         val innerMaxHeight = (maxHeight - 8.dp).coerceAtLeast(0.dp)
-        val canFitTwoRows = innerMaxHeight >= RiverPilotMetrics.touchTarget * 2
-        val expanded = canFitTwoRows && (session != null || hasAttachments || showModelPill && (focused || text.isNotEmpty() || keepExpanded))
-        val progress by animateFloatAsState(
-            targetValue = if (expanded) 1f else 0f,
-            animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 550f),
-            label = "composerExpand",
-        )
-        val p = if (canFitTwoRows) progress.coerceIn(0f, 1f) else 0f
+        // A docked answer has no model or attachment controls; keep room for the choices above it.
+        val canFitTwoRows = (!writtenAnswer || session != null) && innerMaxHeight >= RiverPilotMetrics.touchTarget * 2
         val maxHeightPx = with(density) { (maxHeight / 2).roundToPx() }
-        Surface(
-            shape = RoundedCornerShape(lerp(28.dp, 24.dp, p)),
-            color = ConversationColors.card,
-            contentColor = colors.onSurface,
-            border = BorderStroke(0.5.dp, if (focused) RiverPilotPalette.subtle else controlBorder),
-            shadowElevation = 2.dp,
-        ) {
+        ComposerSurface(focused) {
             Layout(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                 content = {
@@ -232,12 +224,7 @@ internal fun ConversationComposer(
                             editable = editable,
                             placeholder = placeholder,
                             shortHint = !writtenAnswer && onQueueAfterTurn != null,
-                            padding = PaddingValues(
-                                start = lerp(if (onAttach != null) 4.dp else 12.dp, 10.dp, p),
-                                end = lerp(4.dp, 10.dp, p),
-                                top = lerp(8.dp, 10.dp, p),
-                                bottom = lerp(8.dp, 6.dp, p),
-                            ),
+                            padding = if (canFitTwoRows) composerPadding else PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                             onFocusChange = { focused = it },
                             modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
                         )
@@ -249,22 +236,13 @@ internal fun ConversationComposer(
                     }
                     if (session != null && canFitTwoRows) {
                         Box(Modifier.layoutId(ComposerSlot.ModelPill).clipToBounds()) { DictationMeter(session) }
-                    } else if (showModelPill && canFitTwoRows && (expanded || p > 0.01f)) {
-                        val pillAlpha = ((p - 0.1f) / 0.9f).coerceIn(0f, 1f)
-                        val direction = LocalLayoutDirection.current
-                        Box(Modifier.layoutId(ComposerSlot.ModelPill).clipToBounds()) {
-                            ComposerModelPill(
-                                label = checkNotNull(modelLabel),
-                                enabled = expanded && canChooseModel,
-                                onClick = checkNotNull(onChooseModel),
-                                control = control,
-                                modifier = Modifier.graphicsLayer {
-                                    val slide = minOf(size.width, 40.dp.toPx())
-                                    translationX = (if (direction == LayoutDirection.Rtl) slide else -slide) * (1f - p)
-                                    alpha = pillAlpha
-                                },
-                            )
-                        }
+                    } else if (showModelPill && canFitTwoRows) {
+                        ComposerModelPill(
+                            label = checkNotNull(modelLabel),
+                            enabled = canChooseModel,
+                            onClick = checkNotNull(onChooseModel),
+                            modifier = Modifier.layoutId(ComposerSlot.ModelPill),
+                        )
                     }
                     Box(Modifier.layoutId(ComposerSlot.Trailing)) {
                         Row(
@@ -272,7 +250,7 @@ internal fun ConversationComposer(
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             if (stop != null) {
-                                ComposerStopButton(stop, canStop, onStop, control, controlBorder)
+                                ComposerStopButton(stop, canStop, onStop)
                             }
                             if (dictation != null && (session != null || editable && dictation.ready)) {
                                 SideEffect { showedMic = true }
@@ -281,7 +259,10 @@ internal fun ConversationComposer(
                                 // Reserve the slot during preflight and never put Stop under a second tap.
                                 Spacer(Modifier.size(RiverPilotMetrics.touchTarget))
                             }
-                            ComposerSendButton(writtenAnswer, canSend && session == null, onSend, onQueueAfterTurn, sendOptionsOpen)
+                            ComposerSendButton(
+                                if (writtenAnswer) "Send written answer" else stringResource(R.string.common_send),
+                                canSend && session == null, onSend, onQueueAfterTurn, sendOptionsOpen,
+                            )
                         }
                     }
                 },
@@ -294,7 +275,7 @@ internal fun ConversationComposer(
                 val files = measurables.first { it.layoutId == ComposerSlot.Attachments }
                     .measure(Constraints(maxWidth = width, maxHeight = fileBudget))
                 val incomingMaxH = if (constraints.hasBoundedHeight) constraints.maxHeight - files.height else Constraints.Infinity
-                val preferredMaxH = maxOf(lerp(minTouch, minTouch * 2, p), maxHeightPx)
+                val preferredMaxH = maxOf(if (canFitTwoRows) minTouch * 2 else minTouch, maxHeightPx)
                 val maxCardHeight = minOf(preferredMaxH, incomingMaxH).coerceAtLeast(0)
                 val loose = Constraints(maxWidth = width, maxHeight = maxCardHeight)
                 val trailing = measurables.first { it.layoutId == ComposerSlot.Trailing }.measure(loose)
@@ -308,39 +289,25 @@ internal fun ConversationComposer(
                         .firstOrNull { it.layoutId == ComposerSlot.ModelPill }
                         ?.measure(Constraints(maxWidth = pillMaxW, maxHeight = maxCardHeight))
 
-                val bottomRowCollapsedH = maxOf(attachH, trailing.height).coerceAtMost(incomingMaxH)
-                val bottomRowExpandedH = maxOf(bottomRowCollapsedH, modelPill?.height ?: 0).coerceAtMost(incomingMaxH)
-                val fitsTwoRows = incomingMaxH >= bottomRowExpandedH + minTouch
-                val effectiveP = if (fitsTwoRows) p else 0f
-                val bottomRowH = lerp(bottomRowCollapsedH, bottomRowExpandedH, effectiveP)
-                val expandedBudgetH =
-                    if (fitsTwoRows) minOf(maxOf(maxCardHeight, bottomRowExpandedH + minTouch), incomingMaxH)
-                    else maxCardHeight
-
-                val collapsedTextW = (width - attachW - trailing.width).coerceAtLeast(0)
-                val textW = lerp(collapsedTextW, width, effectiveP).coerceAtLeast(0)
-                val textMaxH =
-                    lerp(maxCardHeight, (expandedBudgetH - bottomRowExpandedH).coerceAtLeast(0), effectiveP)
-                        .coerceIn(0, incomingMaxH)
+                val bottomRowH = maxOf(attachH, trailing.height, modelPill?.height ?: 0)
+                val fitsTwoRows = canFitTwoRows && incomingMaxH >= bottomRowH + minTouch
+                val textW = if (fitsTwoRows) width else (width - attachW - trailing.width).coerceAtLeast(0)
+                val textMaxH = if (fitsTwoRows) maxOf(minTouch, maxCardHeight - bottomRowH) else maxCardHeight
                 val textField =
                     measurables
                         .first { it.layoutId == ComposerSlot.TextField }
                         .measure(Constraints(minWidth = textW, maxWidth = textW, minHeight = 0, maxHeight = textMaxH))
 
-                val collapsedTotalH = maxOf(textField.height, bottomRowCollapsedH).coerceAtMost(maxCardHeight)
-                val expandedTotalH = (textField.height + bottomRowExpandedH).coerceAtMost(expandedBudgetH)
-                val totalH =
-                    lerp(collapsedTotalH, expandedTotalH, effectiveP)
-                        .coerceIn((constraints.minHeight - files.height).coerceAtLeast(0), incomingMaxH)
+                val contentH = if (fitsTwoRows) textField.height + bottomRowH else maxOf(textField.height, bottomRowH)
+                val totalH = contentH.coerceIn((constraints.minHeight - files.height).coerceAtLeast(0), incomingMaxH)
 
                 layout(width, files.height + totalH) {
                     files.placeRelative(0, 0)
-                    val textX = lerp(attachW, 0, effectiveP)
-                    val textY0 = (totalH - textField.height).coerceAtLeast(0)
-                    val textY = lerp(textY0, 0, effectiveP)
+                    val textX = if (fitsTwoRows) 0 else attachW
+                    val textY = if (fitsTwoRows) 0 else totalH - textField.height
                     textField.placeRelative(textX, files.height + textY)
 
-                    if (modelPill != null && effectiveP > 0.01f) {
+                    if (modelPill != null && fitsTwoRows) {
                         val pillY = (totalH - bottomRowH + (bottomRowH - modelPill.height) / 2).coerceIn(0, (totalH - modelPill.height).coerceAtLeast(0))
                         modelPill.placeRelative(pillLeft, files.height + pillY, zIndex = 0f)
                     }
@@ -356,16 +323,21 @@ internal fun ConversationComposer(
     }
 }
 
+private val composerPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 6.dp)
+
 @Composable
-private fun ComposerTextField(
+internal fun ComposerTextField(
     text: String,
     onChange: (String) -> Unit,
     editable: Boolean,
     placeholder: String,
-    shortHint: Boolean,
-    padding: PaddingValues,
     onFocusChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    shortHint: Boolean = false,
+    padding: PaddingValues = composerPadding,
+    tag: String = "composer",
+    maxLines: Int = 6,
+    alignment: Alignment = Alignment.CenterStart,
 ) {
     val colors = MaterialTheme.colorScheme
     // Keep the IME selection while typing. A quote or other external edit leaves the caret
@@ -380,17 +352,17 @@ private fun ComposerTextField(
             if (it.text != text) onChange(it.text)
         },
         enabled = editable,
-        maxLines = 6,
+        maxLines = maxLines,
         modifier =
             modifier
                 .heightIn(min = RiverPilotMetrics.touchTarget)
                 .onFocusChanged { onFocusChange(it.isFocused) }
-                .testTag("composer")
+                .testTag(tag)
                 .semantics { contentDescription = placeholder },
         cursorBrush = SolidColor(colors.onSurface),
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
         decorationBox = { field ->
-            Box(Modifier.padding(padding), contentAlignment = Alignment.CenterStart) {
+            Box(Modifier.fillMaxWidth().padding(padding), contentAlignment = alignment) {
                 if (text.isEmpty()) {
                     if (shortHint) {
                         SteerHint(placeholder)
@@ -427,9 +399,10 @@ private fun SteerHint(full: String) {
 }
 
 @Composable
-private fun ComposerAttachButton(
+internal fun ComposerAttachButton(
     onAttach: () -> Unit,
     canAttach: Boolean,
+    tag: String = "attach",
 ) {
     val colors = MaterialTheme.colorScheme
     val attachTint = if (canAttach) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)
@@ -439,7 +412,7 @@ private fun ComposerAttachButton(
                 .size(RiverPilotMetrics.touchTarget)
                 .clip(CircleShape)
                 .clickable(enabled = canAttach, role = Role.Button, onClick = onAttach)
-                .testTag("attach"),
+                .testTag(tag),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -452,14 +425,15 @@ private fun ComposerAttachButton(
 }
 
 @Composable
-private fun ComposerModelPill(
+internal fun ComposerModelPill(
     label: ComposerModelLabel,
     enabled: Boolean,
     onClick: () -> Unit,
-    control: Color,
     modifier: Modifier = Modifier,
+    tag: String = "composer-model",
 ) {
     val colors = MaterialTheme.colorScheme
+    val control = ConversationColors.control
     val pillFill = if (enabled) control else control.copy(alpha = 0.55f)
     val pillContent = if (enabled) colors.onSurface else colors.onSurfaceVariant
     Box(
@@ -474,7 +448,7 @@ private fun ComposerModelPill(
                     onClickLabel = stringResource(R.string.conversation_choose_model),
                     onClick = onClick,
                 )
-                .testTag("composer-model"),
+                .testTag(tag),
         contentAlignment = Alignment.CenterStart,
     ) {
         Surface(shape = CircleShape, color = pillFill) {
@@ -483,33 +457,29 @@ private fun ComposerModelPill(
     }
 }
 
-/** Reserve whole effort and window labels, dropping the window and chevron before effort. */
+/** Keep a whole effort label ahead of the optional context window when space is tight. */
 @Composable
 private fun ModelPillText(label: ComposerModelLabel, color: Color) {
     Layout(
         modifier =
             Modifier.heightIn(min = 38.dp)
-                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .padding(horizontal = 14.dp, vertical = 6.dp)
                 .clearAndSetSemantics { text = AnnotatedString(label.full) },
         content = {
-            Icon(
-                painterResource(R.drawable.ic_composer_model),
-                null,
-                Modifier.size(16.dp),
-                tint = color,
-            )
             for ((index, part) in
                 listOfNotNull(label.model, label.effort, label.window).withIndex()) {
                 Text(
                     part,
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Normal,
+                    fontSize = 13.sp,
+                    letterSpacing = 0.sp,
                     color = if (index == 0) color else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(16.dp), tint = color)
         },
     ) { children, constraints ->
         val gap = 4.dp.roundToPx()
@@ -517,20 +487,15 @@ private fun ModelPillText(label: ComposerModelLabel, color: Color) {
         var remaining = constraints.maxWidth
         val suffix =
             children
-                .subList(2, children.lastIndex)
+                .drop(1)
                 .map { it.measure(loose) }
                 .takeWhile { part ->
                     val fits = part.width + gap + 24.dp.roundToPx() <= remaining
                     if (fits) remaining -= part.width + gap
                     fits
                 }
-        val model = children[1].measure(loose.copy(maxWidth = remaining))
-        // Decoration never displaces a character of the model or its settings.
-        remaining -= model.width
-        val chevron = children.last().measure(loose).takeIf { it.width + gap <= remaining }
-        if (chevron != null) remaining -= chevron.width + gap
-        val icon = children.first().measure(loose).takeIf { it.width + gap <= remaining }
-        val parts = listOfNotNull(icon, model) + suffix + listOfNotNull(chevron)
+        val model = children.first().measure(loose.copy(maxWidth = remaining))
+        val parts = listOf(model) + suffix
         val height = maxOf(constraints.minHeight, parts.maxOf { it.height })
         val width = parts.sumOf { it.width } + gap * (parts.size - 1)
         layout(maxOf(constraints.minWidth, width), height) {
@@ -548,13 +513,10 @@ private fun ComposerStopButton(
     stop: ActionFeedback,
     canStop: Boolean,
     onStop: () -> Unit,
-    control: Color,
-    controlBorder: Color,
 ) {
     val colors = MaterialTheme.colorScheme
     val enabled = canStop && stop.canSubmit
-    val stopTint = if (enabled) RiverPilotPalette.error else colors.onSurface.copy(alpha = 0.38f)
-    val stopFill = if (enabled) control else control.copy(alpha = 0.55f)
+    val stopTint = colors.onSurface.copy(alpha = if (enabled || !stop.canSubmit) 1f else 0.38f)
     Box(
         modifier =
             Modifier
@@ -565,37 +527,31 @@ private fun ComposerStopButton(
                 .semantics { contentDescription = stop.title("Stop", pending = "Stopping…") },
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
-            modifier = Modifier.size(34.dp),
-            shape = CircleShape,
-            color = stopFill,
-            border = BorderStroke(1.dp, if (enabled) stopTint else controlBorder),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                if (stop.canSubmit) {
-                    Box(Modifier.size(11.dp).background(stopTint, RoundedCornerShape(2.dp)))
-                } else {
-                    CircularProgressIndicator(Modifier.size(18.dp), color = stopTint, strokeWidth = 2.dp)
-                }
+        Box(Modifier.size(38.dp).background(ConversationColors.control, CircleShape), contentAlignment = Alignment.Center) {
+            if (stop.canSubmit) {
+                Box(Modifier.size(13.dp).border(1.5.dp, stopTint, RoundedCornerShape(3.dp)))
+            } else {
+                CircularProgressIndicator(Modifier.size(18.dp), color = stopTint, strokeWidth = 2.dp)
             }
         }
     }
 }
 
 @Composable
-private fun ComposerSendButton(
-    writtenAnswer: Boolean,
+internal fun ComposerSendButton(
+    sendLabel: String,
     canSend: Boolean,
     onSend: () -> Unit,
-    onQueueAfterTurn: (() -> Unit)?,
-    initiallyOpen: Boolean,
+    onQueueAfterTurn: (() -> Unit)? = null,
+    initiallyOpen: Boolean = false,
+    tag: String = "send",
+    starting: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     Box {
         val offersQueue = canSend && onQueueAfterTurn != null
         var menu by remember { mutableStateOf(initiallyOpen) }
         LaunchedEffect(offersQueue) { if (!offersQueue) menu = false }
-        val sendLabel = if (writtenAnswer) "Send written answer" else "Send"
         val sendModifier =
             Modifier.size(RiverPilotMetrics.touchTarget)
                 .clip(CircleShape)
@@ -607,18 +563,15 @@ private fun ComposerSendButton(
                     onClickLabel = sendLabel,
                     onClick = onSend,
                 )
-                .testTag("send")
+                .testTag(tag)
+                .semantics { contentDescription = sendLabel }
         Box(sendModifier, contentAlignment = Alignment.Center) {
             Box(
                 Modifier.size(40.dp).background(ConversationColors.send.copy(alpha = if (canSend) 1f else 0.48f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    painterResource(R.drawable.ic_thread_arrow_up),
-                    sendLabel,
-                    Modifier.size(20.dp),
-                    tint = colors.onPrimary,
-                )
+                if (starting) CircularProgressIndicator(Modifier.size(18.dp), color = colors.onPrimary, strokeWidth = 2.dp)
+                else Icon(painterResource(R.drawable.ic_thread_arrow_up), null, Modifier.size(20.dp), tint = colors.onPrimary)
             }
         }
         if (onQueueAfterTurn != null && canSend) {

@@ -184,6 +184,61 @@ class ThreadMarkTest {
         )
         assertEquals(ThreadMark.Quiet, parentMark(child.copy(delegation = "finished"), reviewer))
         assertEquals(
+            ThreadMark.Blocked,
+            parentMark(
+                child.copy(delegation = "finished"),
+                reviewer.copy(status = ThreadStatus.Waiting),
+            ),
+        )
+        assertEquals(
+            ThreadMark.Quiet,
+            parentMark(
+                reviewer.copy(
+                    parent = idle.id,
+                    delegation = "finished",
+                    status = ThreadStatus.Killed,
+                )
+            ),
+        )
+        assertEquals(
+            ThreadMark.Quiet,
+            parentMark(
+                reviewer.copy(
+                    parent = idle.id,
+                    delegation = "finished",
+                    status = ThreadStatus.Failed,
+                )
+            ),
+        )
+        val retiredParent = idle.copy(placement = Placement.Retired)
+        val retiredReviewer =
+            reviewer.copy(
+                parent = retiredParent.id,
+                placement = Placement.Retired,
+                status = ThreadStatus.Killed,
+            )
+        val retiredHost =
+            HostState(
+                "host",
+                "Computer",
+                true,
+                0,
+                Fixtures.snapshot()
+                    .copy(
+                        threads = listOf(retiredParent, retiredReviewer),
+                        sidebarThreads = null,
+                        items = emptyList(),
+                        alerts = emptyMap(),
+                    ),
+            )
+        assertEquals(
+            ThreadMark.Quiet,
+            ThreadTriage.sections(listOf(retiredHost), "host", Placement.Retired)
+                .flatMap { it.rows }
+                .first { it.key.thread == retiredParent.id }
+                .mark,
+        )
+        assertEquals(
             ThreadMark.Quiet,
             parentMark(child.copy(indicator = ThreadIndicator(conversation = true))),
         )

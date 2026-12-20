@@ -39,7 +39,15 @@ import ai.river.pilot.kit.ThreadSyncStatus
 import ai.river.pilot.kit.TranscriptEntry
 import ai.river.pilot.kit.TurnReading
 import androidx.compose.foundation.background
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -225,6 +233,7 @@ fun ThreadScreen(
                 initialFallbackHostInfo(store, key, pairedHostIds, pairedName)
             }
         )
+    val sync by remember(store, key) { store.syncStatus(key) }.collectAsStateWithLifecycle(remember(store, key) { store.currentSyncStatus(key) })
     val unpairedHost = fallbackInfo?.unpaired == true
     val ownerHostName = fallbackInfo?.ownerHostName
     val fallbackTitle = fallbackInfo?.fallbackTitle
@@ -280,8 +289,10 @@ fun ThreadScreen(
     }
     LaunchedEffect(thread?.status?.isBusy) { if (thread?.status?.isBusy != true) stop = stop.reconcile(effectConfirmed = true) }
 
+    val reconnecting = (sync as? ThreadSyncStatus.Reconnecting)?.takeUnless { unpairedHost }
     ConversationScaffold(
         onBack,
+        reconnecting = reconnecting != null,
         title = {
                     // A child can run on another computer. Resolve the same families as the sidebar,
                     // off the UI thread. Keep the subscription across turns so a status change
@@ -308,12 +319,15 @@ fun ThreadScreen(
                             }.flowOn(Dispatchers.Default)
                         }.collectAsStateWithLifecycle(initialValue = null).value
                     if (thread == null || (needsFamily && family?.first != key)) {
-                        Text(
-                            thread?.title ?: fallbackTitle ?: stringResource(R.string.conversation_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Column {
+                            Text(
+                                thread?.title ?: fallbackTitle ?: stringResource(R.string.conversation_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (reconnecting != null) ReconnectingSubtitle(reconnecting)
+                        }
                     } else {
                         val multipleHosts by
                             remember(store) {
@@ -326,7 +340,7 @@ fun ThreadScreen(
                             } else null
                         val live = !host.hubCopy && isHostConnected(host, connection, links, pairings)
                         val silence by store.silentSince.collectAsStateWithLifecycle()
-                        ThreadHeading(thread, host, computer, live, threadPRBadge(openPrs, live), family?.second, silence[key.host])
+                        ThreadHeading(thread, host, computer, live, threadPRBadge(openPrs, live), family?.second, silence[key.host], reconnecting)
                     }
                 },
         actions = {
@@ -358,7 +372,7 @@ fun ThreadScreen(
     ) {
             if (host?.snapshot != null && thread != null) {
                 ThreadLinks(model, key) {
-                    Conversation(model, key, host, thread, list, draft, transientInput, scroll, stop.feedback, changingReadState, showTimes, navigation, finding, onCloseFind = { finding = false }, readingWork = work != null, choosingModel = choosingModel, onWork = onWork, onChooseModel = onChooseModel, onStop = stopTurn@{
+                    Conversation(model, key, host, thread, sync, list, draft, transientInput, scroll, stop.feedback, changingReadState, showTimes, navigation, finding, onCloseFind = { finding = false }, readingWork = work != null, choosingModel = choosingModel, onWork = onWork, onChooseModel = onChooseModel, onStop = stopTurn@{
                         val begun = stop.begin() ?: return@stopTurn
                         val request = begun.request ?: return@stopTurn
                         stop = begun
@@ -403,7 +417,7 @@ fun ThreadScreen(
                 Column(Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
                     DraftRecovery(model, key)
                 }
-                if (!unpairedHost) SyncStrip(model, key)
+                if (!unpairedHost) SyncStrip(key, sync)
             }
     }
     if (navigation.documents) ThreadDocuments(model, key.host) { navigation.documents = false }
@@ -419,28 +433,70 @@ fun ThreadScreen(
     }
 }
 
+internal enum class HeaderSlot(val shape: Shape) {
+    Single(CircleShape),
+    Start(RoundedCornerShape(RiverPilotMetrics.touchTarget / 2, 8.dp, 8.dp, RiverPilotMetrics.touchTarget / 2)),
+    End(RoundedCornerShape(8.dp, RiverPilotMetrics.touchTarget / 2, RiverPilotMetrics.touchTarget / 2, 8.dp)),
+}
+
+internal val headerButtonGap = 2.dp
+
+@Composable
+internal fun HeaderButton(
+    tag: String,
+    slot: HeaderSlot,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val pressed by interactions.collectIsPressedAsState()
+    val focused by interactions.collectIsFocusedAsState()
+    val scale by animateFloatAsState(if (pressed && enabled) 1.08f else 1f, label = "headerPress")
+    val dark = RiverPilotPalette.tabHeader.luminance() < 0.5f
+    val fill = when {
+        !dark -> androidx.compose.ui.graphics.Color.White
+        RiverPilotPalette.tabHeader == RiverPilotPalette.inset -> RiverPilotPalette.card
+        else -> RiverPilotPalette.inset
+    }
+    Box(
+        modifier.size(RiverPilotMetrics.touchTarget)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .background(if (focused) RiverPilotPalette.colors.selected else fill, slot.shape)
+            .clickable(interactionSource = interactions, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) { content() }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ConversationScaffold(
     onBack: () -> Unit,
     title: @Composable () -> Unit,
     actions: @Composable () -> Unit,
+    reconnecting: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Scaffold(
         modifier = Modifier.imePadding(),
         containerColor = RiverPilotPalette.tabHeader, contentColor = MaterialTheme.colorScheme.onSurface,
         topBar = {
-            Row(
-                Modifier.fillMaxWidth().windowInsetsPadding(TopAppBarDefaults.windowInsets)
-                    .heightIn(min = 64.dp).padding(start = 4.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onBack, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("back")) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back))
+            BoxWithConstraints(Modifier.fillMaxWidth().windowInsetsPadding(TopAppBarDefaults.windowInsets)) {
+                val stack = reconnecting && maxWidth < 360.dp * LocalDensity.current.fontScale
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                    Row(Modifier.heightIn(min = 64.dp).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        HeaderButton("back", HeaderSlot.Single, onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back))
+                        }
+                        Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
+                            if (!stack) title()
+                        }
+                        actions()
+                    }
+                    if (stack) Box(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) { title() }
                 }
-                Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) { title() }
-                actions()
             }
         },
     ) { padding ->
@@ -468,28 +524,15 @@ internal fun ConversationMenu(
     initialMenu: ThreadMenuPage? = null,
     extraActions: @Composable (dismiss: () -> Unit) -> Unit,
 ) {
-    val segment = Modifier.size(RiverPilotMetrics.touchTarget)
-    val outer = RiverPilotMetrics.touchTarget / 2
-    val inner = 8.dp
-    val header = RiverPilotPalette.tabHeader
-    val fill = when {
-        header == RiverPilotPalette.inset -> ConversationColors.page
-        header.luminance() < 0.5f -> RiverPilotPalette.inset
-        else -> RiverPilotPalette.card
-    }
-    IconButton(
-        onClick = onFind,
-        modifier = segment.background(fill, RoundedCornerShape(outer, inner, inner, outer)).testTag("find-in-thread"),
-    ) {
+    HeaderButton("find-in-thread", HeaderSlot.Start, onFind) {
         Icon(Icons.Filled.Search, stringResource(R.string.find_in_thread))
     }
-    Spacer(Modifier.size(2.dp))
+    Spacer(Modifier.size(headerButtonGap))
     var menu by rememberSaveable(key.host, key.thread) { mutableStateOf(initialMenu) }
     Box {
-        IconButton(
-            onClick = { menu = ThreadMenuPage.Actions },
-            enabled = !changingReadState,
-            modifier = segment.background(fill, RoundedCornerShape(inner, outer, outer, inner)).testTag("thread-menu"),
+        HeaderButton(
+            "thread-menu", HeaderSlot.End,
+            onClick = { menu = ThreadMenuPage.Actions }, enabled = !changingReadState,
         ) {
             if (changingReadState) {
                 val label = stringResource(R.string.conversation_updating_read_status)
@@ -537,6 +580,7 @@ internal fun ThreadHeading(
     live: Boolean = host.online && !host.hubCopy, pullRequest: ThreadPRBadge? = null,
     children: ChildWork? = null,
     silentSince: String? = null,
+    reconnecting: ThreadSyncStatus.Reconnecting? = null,
 ) {
     val snapshot = host.snapshot
     val alerts = snapshot?.alerts?.get(thread.id) ?: 0
@@ -563,6 +607,10 @@ internal fun ThreadHeading(
                 style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             ThreadBadges(pullRequest, waiting)
         }
+        if (reconnecting != null) {
+            ReconnectingSubtitle(reconnecting)
+            return@Column
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             StateMark(mark, dimension = 12.sp, unread = thread.unread)
             if (computer != null || !live) ComputerMark(computer ?: host.name, live, host.syncing)
@@ -583,6 +631,23 @@ internal fun ThreadHeading(
     }
 }
 
+@Composable
+private fun ReconnectingSubtitle(status: ThreadSyncStatus.Reconnecting) {
+    Row(
+        Modifier.testTag("thread-connection").semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val color = MaterialTheme.colorScheme.onSurfaceVariant
+        CircularProgressIndicator(Modifier.size(12.dp), color = color, strokeWidth = 1.5.dp)
+        Text(
+            stringResource(if (status.reason == null) R.string.conversation_relay_connecting else R.string.conversation_relay_reconnecting),
+            style = MaterialTheme.typography.labelMedium,
+            color = color, maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 /** How long "Up to date" stays after a check, so the reader sees that it finished. */
 private const val UP_TO_DATE_MILLIS = 2_000L
 
@@ -593,13 +658,7 @@ private const val UP_TO_DATE_MILLIS = 2_000L
  * a check and then goes; a thread that is current when it opens shows no line.
  */
 @Composable
-private fun SyncStrip(
-    model: AppModel,
-    key: ThreadKey,
-) {
-    val store = model.store
-    val current by remember(key) { store.syncStatus(key) }.collectAsStateWithLifecycle(remember(key) { store.currentSyncStatus(key) })
-    val status = current
+private fun SyncStrip(key: ThreadKey, status: ThreadSyncStatus) {
     var settled by remember(key) { mutableStateOf(true) }
     LaunchedEffect(key, status) {
         if (status == ThreadSyncStatus.UpToDate) {
@@ -614,10 +673,10 @@ private fun SyncStrip(
 }
 
 @Composable
-internal fun ThreadSyncStrip(status: ThreadSyncStatus) {
+private fun ThreadSyncStrip(status: ThreadSyncStatus) {
     val text =
         when (status) {
-            is ThreadSyncStatus.Reconnecting -> stringResource(if (status.reason == null) R.string.conversation_relay_connecting else R.string.conversation_relay_reconnecting)
+            is ThreadSyncStatus.Reconnecting -> return // The navigation subtitle already shows this.
             is ThreadSyncStatus.HostAway -> {
                 val name = status.name ?: stringResource(R.string.conversation_default_desktop)
                 val seen = status.lastSeenMillis
@@ -629,7 +688,7 @@ internal fun ThreadSyncStrip(status: ThreadSyncStatus) {
             ThreadSyncStatus.UpToDate, ThreadSyncStatus.Gone -> stringResource(R.string.conversation_sync_current)
             is ThreadSyncStatus.Failed -> stringResource(R.string.conversation_sync_failed)
         }
-    val stale = status is ThreadSyncStatus.Failed || (status is ThreadSyncStatus.Reconnecting && status.reason != null)
+    val stale = status is ThreadSyncStatus.Failed
     Column(Modifier.fillMaxWidth().testTag("sync-status")) {
         if (status.isBusy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp)) else Spacer(Modifier.height(2.dp))
         Text(
@@ -859,6 +918,7 @@ private fun ColumnScope.Conversation(
     key: ThreadKey,
     host: HostState,
     thread: RiverPilotThread,
+    sync: ThreadSyncStatus,
     list: LazyListState,
     draftState: MessageDraft,
     transientInput: MutableState<Boolean>,
@@ -1323,7 +1383,7 @@ private fun ColumnScope.Conversation(
             }
             item(key = BOTTOM) {}
         }
-        SyncStrip(model, key)
+        SyncStrip(key, sync)
         if (request != null) RequestDock(
             request, selected, requests.size, minimized,
             hasHistory = entries.isNotEmpty() || pending.isNotEmpty() || queued.isNotEmpty(),
@@ -1532,9 +1592,8 @@ private fun ConversationComposerBar(
                 keyboard?.hide()
                 onChooseModel()
             }.takeIf { canShowModel },
-            keepExpanded = choosingModel,
+            modelPickerOpen = choosingModel,
             composerFocus = composerFocus,
-            hasAttachments = single == null && (attached.isNotEmpty() || attacher.busy),
             attachments = {
                 if (single == null) ComposerAttachments(attached, attacher) { draftState.attachments = draftState.attachments - it }
             },

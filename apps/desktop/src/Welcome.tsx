@@ -8,7 +8,7 @@ import { ImportRecent, Or } from './ImportRecent';
 import { useLaunchOffers } from './launchOffer';
 import { darkInLight, OfferBrand, OfferTiles, offerColours } from './HowItWorks';
 import { ProviderIcon } from './ProviderIcon';
-import { fromPreset } from './ProviderSettings';
+import { accountOf, fromPreset, singleAccountProvider } from './ProviderSettings';
 import type { Config, Offer, ProviderPreset } from './types';
 import { report } from './report';
 
@@ -54,6 +54,19 @@ export function firstRunPatch(preset: ProviderPreset, config: Config): Record<st
   if (!config.providers.some((provider) => credential && provider.credential === credential))
     patch.providers = [...fromPreset(preset, config.providers, {}), ...config.providers];
   return patch;
+}
+
+/** Both setup screens must sign in to the same account they checked before adding providers. */
+export async function setUpSignIn(
+  preset: ProviderPreset,
+  config: Config,
+  setUp: (patch: Record<string, unknown>) => Promise<void>,
+) {
+  const existing = singleAccountProvider(preset, config.providers);
+  const target = existing ? { ...preset, signIn: accountOf(existing) } : preset;
+  const patch = firstRunPatch(target, config);
+  if (Object.keys(patch).length) await setUp(patch);
+  return target;
 }
 
 type Connection = { key: string; state: 'ready' | 'failed' };
@@ -169,9 +182,7 @@ function useChoose({
     setBusy(preset.id);
     setError('');
     try {
-      const patch = firstRunPatch(preset, config);
-      if (Object.keys(patch).length) await setUp(patch);
-      chose({ kind: 'sign-in', preset });
+      chose({ kind: 'sign-in', preset: await setUpSignIn(preset, config, setUp) });
     } catch (error) {
       setError(String(error));
     } finally {

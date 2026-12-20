@@ -677,6 +677,24 @@ describe('first-run welcome', () => {
     expect(props.dismiss).toHaveBeenCalledTimes(1);
   });
 
+  it('uses the remaining River Pilot account after the original was removed', async () => {
+    props.presets = [
+      {
+        ...hosted,
+        billing: { accountUrl: 'https://hosted.example/account', product: 'river_pilot' },
+      },
+    ];
+    props.config = {
+      ...props.config,
+      providers: [{ ...hosted.providers[0], preset: hosted.id, credential: 'session:hosted-alt' }],
+      signIns: { 'hosted-alt': hosted.oauth! },
+    };
+    await render();
+    await click('Sign in to Hosted');
+    expect(props.setUp).not.toHaveBeenCalled();
+    expect(commands('sign_in_begin')).toEqual([['sign_in_begin', { account: 'hosted-alt' }]]);
+  });
+
   it('keeps a failed sign-in on its own step, with a retry and a way back', async () => {
     await render();
     await click('Sign in to Hosted');

@@ -210,6 +210,19 @@ struct ThreadMarkTests {
         #expect(parent(child) == .idle)
         child.delegation = "finished"
         #expect(parent(child, reviewer) == .blocked)
+        var finishedReviewer = RiverPilotThread(id: "finished-review", title: "Review", status: .killed, parent: root.id)
+        finishedReviewer.role = ThreadRole(kind: "reviewer", author: root.id)
+        finishedReviewer.delegation = "finished"
+        #expect(parent(finishedReviewer) == .idle)
+        finishedReviewer.status = .failed
+        #expect(parent(finishedReviewer) == .idle)
+        let retiredParent = RiverPilotThread(id: "retired-root", title: "Parent", placement: .retired)
+        var retiredReviewer = RiverPilotThread(id: "retired-review", title: "Review", placement: .retired, status: .killed, parent: retiredParent.id)
+        retiredReviewer.role = ThreadRole(kind: "reviewer", author: retiredParent.id)
+        let retiredHost = HostState(id: "host", name: "Computer", online: true, lastSeen: Date(), snapshot: Snapshot(threads: [retiredParent, retiredReviewer]))
+        let retiredRow = ThreadGrouping.byWarp(hosts: [retiredHost], orderingHost: "host", placement: .retired)
+            .flatMap(\.rows).first { $0.thread.id == retiredParent.id }
+        #expect(retiredRow?.mark.state == .idle)
         reviewer.status = .idle
         #expect(parent(child, reviewer) == .idle)
     }

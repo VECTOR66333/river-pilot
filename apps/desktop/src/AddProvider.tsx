@@ -24,6 +24,7 @@ import {
   presetAccount,
   presetEnv,
   presetSignIn,
+  singleAccountProvider,
 } from './ProviderSettings';
 import type { ModelList, ProviderApi, ProviderConfig, ProviderPreset, SignInConfig } from './types';
 
@@ -116,7 +117,7 @@ export interface AddProviderProps {
   /** Takes back providers `add` saved, by id; true once saved. */
   remove(ids: readonly string[]): Promise<boolean>;
   /** Closes the sheet on the row of the provider `id` leads. */
-  show(id: string): void;
+  show(id: string, source: 'existing' | 'added'): void;
   close(): void;
   fail(error: unknown): void;
 }
@@ -160,11 +161,8 @@ export function AddProvider(props: AddProviderProps) {
   }, []);
   const choose = (preset: ProviderPreset) => {
     setNote('');
-    // ChatGPT has one account a host: choosing it again opens the one there is.
-    const existing = props.providers.find(
-      (provider) => provider.credential === 'session:chatgpt' && preset.signIn === 'chatgpt',
-    );
-    if (existing) props.show(existing.id);
+    const existing = singleAccountProvider(preset, props.providers);
+    if (existing) props.show(existing.id, 'existing');
     else setChosen(preset);
   };
   const back = (message = '') => {
@@ -538,7 +536,7 @@ function ConnectStep({
   const urlField = useRef<HTMLInputElement>(null);
   useStep(register, {
     escape: () => {
-      if (done) show(done.id);
+      if (done) show(done.id, 'added');
       else if (phase === 'checking') {
         // Stops waiting for the check; what it answers later is dropped.
         attempt.current++;
@@ -546,7 +544,7 @@ function ConnectStep({
       } else if (phase === 'idle') back();
     },
     dismiss: () => {
-      if (done) return show(done.id);
+      if (done) return show(done.id, 'added');
       // A check under way saves nothing once the sheet has closed.
       attempt.current++;
       close();
@@ -656,7 +654,7 @@ function ConnectStep({
           preset={preset}
           name={done.name}
           detail={done.detail}
-          done={() => show(done.id)}
+          done={() => show(done.id, 'added')}
         />
       </>
     );
@@ -1112,11 +1110,11 @@ function SignInProgress({
   };
   useStep(register, {
     escape: () => {
-      if (signedIn) show(lead);
+      if (signedIn) show(lead, 'added');
       else void giveUp(false);
     },
     dismiss: () => {
-      if (signedIn) return show(lead);
+      if (signedIn) return show(lead, 'added');
       void giveUp(true);
       close();
     },
@@ -1143,7 +1141,7 @@ function SignInProgress({
                 ? 'Loading models…'
                 : 'Its models show in the model picker once listed',
           ].join(' · ')}
-          done={() => show(lead)}
+          done={() => show(lead, 'added')}
         />
       </>
     );

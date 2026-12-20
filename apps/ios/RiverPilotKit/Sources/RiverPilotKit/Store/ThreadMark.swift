@@ -94,8 +94,9 @@ extension RiverPilotThread {
     public var isPersistent: Bool { persistent != nil || indicator?.persistent == true }
 
     fileprivate var workForParent: ChildWork? {
+        if delegation == "finished" || placement == .retired { return nil }
         let reviewer = role?.kind == "reviewer"
-        if !reviewer && (delegation == "finished" || indicator?.conversation == true) { return nil }
+        if !reviewer && indicator?.conversation == true { return nil }
         if status.isBusy { return .working }
         if status != .idle { return .blocked }
         if reviewer { return nil }

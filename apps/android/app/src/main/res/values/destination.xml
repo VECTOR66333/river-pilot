@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="destination_default_model">Default model</string>
+    <string name="destination_use_default">Use default</string>
     <string name="destination_change_to">Change computer to %1$s?</string>
     <string name="destination_current">Selected</string>
     <string name="destination_computer">Computer</string>

@@ -12,8 +12,10 @@ Send join a running turn (`steers`) without supporting an explicit queue
 [SECURITY.md](SECURITY.md); other differences are listed
 [below](#differences-from-ios).
 
-Threads follows the selected computer’s warp and family order. Tap the computer
-name to switch sidebars. The Chief of Staff shortcut in the header shows an unread
+Tap the computer name at the top left to choose a computer or **All computers**.
+Threads, Docs, Pull Requests and Search each remember their own selection.
+Threads follows the selected computer’s warp and family order.
+The Chief of Staff shortcut in the header shows an unread
 dot and opens the same conversation as its list row. Tap a warp to collapse it
 or **+** to start a thread in it. The sidebar menu switches between **Active**,
 **Backlog** and **Retired**. Requests never filter the thread list.
@@ -57,9 +59,10 @@ Search opens on recent results. It matches threads, PRs, results, plans and
 briefs, including document summaries and owning thread titles. Back returns
 to the list or search that opened a thread or document.
 
-New message sends to an existing thread or starts one on a computer that advertises
-`newThreads`. Choose the computer, warp, folder, worktree and model, or keep the
-defaults. You can search recent folders from thread history. While connected,
+Tap **+** to start a thread. Choose the computer, warp, folder, worktree and
+model, or keep the defaults. On older computers without `newThreads`, **+**
+asks you to choose an existing thread instead.
+You can search recent folders from thread history. While connected,
 attach files or choose **Paste image** from the attachment menu.
 If the computer is away, a queued start waits on this phone for that computer.
 Reopening an unchanged draft and retrying after a lost reply uses the original
@@ -530,13 +533,11 @@ certificate are refused.
   pong. If there is no socket, it starts a new connection attempt in place of
   one left from the background, and the next retry follows after 0.5 seconds:
   the failures of the background attempts do not lengthen it.
-- **A thread says whether it is current.** A line above the message field reads
-  "Connecting to River Pilot…", "Offline, retrying: …" with the reason,
-  "Waiting for … to connect" or "Checking for new messages…", with a progress
-  bar while the app is working. It shows at once; the "Offline" button in the
-  top bar still waits 8 seconds, as on iOS. After a check it reads "Up to date"
-  for 2 seconds and then goes, and a thread that is current when it opens shows
-  no line.
+- **A thread says whether it is current.** The thread title shows connection
+  progress underneath it as soon as the phone starts connecting or reconnecting.
+  The offline button still waits 8 seconds, as on iOS. A line above the composer
+  shows when the phone is waiting for a computer or checking for new messages.
+  After a check it reads "Up to date" for 2 seconds, then disappears.
 - **Pull up to refresh.** Dragging up past the newest message reloads the
   thread's desktop and checks the connection, once per drag. A check already
   running is left to finish.

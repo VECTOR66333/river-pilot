@@ -611,6 +611,53 @@ describe('reviewer sidebar', () => {
     expect(delegatedCounts(idle)).toEqual({ working: 0, ready: 0, blocked: 0 });
   });
 
+  it('ignores finished or retired reviewers even when they ended failed or killed', () => {
+    const [finishedRetired] = threadTree([
+      thread('author'),
+      reviewer('killed', 'author', {
+        parent: 'author',
+        delegation: 'finished',
+        placement: 'retired',
+        status: 'killed',
+      }),
+      reviewer('failed', 'author', {
+        parent: 'author',
+        delegation: 'finished',
+        placement: 'retired',
+        status: 'failed',
+      }),
+    ]);
+    expect(finishedRetired.children).toHaveLength(2);
+    expect(delegatedCounts(finishedRetired)).toEqual({ working: 0, ready: 0, blocked: 0 });
+
+    const [finishedActive] = threadTree([
+      thread('author'),
+      reviewer('done', 'author', {
+        parent: 'author',
+        delegation: 'finished',
+        status: 'failed',
+      }),
+    ]);
+    expect(delegatedCounts(finishedActive)).toEqual({ working: 0, ready: 0, blocked: 0 });
+
+    const [retiredFamily] = threadTree([
+      thread('author', { placement: 'retired' }),
+      reviewer('stopped', 'author', {
+        parent: 'author',
+        placement: 'retired',
+        status: 'killed',
+      }),
+    ]);
+    expect(delegatedCounts(retiredFamily)).toEqual({ working: 0, ready: 0, blocked: 0 });
+
+    const [liveUnderFinished] = threadTree([
+      thread('author'),
+      thread('worker', { parent: 'author', delegation: 'finished' }),
+      reviewer('r', 'worker', { status: 'waiting' }),
+    ]);
+    expect(delegatedCounts(liveUnderFinished)).toEqual({ working: 0, ready: 0, blocked: 1 });
+  });
+
   it('lists a retired reviewer under Retired on its own, not beneath its author', () => {
     const roots = threadTree([
       thread('author'),

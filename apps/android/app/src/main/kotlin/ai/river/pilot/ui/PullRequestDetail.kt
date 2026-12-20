@@ -13,6 +13,7 @@ import ai.river.pilot.kit.PullRequestCheck.Result
 import ai.river.pilot.kit.PullRequestTarget
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.badges
+import ai.river.pilot.kit.checksResult
 import ai.river.pilot.kit.githubPullRequest
 import ai.river.pilot.kit.mergeObstacle
 import android.content.ClipData
@@ -22,6 +23,8 @@ import android.os.Build
 import android.os.PersistableBundle
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -29,6 +32,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -57,6 +61,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -176,47 +181,84 @@ internal fun PullRequestDetailContent(
         }
     val check = log
     val listState = rememberLazyListState()
-    PilotSheet(onDismiss = dismiss, dismissOnBack = check == null) {
+    PilotSheet(
+        onDismiss = dismiss,
+        dismissOnBack = check == null,
+        containerColor = RiverPilotPalette.page,
+    ) {
         BackHandler(enabled = check != null) { log = null }
         Column(Modifier.fillMaxSize()) {
-            SheetHeader(
-                title = if (check == null) "Pull request" else "Failed steps",
-                label = if (check == null) "Close" else "Back",
+            CenteredSheetHeader(
+                title =
+                    if (check == null) stringResource(R.string.pr_detail_title) else "Failed steps",
+                label =
+                    stringResource(if (check == null) R.string.docs_done else R.string.inbox_back),
+                leading = check != null,
                 onNavigate = { if (check == null) dismiss() else log = null },
-                navigationModifier = Modifier.testTag("pr-detail-done"),
+                modifier = Modifier.testTag("pr-detail-done"),
             )
             if (check != null && target != null) {
                 Column(Modifier.imePadding().padding(pagePadding)) { logContent(target, check) }
                 return@Column
             }
             val checks =
-                remember(details) {
-                    details.orEmpty().sortedBy { checkOrder.indexOf(it.result) }
-                }
+                remember(details) { details.orEmpty().sortedBy { checkOrder.indexOf(it.result) } }
             LazyColumn(
                 Modifier.fillMaxSize().testTag("pr-detail"),
                 state = listState,
-                contentPadding = pagePadding,
+                contentPadding =
+                    PaddingValues(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 28.dp),
             ) {
                 item {
-                    Caption(pr.url.removePrefix("https://github.com/").replace("/pull/", " #"))
                     Text(
-                        pr.title.ifBlank { "Pull request" },
-                        style = MaterialTheme.typography.headlineSmall,
+                        pr.url.removePrefix("https://github.com/").replace("/pull/", " #"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = RiverPilotPalette.muted,
                     )
-                    Caption(listOfNotNull(pr.threadTitle, ownerName).joinToString(" · "))
+                    Text(
+                        pr.title.ifBlank { stringResource(R.string.pr_detail_title) },
+                        Modifier.padding(vertical = 8.dp).semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 20.sp,
+                        lineHeight = 25.sp,
+                    )
                     if (outcome != MergeOutcome.Merged) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Caption(pr.state.replaceFirstChar { it.uppercase() })
+                            Text(
+                                pr.state.lowercase().replaceFirstChar { it.uppercase() },
+                                Modifier.background(
+                                        RiverPilotPalette.card.copy(alpha = .48f),
+                                        CircleShape,
+                                    )
+                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = RiverPilotPalette.muted,
+                            )
                             for (badge in pr.badges) BadgePill(badge)
                         }
                     }
+                    if (pr.threadTitle.isNotBlank())
+                        Text(
+                            pr.threadTitle,
+                            Modifier.padding(top = 8.dp),
+                            maxLines = 2,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = RiverPilotPalette.muted,
+                        )
                 }
                 item {
-                    SmallLabel("Checks", Modifier.padding(vertical = 10.dp).semantics { heading() })
+                    SmallLabel(
+                        "Checks",
+                        Modifier.padding(start = 2.dp, top = 26.dp, bottom = 8.dp).semantics {
+                            heading()
+                        },
+                    )
                 }
                 itemsIndexed(checks) { index, item ->
                     val canReadLog =
@@ -227,9 +269,18 @@ internal fun PullRequestDetailContent(
                     CheckRow(item, index, index == checks.lastIndex, canReadLog) { log = item }
                 }
                 item {
-                    Column(Modifier.padding(vertical = 10.dp)) {
-                        if (pr.checkUnavailable) Caption("Open the pull request on GitHub to check its status.")
-                        else CheckSummary(checks)
+                    Column(Modifier.padding(top = 4.dp, bottom = 26.dp)) {
+                        when {
+                            pr.checkUnavailable ->
+                                Caption("Open the pull request on GitHub to check its status.")
+                            checks.isEmpty() && pr.checksResult == "passed" ->
+                                Text(
+                                    stringResource(R.string.pr_checks_passed_summary),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = RiverPilotPalette.muted,
+                                )
+                            else -> CheckSummary(checks)
+                        }
                     }
                     if (outcome != null) {
                         Text(
@@ -238,32 +289,84 @@ internal fun PullRequestDetailContent(
                             color = RiverPilotPalette.success,
                         )
                     } else {
-                        SheetAction(
-                            label =
+                        Button(
+                            onClick = { choosing = MergeMethod.Squash },
+                            enabled = canMerge,
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = RiverPilotMetrics.touchTarget)
+                                    .testTag("pr-merge"),
+                            colors =
+                                ButtonDefaults.buttonColors(
+                                    containerColor = RiverPilotPalette.ink,
+                                    contentColor = RiverPilotPalette.page,
+                                    disabledContainerColor =
+                                        RiverPilotPalette.ink.copy(alpha = .10f),
+                                    disabledContentColor = RiverPilotPalette.muted,
+                                ),
+                        ) {
+                            Text(
                                 stringResource(
                                     if (attempt?.pending == true) R.string.pr_merging
                                     else R.string.pr_merge
                                 ),
-                            enabled = canMerge,
-                            modifier = Modifier.testTag("pr-merge"),
-                        ) {
-                            choosing = MergeMethod.Squash
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
-                        if (obstacle != null) Caption(obstacle)
-                        else if (attempt?.pending == false)
-                            Caption(stringResource(R.string.pr_merge_unconfirmed))
+                        val caption =
+                            obstacle
+                                ?: if (attempt?.pending == false)
+                                    stringResource(R.string.pr_merge_unconfirmed)
+                                else null
+                        if (caption != null)
+                            Text(
+                                caption,
+                                Modifier.padding(top = 8.dp).testTag("pr-merge-caption"),
+                                color =
+                                    if (obstacle == null) RiverPilotPalette.error
+                                    else RiverPilotPalette.muted,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                            )
                     }
-                    FlowRow {
+                    SheetGroup(
+                        Modifier.padding(top = 26.dp)
+                            .border(
+                                0.5.dp,
+                                RiverPilotPalette.colors.border,
+                                RoundedCornerShape(16.dp),
+                            )
+                    ) {
+                        PrActionRow(
+                            ThreadGlyph.Thread,
+                            stringResource(R.string.pr_open_owner),
+                            navigate = true,
+                            onClick = openThread,
+                        )
                         if (githubPullRequest(pr.url, pr.number)) {
-                            GithubLink(pr.url, "Open on GitHub")
+                            HorizontalDivider(
+                                Modifier.padding(start = 44.dp),
+                                color = RiverPilotPalette.colors.border,
+                            )
+                            GithubLink(
+                                pr.url,
+                                stringResource(R.string.pr_open_browser),
+                                asRow = true,
+                            )
+                            HorizontalDivider(
+                                Modifier.padding(start = 44.dp),
+                                color = RiverPilotPalette.colors.border,
+                            )
                             CopyPrText(
                                 stringResource(R.string.pr_copy_link),
                                 pr.url,
                                 "pr-copy-link",
+                                asRow = true,
                                 copyText = copyText,
                             )
                         }
-                        TextButton(onClick = openThread) { Text("Open thread") }
                     }
                 }
             }
@@ -387,11 +490,41 @@ private fun prClipboard(): (String, String, Boolean) -> Unit {
 }
 
 @Composable
+private fun PrActionRow(
+    icon: ThreadGlyph,
+    label: String,
+    modifier: Modifier = Modifier,
+    navigate: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = RiverPilotMetrics.touchTarget)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon.image, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
+        Text(
+            label,
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyLarge,
+            fontSize = 17.sp,
+        )
+        if (navigate)
+            Icon(ThreadGlyph.Next.image, null, Modifier.size(15.dp), tint = RiverPilotPalette.muted)
+    }
+}
+
+@Composable
 private fun CopyPrText(
     label: String,
     text: String,
     tag: String,
     sensitive: Boolean = false,
+    asRow: Boolean = false,
     copyText: (String, String, Boolean) -> Unit,
 ) {
     var copied by remember(text) { mutableStateOf(false) }
@@ -401,21 +534,19 @@ private fun CopyPrText(
             copied = false
         }
     }
-    TextButton(
-        onClick = { copied = runCatching { copyText(label, text, sensitive) }.isSuccess },
-        modifier = Modifier.testTag(tag),
-    ) {
-        Text(if (copied) stringResource(R.string.message_code_copied) else label)
-    }
+    val action = { copied = runCatching { copyText(label, text, sensitive) }.isSuccess }
+    val title = if (copied) stringResource(R.string.message_code_copied) else label
+    if (asRow) PrActionRow(ThreadGlyph.Link, title, Modifier.testTag(tag), onClick = action)
+    else TextButton(onClick = action, modifier = Modifier.testTag(tag)) { Text(title) }
 }
 
 @Composable
-private fun GithubLink(url: String, title: String) {
+private fun GithubLink(url: String, title: String, asRow: Boolean = false) {
     val handler = LocalUriHandler.current
     var failed by remember(url) { mutableStateOf(false) }
-    TextButton(onClick = { failed = runCatching { handler.openUri(url) }.isFailure }) {
-        Text(title)
-    }
+    val action = { failed = runCatching { handler.openUri(url) }.isFailure }
+    if (asRow) PrActionRow(ThreadGlyph.Browser, title, onClick = action)
+    else TextButton(onClick = action) { Text(title) }
     if (failed) SelectionContainer { Caption(url) }
 }
 

@@ -253,15 +253,22 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
         val worktree = node("new-thread-worktree").assertIsDisplayed().getBoundsInRoot()
         assertTrue(editor.top >= folder.bottom && editor.top - folder.bottom < 12.dp)
         assertTrue(attach.top >= editor.bottom && attach.top - editor.bottom < 12.dp)
+        val modelButton = node("new-thread-model").assertIsDisplayed().getBoundsInRoot()
+        val send = node("new-message-send").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(modelButton.left >= attach.right && modelButton.right <= send.left)
+        assertTrue(modelButton.top >= editor.bottom && send.top >= editor.bottom)
         assertTrue(worktree.top >= attach.bottom)
         val file = Attachment("/saved/a", "a.pdf", "application/pdf")
         compose.runOnIdle { model.messageDraft(null).attachments = listOf(file) }
         node("attachments").assertIsDisplayed()
         node("new-thread-computer").assertIsNotEnabled()
-        node("new-thread-worktree").performClick()
-        node("new-thread-branch").performTextInput("feature/check")
+        node("new-thread-worktree").performScrollTo().assertIsDisplayed().performClick()
+        node("new-thread-branch")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performTextInput("feature/check")
         assertEquals("feature/check", model.messageDraft(null).creation?.branch)
-        node("new-thread-worktree").performClick()
+        node("new-thread-worktree").performScrollTo().assertIsDisplayed().performClick()
         assertEquals(NewThreadOptions(host.id), model.messageDraft(null).creation)
         assertEquals(listOf(file), model.messageDraft(null).attachments)
         node("new-message-text").assertTextContains("Check the changes")
@@ -269,8 +276,20 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun redirectFromTheEndOfALongListBringsTheSameDraftBackBesideItsNewFolder() {
+    fun newThreadDoesNotListExistingRecipients() {
         connect()
+        draft()
+        val title = checkNotNull(model.store.host(host.id)?.thread(host.runningThread)).title
+        node("new-thread-folder").assertIsDisplayed()
+        compose
+            .onNode(hasText(title) and hasAnyAncestor(hasTestTag("new-message-list")))
+            .assertDoesNotExist()
+        node("new-message-text").assertTextContains("Check the changes")
+    }
+
+    @Test
+    fun legacyDestinationListReturnsToTheEditorWithoutLosingTheDraft() {
+        connect(newThreads = false)
         val thread = checkNotNull(model.store.host(host.id)?.thread(host.runningThread))
         host.snapshotOverride = { _, base ->
             val extra =
@@ -296,8 +315,9 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithText("/projects/31", substring = true).assertIsDisplayed()
         node("new-thread-attach").assertDoesNotExist()
         node("clear-recipient").performClick()
-        node("new-thread-folder").assertIsDisplayed()
-        assertEquals(NewThreadOptions(host.id), model.messageDraft(null).creation)
+        node("new-message-text").assertTextContains("Check the changes")
+        node("new-thread-folder").assertDoesNotExist()
+        assertNull(model.messageDraft(null).creation)
         assertTrue(host.sends.isEmpty() && host.creations.isEmpty())
     }
 

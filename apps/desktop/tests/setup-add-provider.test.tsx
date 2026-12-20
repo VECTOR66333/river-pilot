@@ -101,6 +101,6 @@ it('reports a save that fails and says it did not save', async () => {
 });
 
 it('closes on what was added, having no provider list of its own to show it in', () => {
-  sheet!.show('added');
+  sheet!.show('added', 'added');
   expect(close).toHaveBeenCalledOnce();
 });

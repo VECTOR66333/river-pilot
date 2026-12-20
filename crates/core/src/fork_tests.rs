@@ -1682,3 +1682,175 @@ async fn a_turn_fold_made_while_copying_is_invalidated_when_the_fork_completes()
     }
     Ok(())
 }
+
+#[test]
+fn fork_deduplicates_streamed_item_snapshots_and_whole_idle_copies() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = create(&mut store, root.path().to_str().unwrap())?;
+    let request = store.enqueue(&source, "prompt".into(), vec![], vec![])?;
+    message(&mut store, &source, &request.id)?;
+    store
+        .event(&json!({"kind": "status", "threadId": source, "status": "running", "turn": true}))?;
+    store.event(&json!({
+        "kind": "modelItem",
+        "threadId": source,
+        "item": {
+            "type": "message",
+            "id": "reply-1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "final answer"}]
+        }
+    }))?;
+    // Multiple streaming snapshots for the same item plus a completed snapshot.
+    for (state, text) in [
+        ("running", "fin"),
+        ("running", "final "),
+        ("complete", "final answer"),
+    ] {
+        store.event(&json!({
+            "kind": "item",
+            "threadId": source,
+            "item": {
+                "id": "reply-1",
+                "threadId": source,
+                "kind": "assistant",
+                "state": state,
+                "text": text
+            }
+        }))?;
+    }
+    store.event(&json!({
+        "kind": "notification",
+        "threadId": source,
+        "inputId": request.id,
+        "item": {
+            "id": "notice-1",
+            "threadId": source,
+            "kind": "assistant",
+            "state": "complete",
+            "notification": true,
+            "text": "milestone"
+        }
+    }))?;
+    store.event(&json!({"kind": "status", "threadId": source, "status": "idle", "turn": false}))?;
+
+    let fork = store.fork(&source, None)?;
+    let refork = store.fork(&fork.id, None)?;
+
+    for tid in [&fork.id, &refork.id] {
+        let copied = items(&store, tid)?;
+        let summary: Vec<(&str, &str)> = copied
+            .iter()
+            .map(|item| {
+                (
+                    item["id"].as_str().unwrap_or_default(),
+                    item["text"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (request.id.as_str(), request.id.as_str()),
+                ("reply-1", "final answer"),
+                ("notice-1", "milestone"),
+            ]
+        );
+        let item_events: i64 = store.conn.query_row(
+            "SELECT count(*) FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind')='item'",
+            [tid],
+            |row| row.get(0),
+        )?;
+        let notification_events: i64 = store.conn.query_row(
+            "SELECT count(*) FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind')='notification'",
+            [tid],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            item_events, 2,
+            "only one final kind='item' event per non-notification item should be copied"
+        );
+        assert_eq!(
+            notification_events, 1,
+            "notification events must be preserved without adding duplicate item rows"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn chunk_pause_guarantees_long_yield_for_backed_off_writers_even_under_fast_chunks() {
+    assert_eq!(
+        crate::fork::chunk_pause(Duration::from_millis(8), Duration::from_millis(100)),
+        Duration::from_millis(5),
+        "fast uncontended chunks use the short yield within the long-yield interval"
+    );
+    assert_eq!(
+        crate::fork::chunk_pause(Duration::from_millis(8), Duration::from_millis(500)),
+        Duration::from_millis(120),
+        "bounded long yield (>100 ms SQLite max busy sleep) fires once interval elapses even when every chunk is <50 ms"
+    );
+    assert_eq!(
+        crate::fork::chunk_pause(Duration::from_millis(50), Duration::from_millis(10)),
+        Duration::from_millis(120),
+        "contended or slow chunks immediately trigger the long yield"
+    );
+}
+
+#[test]
+fn competing_writer_in_backoff_completes_under_fast_fork_chunks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = create(&mut store, root.path().to_str().unwrap())?;
+    let pad = "x".repeat(4000);
+    store.conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<3999)
+         INSERT INTO events(thread_id,body)
+         SELECT ?1, json_object('kind','modelItem','threadId',?1,'item',
+            json_object('type','message','id','m'||i,'role','user','content',
+                json_array(json_object('type','input_text','text',?2))))
+         FROM n",
+        rusqlite::params![&source, &pad],
+    )?;
+    let mut prepared = store.prepare_fork(&source, None)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
+
+    let writer = rusqlite::Connection::open(root.path().join("threads.sqlite"))?;
+    writer.busy_timeout(Duration::from_secs(5))?;
+    writer.pragma_update(None, "wal_autocheckpoint", 0)?;
+    let done = Arc::new(AtomicBool::new(false));
+    let writing = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let (mut ok, mut failed, mut slowest) = (0u64, 0u64, Duration::ZERO);
+            while !done.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                match writer.execute(
+                    "INSERT INTO journal(kind,text,data) VALUES('test','competing','{}')",
+                    [],
+                ) {
+                    Ok(_) => ok += 1,
+                    Err(_) => failed += 1,
+                }
+                slowest = slowest.max(started.elapsed());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (ok, failed, slowest)
+        })
+    };
+
+    let longest = store.fill_fork(&prepared)?;
+    done.store(true, Ordering::Relaxed);
+    let (ok, failed, slowest) = writing
+        .join()
+        .map_err(|_| anyhow::anyhow!("competing writer panicked"))?;
+    assert_eq!(failed, 0, "no competing write may fail with SQLITE_BUSY");
+    assert!(ok > 0, "competing writer must make progress during copy");
+    assert!(
+        slowest < Duration::from_secs(2),
+        "bounded long yields keep competing writer latency well under 5 s timeout (slowest {slowest:?}, longest chunk {longest:?})"
+    );
+    Ok(())
+}
