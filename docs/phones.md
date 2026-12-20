@@ -245,6 +245,23 @@ field of its own, `reportedIp`: what the phone reported about itself, never
 verified, as its name says. Every list a person reads (the `phones` table,
 and Settings) marks it "reported by the phone".
 
+## Usage on Android
+
+In **Settings → Computers**, select a directly paired computer and tap
+**Usage**. Each signed-in provider that supports usage shows the percentage
+left for each window and its reset time in your time zone, when reported.
+ChatGPT can also report plan credits. **Refresh** checks both providers.
+The phone never polls or saves the reading. Switching computers, disconnecting
+or changing accounts clears it.
+
+Only a personal computer that advertises `accountLimits` serves `account_limits`.
+A hub never proxies it. The `providers` array can include the built-in first-run
+preset if its `[limits]` opts in with `phone = true`, and ChatGPT on builds
+with that sign-in. A provider's `windows` is empty for no limits and `null`
+when unavailable. Pool numbers stand in for service-defined names. The phone
+receives no account identifiers, wallet data or saved resets and cannot redeem
+credits.
+
 ## Unpairing one phone is enough
 
 **Disconnect** (`phone_revoke`, or `river-pilot-daemon phones revoke <id>`) deletes the

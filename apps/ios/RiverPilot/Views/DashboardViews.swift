@@ -209,6 +209,11 @@ struct DashboardAvailability: View {
 
     var body: some View {
         let unsupported = model.store.hosts.filter { $0.snapshot != nil && $0.snapshot?.capabilities?.dashboard != true }
+        ForEach(model.store.hosts.filter { model.dashboard.errors[$0.id] != nil }) { host in
+            Label("Status unavailable for \(host.name). Pull to refresh.", systemImage: "arrow.clockwise")
+                .font(.footnote).foregroundStyle(Theme.Palette.muted)
+                .padding(.bottom, 16)
+        }
         ForEach(unsupported) { host in
             Label("Update River Pilot on \(host.name) to see its pull requests and results.", systemImage: "arrow.down.circle")
                 .font(.footnote).foregroundStyle(Theme.Palette.muted)

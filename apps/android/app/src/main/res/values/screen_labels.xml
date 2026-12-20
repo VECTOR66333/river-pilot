@@ -29,6 +29,15 @@
     <string name="message_show_question">Show question</string>
     <string name="message_show_questions">Show full questions</string>
 
+    <string name="picture_close">Close image preview</string>
+    <string name="picture_zoom">Zoom in</string>
+    <string name="picture_reset">Reset zoom</string>
+    <string name="picture_retry">Retry loading image</string>
+    <string name="picture_save">Save image</string>
+    <string name="picture_saving">Saving image…</string>
+    <string name="picture_saved">Image saved</string>
+    <string name="picture_save_failed">Couldn’t save image. Try again.</string>
+
     <string name="settings_advanced">Advanced</string>
     <string name="settings_cache">Cache</string>
     <string name="settings_cache_usage">%1$s of %2$s</string>
@@ -71,6 +80,11 @@
         <item quantity="other">Waiting on %1$d tools</item>
     </plurals>
     <string name="thread_wait_target">Waiting on %1$s</string>
+    <plurals name="thread_quiet_count">
+        <item quantity="one">%1$d quiet thread</item>
+        <item quantity="other">%1$d quiet threads</item>
+    </plurals>
+    <string name="thread_show_fewer">Show fewer</string>
     <plurals name="thread_wait_targets">
         <item quantity="one">Waiting on %1$s + %2$d more</item>
         <item quantity="other">Waiting on %1$s + %2$d more</item>
@@ -111,6 +125,14 @@
     <plurals name="time_seconds_ago">
         <item quantity="one">%1$ds ago</item>
         <item quantity="other">%1$ds ago</item>
+    </plurals>
+    <plurals name="time_short_days">
+        <item quantity="one">%1$dd</item>
+        <item quantity="other">%1$dd</item>
+    </plurals>
+    <plurals name="time_short_hours">
+        <item quantity="one">%1$dh</item>
+        <item quantity="other">%1$dh</item>
     </plurals>
     <plurals name="time_short_minutes">
         <item quantity="one">%1$dm</item>

@@ -72,26 +72,26 @@ internal fun PullRequestDetail(model: AppModel, opened: HostedPR, dismiss: () ->
     val connection by store.connection.collectAsStateWithLifecycle()
     val connections by store.hostConnections.collectAsStateWithLifecycle()
     val pairings by model.pairingStatuses.collectAsStateWithLifecycle()
-    val snapshots by board.snapshots.collectAsStateWithLifecycle()
+    val rows = model.dashboardRows()
     val generations by board.currentGenerations.collectAsStateWithLifecycle()
     val attempts by board.merges.collectAsStateWithLifecycle()
     val current =
-        remember(hosts, snapshots, opened) {
-            board.pullRequests(store).firstOrNull {
+        remember(rows, opened) {
+            rows.firstOrNull {
                 it.id == opened.id &&
                     it.hostId == opened.hostId &&
                     it.threadKey == opened.threadKey &&
                     it.pr.id == opened.pr.id
             }
         }
-    val row = current ?: opened
+    val row = current ?: opened.copy(pr = opened.pr.copy(checkUnavailable = true))
     val pr = row.pr
     val owner = hosts.firstOrNull { it.id == row.threadKey.host }
     fun connected(id: String) =
         effectiveHostConnection(id, connection, connections, pairings) == ConnectionState.Open
     val online = owner?.hasCurrentSnapshot == true && connected(owner.id) && connected(row.hostId)
     val target =
-        remember(current, online, hosts, connections, snapshots, generations) {
+        remember(current, online, hosts, connections, generations) {
             if (online && current != null) board.target(current, store) else null
         }
     val attempt =
@@ -169,9 +169,10 @@ internal fun PullRequestDetailContent(
     // Keep selection above both sheet windows, but never carry approval to new evidence.
     var choosing by remember(target, attempt, canMerge) { mutableStateOf(initialMethod) }
     // A periodic refresh changing only lastCheckedAt must not dismiss a loaded log.
+    val details = pr.checkDetails.takeUnless { pr.checkUnavailable }
     var log by
-        remember(target?.ownerGeneration, target?.sourceGeneration, pr.checkDetails) {
-            mutableStateOf(initialCheck)
+        remember(target?.ownerGeneration, target?.sourceGeneration, details) {
+            mutableStateOf(initialCheck.takeUnless { pr.checkUnavailable })
         }
     val check = log
     val listState = rememberLazyListState()
@@ -189,8 +190,8 @@ internal fun PullRequestDetailContent(
                 return@Column
             }
             val checks =
-                remember(pr.checkDetails) {
-                    pr.checkDetails.orEmpty().sortedBy { checkOrder.indexOf(it.result) }
+                remember(details) {
+                    details.orEmpty().sortedBy { checkOrder.indexOf(it.result) }
                 }
             LazyColumn(
                 Modifier.fillMaxSize().testTag("pr-detail"),
@@ -226,7 +227,10 @@ internal fun PullRequestDetailContent(
                     CheckRow(item, index, index == checks.lastIndex, canReadLog) { log = item }
                 }
                 item {
-                    Column(Modifier.padding(vertical = 10.dp)) { CheckSummary(checks) }
+                    Column(Modifier.padding(vertical = 10.dp)) {
+                        if (pr.checkUnavailable) Caption("Open the pull request on GitHub to check its status.")
+                        else CheckSummary(checks)
+                    }
                     if (outcome != null) {
                         Text(
                             outcome.label,
@@ -441,7 +445,7 @@ private fun MergeMethodSheet(
                 Text(target.row.pr.title, style = MaterialTheme.typography.titleSmall)
                 Caption(target.row.pr.url)
             }
-            SheetGroup(Modifier.selectableGroup()) {
+            Column(Modifier.selectableGroup()) {
                 MergeMethods(method, grouped = true, onChoose = onChoose)
             }
             MergeWarning(computer)
@@ -466,8 +470,7 @@ private fun MergeMethods(method: MergeMethod, grouped: Boolean, onChoose: (Merge
             Modifier.selectable(selected, role = Role.RadioButton) { onChoose(choice) }
                 .testTag("pr-method-${choice.wire}")
         if (grouped) {
-            if (choice != MergeMethod.entries.first()) SettingsDivider()
-            SettingsRow(modifier) {
+            SheetChoiceRow(selected, modifier) {
                 if (LocalDensity.current.fontScale <= 1.3f) {
                     val glyph =
                         when (choice) {
@@ -478,7 +481,6 @@ private fun MergeMethods(method: MergeMethod, grouped: Boolean, onChoose: (Merge
                     Icon(painterResource(glyph), null, tint = RiverPilotPalette.muted)
                 }
                 MergeMethodLabel(choice, Modifier.weight(1f))
-                if (selected) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp))
             }
         } else {
             Row(

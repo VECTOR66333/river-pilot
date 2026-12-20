@@ -2,6 +2,10 @@
 <resources>
     <string name="destination_change_to">Change computer to %1$s?</string>
     <string name="destination_current">Selected</string>
+    <string name="destination_computer">Computer</string>
+    <string name="destination_choose_computer">Choose a computer</string>
+    <string name="destination_queued">Starts when it reconnects</string>
+    <string name="destination_unavailable">Cannot start threads from the phone</string>
     <string name="destination_recent">Recent: %1$s</string>
     <string name="destination_folder">Choose folder</string>
     <string name="destination_default_folder">Computer’s default folder</string>

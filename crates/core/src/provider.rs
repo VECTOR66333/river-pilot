@@ -706,6 +706,9 @@ pub struct Sharing {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Limits {
     pub url: String,
+    /// Allow paired phones to read the hosted account's percentage windows.
+    #[serde(default, skip_serializing)]
+    pub phone: bool,
 }
 
 /// Where a sign-in preset's service exposes pay-as-you-go wallet balance and

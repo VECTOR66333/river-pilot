@@ -208,6 +208,13 @@ A phone paired before Iroh moves by itself, and nobody pairs again:
   them.
 - **A River Pilot forgotten while out of reach:** its pairing and transport key,
   moved into one mark under the same protection, until that River Pilot hears it.
+- **Attachment originals:** opening a file card can download up to 20 MiB from
+  a paired computer’s attachment store. `read_attachment_slice` does not grant
+  access to arbitrary workspace files. The app checks the path, revision,
+  offsets and total size across the transfer. It keeps the file in a temporary
+  folder while previewing or exporting it, then removes the folder. Save to
+  Files copies the original to a destination the user chooses. The saved copy
+  stays there after the preview closes or the computer is unpaired.
 - **No pairing code,** and no secret the daemon could replay: losing the
   phone leaks nothing that works from another device.
 

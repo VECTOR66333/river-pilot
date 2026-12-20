@@ -360,8 +360,29 @@ impl Session {
                 .is_some_and(|c| c.account_id == account && !c.requires_reauth)
             && inner.usage_revision == revision
         {
+            inner.usage_revision += 1;
             inner.usage = Some(snapshot);
         }
+    }
+
+    /// A change invalidates phone readings, unlike a routine token refresh.
+    pub(crate) fn usage_epoch(&self) -> (u64, u64) {
+        let inner = self.inner.lock();
+        (inner.generation, inner.reset_epoch)
+    }
+
+    pub(crate) fn usage_revision(&self) -> u64 {
+        self.inner.lock().usage_revision
+    }
+
+    /// A forced phone refresh may share an in-flight GET or receive a newer
+    /// live observation, but must not return the desktop cache on failure.
+    pub(crate) fn usage_since(&self, revision: u64) -> Option<ProviderLimitSnapshot> {
+        let inner = self.inner.lock();
+        if inner.usage_revision == revision {
+            return None;
+        }
+        Self::current_usage(&inner)
     }
 
     /// An elapsed reset is not evidence of a refill.

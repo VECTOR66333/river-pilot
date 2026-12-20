@@ -317,6 +317,7 @@ it('finds moved settings by the names they had before', async () => {
   await show();
   for (const [query, name, page] of [
     ['hosts', 'Hosts', 'Settings'],
+    ['github cli', 'Hosts', 'Settings'],
     ['phones', 'Phones', 'Settings'],
     ['connections', 'Hosts', 'Settings'],
     ['connections', 'Phones', 'Settings'],

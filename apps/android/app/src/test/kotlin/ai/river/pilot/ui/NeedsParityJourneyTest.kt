@@ -188,6 +188,30 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun ownerDashboardFailureRevokesLinkedConfirmationUntilAnIdenticalRefreshSucceeds() {
+        review(linked = true)
+        compose.onNodeWithTag("merge-need-pr").performClick()
+        compose.onNodeWithTag("pr-merge-confirm").assertIsDisplayed()
+        val reply = checkNotNull(host.replyToCall)
+        host.replyToCall = { computer, call, args ->
+            if (computer == host.id && call == "dashboard") JsonPrimitive("invalid dashboard")
+            else reply(computer, call, args)
+        }
+        host.changePullRequestTitle(pr.title)
+        settled { host.id in model.dashboard.errors.value }
+        waitFor("pr-merge-confirm", present = false)
+        compose.onNodeWithText("Status unavailable").assertIsDisplayed()
+        compose.onNodeWithText("Checks passed").assertDoesNotExist()
+        compose.onNodeWithTag("merge-need-pr").assertDoesNotExist()
+
+        host.replyToCall = reply
+        host.changePullRequestTitle(pr.title)
+        waitFor("merge-need-pr")
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
     fun changingOwnersOnALinkedDashboardRevokesConfirmationWithoutRetargeting() {
         review(linked = true)
         val original = model.dashboard.pullRequests(model.store).single()

@@ -141,6 +141,10 @@ impl ApiKeys {
         self.secrets.clone()
     }
 
+    pub(crate) fn registered(&self, account: &str) -> bool {
+        self.registered.lock().contains(account)
+    }
+
     /// Registers active key-backed session accounts and returns any previously
     /// registered accounts that were removed.
     pub fn configure(&self, config_path: &Path, providers: &[Provider]) -> Vec<String> {

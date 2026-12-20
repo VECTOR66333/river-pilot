@@ -32,7 +32,7 @@ export const SETTINGS_INDEX = [
   },
   // Each provider set up is a group in the Providers list, named after it.
   { page: 'endpoints', label: 'Providers', groups: ['Providers'] },
-  { page: 'hosts', label: 'Hosts', groups: [], also: 'connections' },
+  { page: 'hosts', label: 'Hosts', groups: [], also: 'connections GitHub CLI gh' },
   { page: 'phones', label: 'Phones', groups: [], also: 'connections' },
   {
     page: 'sharing',

@@ -37,7 +37,8 @@ fn dashboard_advertises_support_and_keeps_visible_open_prs() -> Result<()> {
         let url = format!("https://github.com/acme/app/pull/{}", number + 1);
         store.save_pr(
             id,
-            json!({"id":url,"url":url,"state":"OPEN","title":"Fix","number":number + 1}),
+            json!({"id":url,"url":url,"state":"OPEN","title":"Fix","number":number + 1,
+                "mergeable":"MERGEABLE", "mergeStateStatus": if id == &replica { "DIRTY" } else { "CLEAN" }}),
         )?;
         if id == &owned {
             store.pr_error(id, &url, "check failed to refresh")?;
@@ -54,10 +55,19 @@ fn dashboard_advertises_support_and_keeps_visible_open_prs() -> Result<()> {
     store.save_pr(&owned, json!({"id":"closed","url":"https://github.com/acme/app/pull/4","state":"CLOSED","title":"Closed"}))?;
     let snapshot = crate::remote_control::snapshot(&store)?;
     assert_eq!(snapshot["capabilities"]["dashboard"], true);
+    assert_eq!(snapshot["capabilities"]["githubCliStatus"], true);
     let data = mobile_dashboard::read(&store, Args::default())?;
     assert_eq!(data["prs"].as_array().unwrap().len(), 2);
     for pr in data["prs"].as_array().unwrap() {
         assert_eq!(pr["checkUnavailable"], pr["threadId"] == owned);
+        assert_eq!(
+            pr["mergeable"],
+            if pr["threadId"] == replica {
+                "CONFLICTING"
+            } else {
+                "MERGEABLE"
+            }
+        );
         assert!(pr.get("error").is_none());
     }
     assert!(
@@ -253,6 +263,65 @@ fn insert_pr(store: &Store, thread: &str, number: u32, state: &str, checked: &st
         "INSERT INTO prs VALUES(?1,?2,?3)",
         rusqlite::params![url, thread, body.to_string()],
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_pr_status_keeps_the_row_but_invalidates_its_checks_until_success() -> Result<()> {
+    let (_root, core) = crate::session_tests::core()?;
+    let id = thread(&mut core.state.store.lock())?;
+    let url = "https://github.com/acme/app/pull/1";
+    let pr =
+        json!({"id":url, "url":url, "number":1, "title":"PR", "state":"OPEN", "checks":"passed"});
+    core.state.store.lock().save_pr(&id, pr.clone())?;
+    let dashboard = || mobile_dashboard::read(&core.state.reader.lock(), Args::default());
+    let reader = thread(&mut core.state.store.lock())?;
+    crate::workflow::record_pr_failure(&core, &reader, url, "unrelated reader");
+    assert_eq!(dashboard()?["prs"][0]["checkUnavailable"], false);
+    crate::workflow::record_pr_failure(&core, &id, url, "private error");
+    let stale = dashboard()?;
+    assert_eq!(stale["prs"][0]["checkUnavailable"], true);
+    assert!(!stale.to_string().contains("private error"));
+    crate::workflow::record_pr(&core, &id, pr)?;
+    assert_eq!(dashboard()?["prs"][0]["checkUnavailable"], false);
+    Ok(())
+}
+
+#[test]
+fn last_pr_sync_uses_this_computers_last_success_even_after_a_refresh_error() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let local = thread(&mut store)?;
+    let remote = thread(&mut store)?;
+    let at = "2026-01-01T10:00:00Z";
+    insert_pr(&store, &local, 1, "OPEN", at)?;
+    let later = "2026-01-02T10:00:00Z";
+    insert_pr(&store, &remote, 2, "OPEN", later)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.host','peer') WHERE id=?1",
+        [&remote],
+    )?;
+    store.pr_error(
+        &local,
+        "https://github.com/acme/app/pull/1",
+        "refresh failed",
+    )?;
+    assert_eq!(crate::github_cli::last_sync(&store)?.as_deref(), Some(at));
+
+    let child = thread(&mut store)?;
+    store.conn.execute(
+        "UPDATE prs SET body=json_set(body,'$.via',?1) WHERE thread_id=?2",
+        [&child, &remote],
+    )?;
+    assert_eq!(
+        crate::github_cli::last_sync(&store)?.as_deref(),
+        Some(later)
+    );
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.deleted',json('true')) WHERE id=?1",
+        [&child],
+    )?;
+    assert_eq!(crate::github_cli::last_sync(&store)?.as_deref(), Some(at));
     Ok(())
 }
 

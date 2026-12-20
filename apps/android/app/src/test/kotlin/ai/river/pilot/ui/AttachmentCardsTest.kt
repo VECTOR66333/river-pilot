@@ -29,6 +29,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -63,6 +64,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
@@ -458,7 +460,7 @@ class AttachmentCardsTest {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 fullImageCalls.get() == 1
             }
-            compose.onNodeWithTag("picture-whole").performClick()
+            compose.onNodeWithContentDescription("Close image preview").performClick()
             compose.waitForIdle()
 
             // 3. Pressing the video poster fetches `read_media_slice` on demand.
@@ -532,7 +534,9 @@ class AttachmentCardsTest {
         }
     }
 
+    // Save uses the MIME type reported by Android's image decoder, not the host's filename.
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun imagesRemainOpenableViaReadImageOnHostsWithoutPreviewCapability() {
         val frames =
             kotlinx.coroutines.channels.Channel<String>(
@@ -623,6 +627,7 @@ class AttachmentCardsTest {
                 pendingImage.get() != null
             }
             compose.onNodeWithTag("picture-whole").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Save image").assertDoesNotExist()
             compose.onNodeWithTag("picture").assertDoesNotExist()
             frames.trySend(checkNotNull(pendingImage.get())).getOrThrow()
             compose.waitUntil(5_000) {
@@ -636,7 +641,8 @@ class AttachmentCardsTest {
                     .isSuccess
             }
             assertEquals(1, fullImageCalls.get())
-            compose.onNodeWithTag("picture-whole").performClick()
+            compose.onNodeWithContentDescription("Save image").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Close image preview").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("picture").assertIsDisplayed()
         } finally {

@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -256,7 +256,7 @@ pub struct CatalogState {
     listings: Mutex<HashMap<Listing, Arc<Slot>>>,
     /// Every listed model reference across providers, for nickname
     /// resolution, and the providers it was listed for.
-    listed: tokio::sync::Mutex<Option<Listed>>,
+    listed: Mutex<Option<Listed>>,
     /// The model the last connection check that passed answered on, as a
     /// reference (`check_connection`).
     answered: Mutex<Option<String>>,
@@ -272,6 +272,9 @@ pub struct CatalogState {
     /// takes.
     flights: Mutex<Vec<Flight>>,
     flight_ids: AtomicU64,
+    /// Captured in Config before callers clone it. The flights lock serializes
+    /// key changes with registration, publication and delivery.
+    key_generation: AtomicU64,
     /// Explicit per-account / per-provider epochs and shared backoff gates.
     /// Shared with `EpochSession` so active retries check the current epoch
     /// in memory without secret I/O.
@@ -620,6 +623,7 @@ struct Flight {
     id: u64,
     providers: Vec<(Provider, bool)>,
     fresh: bool,
+    key_generation: u64,
     done: Landed,
     abort: tokio::task::AbortHandle,
 }
@@ -755,6 +759,56 @@ impl Catalog {
         self
     }
 
+    /// A saved key changes behind a stable session handle. Detach its slots so
+    /// writers already holding one can only fill the old slot. Serialize with
+    /// publication as well: abort alone cannot stop a task between awaits.
+    pub(crate) fn forget_keys(&self, path: &Path, accounts: &BTreeSet<&str>) -> u64 {
+        if accounts.is_empty() {
+            return self.key_generation.load(Ordering::Relaxed);
+        }
+        // Before the first save the same provider may have used an environment
+        // variable or a file. That listing has no session handle to compare.
+        let affected = |provider: &Provider| {
+            provider.account().is_some_and(|a| accounts.contains(a))
+                || accounts.contains(crate::api_keys::account_for(path, &provider.id).as_str())
+        };
+        let pending = {
+            let mut flights = self.flights.lock();
+            self.key_generation.fetch_add(1, Ordering::Relaxed);
+            flights.retain(|flight| {
+                let cancel = flight.providers.iter().any(|(p, _)| affected(p));
+                if cancel {
+                    flight.abort.abort();
+                }
+                !cancel
+            });
+            self.listings.lock().retain(|key, _| {
+                !matches!(&key.endpoint.credential, river_pilot_harness::Credential::Session(account) if accounts.contains(account.as_str()))
+            });
+            if let Some(listed) = self.listed.lock().as_mut() {
+                listed.providers.retain(|(provider, _)| {
+                    if !affected(provider) {
+                        return true;
+                    }
+                    let prefix = format!("{}/", provider.id);
+                    listed.ids.retain(|id| !id.starts_with(&prefix));
+                    false
+                });
+            }
+            self.saved.lock().as_mut().and_then(|(generation, saved)| {
+                if !saved.forget_keys(path, accounts) {
+                    return None;
+                }
+                *generation += 1;
+                Some((*generation, saved.clone()))
+            })
+        };
+        if let Some((generation, newest)) = pending {
+            self.write_listing(generation, newest);
+        }
+        self.key_generation.load(Ordering::Relaxed)
+    }
+
     /// The listing of every provider in `config` (`crate::app::list_models`)
     /// that answers this ask, and whether it started now: the one in flight
     /// that serves it (the same providers, fresh when this asks for fresh),
@@ -767,10 +821,15 @@ impl Catalog {
     pub(crate) fn flight(&self, config: &Config, fresh: bool) -> (Landed, bool) {
         let providers = self.listed_for(config);
         let mut flights = self.flights.lock();
-        if let Some(flight) = flights
-            .iter()
-            .find(|flight| flight.providers == providers && (flight.fresh || !fresh))
-        {
+        if config.key_generation != self.key_generation.load(Ordering::Relaxed) {
+            let stale = Err("Provider keys changed before listing models".to_owned());
+            return (tokio::sync::watch::channel(Some(Arc::new(stale))).1, false);
+        }
+        if let Some(flight) = flights.iter().find(|flight| {
+            flight.key_generation == config.key_generation
+                && flight.providers == providers
+                && (flight.fresh || !fresh)
+        }) {
             #[cfg(test)]
             self.joined.fetch_add(1, Ordering::AcqRel);
             return (flight.done.clone(), false);
@@ -778,6 +837,7 @@ impl Catalog {
         let (sender, done) = tokio::sync::watch::channel(None);
         let id = self.flight_ids.fetch_add(1, Ordering::AcqRel);
         let catalog = self.handle();
+        let key_generation = config.key_generation;
         let config = config.clone();
         let task = tokio::spawn(async move {
             let landing = Landing {
@@ -785,13 +845,19 @@ impl Catalog {
                 id,
             };
             let result = crate::app::list_models(&config, &catalog, fresh).await;
+            let result = Arc::new(result.map_err(|error| format!("{error:#}")));
+            let flights = catalog.flights.lock();
+            if flights.iter().any(|flight| flight.id == id) {
+                sender.send_replace(Some(result));
+            }
+            drop(flights);
             drop(landing);
-            sender.send_replace(Some(Arc::new(result.map_err(|error| format!("{error:#}")))));
         });
         flights.push(Flight {
             id,
             providers,
             fresh,
+            key_generation,
             done: done.clone(),
             abort: task.abort_handle(),
         });
@@ -1086,7 +1152,7 @@ impl Catalog {
     /// `resolve` answers from without listing. Never lists or waits on one.
     pub async fn listing_is_fresh(&self, config: &Config) -> bool {
         let current = self.listed_for(config);
-        self.listed.lock().await.as_ref().is_some_and(|listed| {
+        self.listed.lock().as_ref().is_some_and(|listed| {
             listed.providers == current && listed.loaded.elapsed() < LISTING_TTL
         })
     }
@@ -1153,7 +1219,7 @@ impl Catalog {
             bail!("Model name must not be empty");
         }
         let current = self.listed_for(config);
-        if self.listed.lock().await.as_ref().is_some_and(|listed| {
+        if self.listed.lock().as_ref().is_some_and(|listed| {
             listed.providers == current
                 && listed.loaded.elapsed() < LISTING_TTL
                 && listed.ids.iter().any(|id| id == name)
@@ -1199,11 +1265,35 @@ impl Catalog {
     /// itself changed since.
     pub async fn relist(&self, config: &Config, models: &[Value], failed: &[&str]) {
         let providers = self.listed_for(config);
-        let mut ids: Vec<String> = models
+        let ids: Vec<String> = models
             .iter()
             .filter_map(|model| model["id"].as_str().map(str::to_owned))
             .collect();
-        let mut listed = self.listed.lock().await;
+        let pending = {
+            let flights = self.flights.lock();
+            if config.key_generation != self.key_generation.load(Ordering::Relaxed) {
+                return;
+            }
+            let pending = self.record_listing(config, providers, ids, failed);
+            drop(flights);
+            pending
+        };
+        if let Some((generation, newest)) = pending
+            && let Some(task) = self.write_listing(generation, newest)
+            && let Err(error) = task.await
+        {
+            warn!(%error, "saving the model listing");
+        }
+    }
+
+    fn record_listing(
+        &self,
+        config: &Config,
+        providers: Vec<(Provider, bool)>,
+        mut ids: Vec<String>,
+        failed: &[&str],
+    ) -> Option<(u64, crate::saved_listing::SavedListing)> {
+        let mut listed = self.listed.lock();
         if let Some(previous) = listed.as_ref() {
             let unchanged_failure = |id: &str| {
                 providers.iter().any(|entry| {
@@ -1224,29 +1314,19 @@ impl Catalog {
         }
         ids.sort();
         ids.dedup();
-        let named = ids.clone();
         *listed = Some(Listed {
             loaded: Instant::now(),
             providers,
-            ids,
+            ids: ids.clone(),
         });
         drop(listed);
-        self.save_listing(config, &named, failed).await;
-    }
-
-    /// Keeps what a listing named across starts, when this catalog keeps a
-    /// listing and it names something new. Written off the async runtime,
-    /// with no lock of this catalog's or the store's held.
-    async fn save_listing(&self, config: &Config, named: &[String], failed: &[&str]) {
-        let Some(file) = self.saved_file.clone() else {
-            return;
-        };
-        let (generation, newest) = {
+        self.saved_file.as_ref()?;
+        Some({
             let mut saved = self.saved.lock();
             let next = crate::saved_listing::SavedListing::relisted(
                 saved.as_ref().map(|(_, saved)| saved),
                 &config.providers,
-                named,
+                &ids,
                 failed,
                 crate::store::utc_now(),
             );
@@ -1259,26 +1339,36 @@ impl Catalog {
                 *saved = Some((generation, next.clone()));
                 (generation, next)
             })
-        };
+        })
+    }
+
+    fn write_listing(
+        &self,
+        generation: u64,
+        newest: crate::saved_listing::SavedListing,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let file = self.saved_file.clone()?;
         if self
             .written
             .try_lock()
             .is_some_and(|written| *written >= generation)
         {
-            return;
+            return None;
         }
-        // The blocking task owns the write and its order: a caller that goes
-        // away leaves it running, and an older generation never lands last.
         let written = self.written.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            crate::saved_listing::save_in_order(&file, &written, generation, &newest)
-        });
-        match task.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
+        let write = move || {
+            if let Err(error) =
+                crate::saved_listing::save_in_order(&file, &written, generation, &newest)
+            {
                 warn!(error = %format!("{error:#}"), "saving the model listing");
             }
-            Err(error) => warn!(%error, "saving the model listing"),
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => Some(runtime.spawn_blocking(write)),
+            Err(_) => {
+                write();
+                None
+            }
         }
     }
 
@@ -1679,17 +1769,26 @@ impl Catalog {
         let cached = |listed: &Option<Listed>| {
             listed
                 .as_ref()
-                .filter(|listed| listed.providers == current)
-                .map(|listed| (listed.loaded.elapsed() < LISTING_TTL, listed.ids.clone()))
+                .filter(|listed| {
+                    listed.providers == current && listed.loaded.elapsed() < LISTING_TTL
+                })
+                .map(|listed| listed.ids.clone())
         };
-        if let Some((true, ids)) = cached(&*self.listed.lock().await) {
+        if let Some(ids) = cached(&self.listed.lock()) {
             return Ok(ids);
         }
         // Listing relists (`crate::app::models`), outside the lock.
         let catalog = crate::app::models(config, self, false).await?;
-        let ids = cached(&*self.listed.lock().await)
-            .map(|(_, ids)| ids)
-            .unwrap_or_default();
+        // An earlier subset may finish after a key change. Its result is for
+        // this caller alone, not the current nickname or on-disk cache.
+        let ids = cached(&self.listed.lock()).unwrap_or_else(|| {
+            catalog["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                .collect()
+        });
         if ids.is_empty() {
             warn!(errors = %catalog["errors"], "no provider listed models");
         }

@@ -11,7 +11,7 @@ import UIKit
 final class AppModel {
     private(set) var store: ThreadStore
     /// The PRs and History of the store's hosts.
-    private(set) var dashboard = DashboardStore()
+    var dashboard: DashboardStore { store.dashboard }
     /// Their plans and briefs, for Search.
     let documents = DocumentIndex()
     /// Every River Pilot computer this phone is directly paired with.
@@ -136,7 +136,12 @@ final class AppModel {
 
     var isShowingAllComputers: Bool { isUnifiedSidebar && knownComputerEntries.count > 1 }
 
+    /// A sleeping desktop still sets the order. Connectivity chooses where to send work.
     var unifiedOrderingHost: String? {
+        pairings.first { store.host($0.hostId)?.hasSidebarOrder == true }?.hostId ?? preferredComputer
+    }
+
+    private var preferredComputer: String? {
         let hosts = store.hosts.sorted { $0.id < $1.id }
         return pairings.first(where: { p in hosts.contains { $0.id == p.hostId && $0.online && $0.snapshot != nil } })?.hostId
             ?? pairings.first(where: { p in hosts.contains { $0.id == p.hostId && $0.snapshot != nil } })?.hostId
@@ -148,7 +153,7 @@ final class AppModel {
     /// The host currently shown across root pages: `orderingHost` when explicitly selected
     /// (returning `nil` if an explicitly selected paired computer is offline with no cached
     /// snapshot, so header, Settings, and New Message never fall back to a different computer),
-    /// or `unifiedOrderingHost` / first online / first known host in unified mode.
+    /// or `preferredComputer` / first online / first known host in unified mode.
     var selectedHost: HostState? {
         let order = Dictionary(uniqueKeysWithValues: pairings.enumerated().map { ($0.element.hostId, $0.offset) })
         let hosts = store.hosts.sorted { (order[$0.id] ?? Int.max, $0.id) < (order[$1.id] ?? Int.max, $1.id) }
@@ -160,7 +165,7 @@ final class AppModel {
                 return nil
             }
         }
-        if let preferred = unifiedOrderingHost, let matched = hosts.first(where: { $0.id == preferred && $0.online }) {
+        if let preferred = preferredComputer, let matched = hosts.first(where: { $0.id == preferred && $0.online }) {
             return matched
         }
         return hosts.first { $0.online } ?? hosts.first
@@ -1284,7 +1289,7 @@ final class AppModel {
 
     /// The Chief of Staff pinned atop Threads: on the Mac the app shows, if it has one.
     var chief: ThreadKey? {
-        let preferred = isUnifiedSidebar ? unifiedOrderingHost : (selectedHost?.id ?? orderingHost)
+        let preferred = isUnifiedSidebar ? preferredComputer : (selectedHost?.id ?? orderingHost)
         return Fleet.chief(hosts: store.hosts, preferring: preferred)
     }
 

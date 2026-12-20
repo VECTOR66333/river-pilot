@@ -94,6 +94,7 @@ pub mod gateway;
 #[cfg(test)]
 mod gateway_tests;
 pub mod git;
+mod github_cli;
 pub mod github_commits;
 #[cfg(test)]
 mod github_commits_tests;

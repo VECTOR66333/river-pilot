@@ -1,5 +1,6 @@
 package ai.river.pilot.kit
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -186,6 +187,79 @@ class RelayClientTest {
                 relay.close()
             }
         }
+
+    @Test
+    fun uploadAckChecksBothTheRouteAndAnyInterveningHostRemoval() = runTest {
+        val socket = ScriptedSocket()
+        val relay = client(ScriptedOpener(socket))
+        try {
+            relay.start()
+            socket.deliver(FakeHost.hostsFrame)
+            runCurrent()
+            var current = true
+            fun save() = async {
+                runCatching {
+                    relay.call(Fixtures.MAC, "save_attachment", JsonPrimitive(1), relay.openUpdate) { current }
+                }
+            }
+            fun confirm() = socket.deliver(FakeHost.result(socket.calls("save_attachment").last(), JsonPrimitive(2)))
+
+            // No collector: the route predicate still sees the original route throughout.
+            val removed = save()
+            runCurrent()
+            socket.deliver("""{"type":"hosts","hosts":[]}""")
+            socket.deliver(FakeHost.hostsFrame)
+            confirm()
+            assertIs<RelayError.ConnectionLost>(removed.await().exceptionOrNull())
+
+            // Conversely, another route can win even while this socket still lists the host.
+            val moved = save()
+            runCurrent()
+            current = false
+            confirm()
+            assertIs<RelayError.ConnectionLost>(moved.await().exceptionOrNull())
+            assertFalse(socket.closed)
+        } finally {
+            relay.close()
+        }
+    }
+
+    @Test
+    fun uploadDeadlineCancelsAStalledWriterAndRejectsItsOldSocketWaiters() = runTest {
+        val socket = ScriptedSocket()
+        val resumeWrite = CompletableDeferred<Unit>()
+        var writing = false
+        var sent = false
+        val stalled = object : WebSocketConnection by socket {
+            override suspend fun send(text: String) {
+                writing = true
+                resumeWrite.await()
+                sent = true
+            }
+        }
+        val next = ScriptedSocket()
+        val relay = client(WebSocketOpener { if (socket.closed) next else stalled })
+        try {
+            relay.start()
+            runCurrent()
+            val route = checkNotNull(relay.openUpdate)
+            fun save() = async { runCatching { relay.callOn("mac", "save_attachment", on = route) } }
+            val first = save()
+            val queued = save()
+            runCurrent()
+            assertTrue(writing)
+            advanceTimeBy(RelayClient.ATTACHMENT_TIMEOUT_MS)
+            runCurrent()
+            assertIs<StoreError.TimedOut>(first.await().exceptionOrNull())
+            assertIs<RelayError.NotConnected>(queued.await().exceptionOrNull())
+            resumeWrite.complete(Unit)
+            runCurrent()
+            assertFalse(sent, "a suspended write cannot resume after retirement")
+            assertTrue(socket.closed && !next.closed && next.sent.isEmpty())
+        } finally {
+            relay.close()
+        }
+    }
 
     @Test
     fun callsFailWhenTheSocketDrops() =

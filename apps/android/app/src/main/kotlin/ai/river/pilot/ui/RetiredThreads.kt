@@ -335,7 +335,7 @@ internal fun RetiredThreadList(
                                     },
                                     { menu = it },
                                 ) { choice ->
-                                    ThreadMenuItem(
+                                    PilotMenuItem(
                                         ThreadGlyph.Peek,
                                         stringResource(R.string.thread_peek_latest),
                                     ) {

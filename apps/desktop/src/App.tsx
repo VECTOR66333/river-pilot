@@ -6233,6 +6233,7 @@ export function App() {
           settingUp={settingUp}
           config={config}
           openProviders={() => setSettings('endpoints')}
+          openHosts={() => setSettings('hosts')}
           checkUpdate={checkUpdate}
           dismissApp={(id) =>
             id === appNotice(SHORTCUTS_NOT_APPLIED).id

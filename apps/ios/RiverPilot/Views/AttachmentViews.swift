@@ -1,5 +1,6 @@
 import AVKit
 import PhotosUI
+import QuickLook
 import RiverPilotKit
 import SwiftUI
 import UIKit
@@ -15,21 +16,145 @@ struct AttachmentSource: Equatable {
     }
 
     func reads(_ path: String) -> Bool {
-        cwd != nil || path.hasPrefix("/") || path == "~" || path.hasPrefix("~/")
+        cwd?.isEmpty == false || path.hasPrefix("/") || path == "~" || path.hasPrefix("~/")
+            || MarkdownParser.isWindowsDrivePath(path)
+    }
+
+    @MainActor
+    func loadPicture(
+        _ path: String, refresh: Bool = false, initial: ChatPicture? = nil, onOriginal: ((HostImage) -> Void)? = nil
+    ) async throws -> ChatPicture? {
+        guard reads(path) else { return nil }
+        if !refresh {
+            // An animated thumbnail carries the original, but a mutable path
+            // must still be read again when the viewer requests a refresh.
+            if let initial, initial.animation != nil { return initial }
+            if let cached = AttachmentPreviewCache.image(host: host, cwd: cwd, path: path) { return cached }
+        }
+        let remote = try await store.readImage(host: host, path: path, cwd: cwd ?? "")
+        try Task.checkCancellation()
+        onOriginal?(remote)
+        let image = await Task.detached(priority: .userInitiated) { ChatPicture(data: remote.data, original: true) }.value
+        try Task.checkCancellation()
+        if let image { AttachmentPreviewCache.storeImage(image, host: host, cwd: cwd, path: path) }
+        return image
+    }
+
+    // A reference can point at a file rewritten since the last opening.
+    func referencedPicture(_ path: String) async -> ChatPicture? {
+        guard reads(path), !Task.isCancelled else { return nil }
+        if store.host(host)?.online != false, let fresh = try? await loadPicture(path, refresh: true) {
+            return fresh
+        }
+        return AttachmentPreviewCache.image(host: host, cwd: cwd, path: path)
+    }
+
+    // The tile may still be loading when the lightbox opens. Don't retry the
+    // same failed original or wait for unrelated transcript thumbnails.
+    func fallbackPreview(_ path: String) async throws -> ChatPicture? {
+        guard reads(path) else { return nil }
+        try Task.checkCancellation()
+        if let cached = AttachmentPreviewCache.cachedThumbnail(host: host, cwd: cwd, path: path) { return cached }
+        guard case .image(_, let data, _, let tag) = try await store.readAttachmentPreview(
+            host: host, path: path, cwd: cwd ?? "") else { return nil }
+        try Task.checkCancellation()
+        return try await cacheThumbnail(data, path: path, original: false, etag: tag)
+    }
+
+    // The transcript is an eager VStack. Serialize automatic reads, but never make a
+    // user opening a lightbox wait behind them. A cancelled waiter skips the host call.
+    private static let thumbnailReads = AsyncMutex()
+
+    static func mayAnimate(_ path: String, mediaType: String? = nil) -> Bool {
+        let mime = mediaType?.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces).lowercased()
+        return mime == "image/gif" || mime == "image/webp" || ["gif", "webp"].contains((path as NSString).pathExtension.lowercased())
+    }
+
+    @MainActor
+    func thumbnail(_ path: String, mediaType: String? = nil) async throws -> ChatPicture? {
+        guard reads(path) else { return nil }
+        return try await Self.thumbnailReads.withLock {
+            try Task.checkCancellation()
+            // Host thumbnails flatten GIFs and WebP. Try the original first, but
+            // leave the preview path available if the original is unavailable.
+            let originalFirst = Self.mayAnimate(path, mediaType: mediaType)
+            if originalFirst {
+                if let remote = try? await store.readImage(host: host, path: path, cwd: cwd ?? "") {
+                    try Task.checkCancellation()
+                    if let picture = try await cacheThumbnail(remote.data, path: path, original: true) { return picture }
+                }
+                try Task.checkCancellation()
+                if let cached = AttachmentPreviewCache.cachedThumbnail(host: host, cwd: cwd, path: path) { return cached }
+            }
+            let existing = AttachmentPreviewCache.filePreview(host: host, cwd: cwd, path: path)
+            let preview = try? await store.readAttachmentPreview(
+                host: host, path: path, cwd: cwd ?? "", known: existing?.etag)
+            try Task.checkCancellation()
+            switch preview {
+            case .unchanged where existing != nil:
+                if case .pageImage(let image, _) = existing?.shown { return image }
+                return nil
+            case .image(_, let data, _, let tag):
+                return try await cacheThumbnail(data, path: path, original: false, etag: tag)
+            default:
+                // Older hosts and captured Markdown images may only support read_image.
+                guard !originalFirst else { return nil }
+                let bytes = try await store.readImage(host: host, path: path, cwd: cwd ?? "").data
+                try Task.checkCancellation()
+                return try await cacheThumbnail(bytes, path: path, original: true)
+            }
+        }
+    }
+
+    private func cacheThumbnail(_ bytes: Data, path: String, original: Bool, etag: String? = nil) async throws -> ChatPicture? {
+        let image = await Task.detached(priority: .userInitiated) {
+            ChatPicture(data: bytes, original: original, maxPixelSize: 640)
+        }.value
+        try Task.checkCancellation()
+        if let image {
+            AttachmentPreviewCache.storeFilePreview(.pageImage(image, nil), etag: etag, host: host, cwd: cwd, path: path)
+        }
+        return image
+    }
+
+    @MainActor
+    func remainingFiles(_ attachments: [Attachment], in text: String) -> [Attachment] {
+        guard !attachments.isEmpty else { return [] }
+        let blocks = MarkdownCache.blocks(text)
+        return attachments.filter { attachment in
+            !attachment.isImage || !reads(attachment.path) || !blocks.contains { $0.showsPicture(at: attachment.path) }
+        }
     }
 }
 
 extension EnvironmentValues {
     @Entry var attachmentSource: AttachmentSource?
+    @Entry var pictureStreaming = false
+}
+
+nonisolated final class ChatPicture: Sendable {
+    let poster: UIImage
+    let animation: PictureFrames.Animation?
+
+    init(_ poster: UIImage) {
+        self.poster = poster
+        self.animation = nil
+    }
+
+    init?(data: Data, original: Bool = false, maxPixelSize: Int = 2048) {
+        guard let frames = PictureFrames(data: data, maxPixelSize: maxPixelSize) else { return nil }
+        poster = UIImage(cgImage: frames.poster)
+        // A preview must never stand in for the original when saving to Files.
+        animation = original ? frames.animation : nil
+    }
+
+    var cost: Int {
+        Int(poster.size.width * poster.scale * poster.size.height * poster.scale * 4) + (animation?.original.data.count ?? 0)
+    }
 }
 
 @MainActor
 enum AttachmentPreviewCache {
-    fileprivate final class ImageBox {
-        let image: UIImage
-        init(_ image: UIImage) { self.image = image }
-    }
-
     fileprivate final class PreviewBox {
         let shown: ShownFilePreview
         let etag: String?
@@ -40,14 +165,14 @@ enum AttachmentPreviewCache {
     }
 
     enum ShownFilePreview {
-        case pageImage(UIImage, Int64?)
+        case pageImage(ChatPicture, Int64?)
         case video(poster: UIImage?, durationMs: Int64?, width: Int?, height: Int?, size: Int64)
         case text(String, Int64?)
         case binary(Int64)
     }
 
-    private static let images: NSCache<NSString, ImageBox> = {
-        let cache = NSCache<NSString, ImageBox>()
+    private static let images: NSCache<NSString, ChatPicture> = {
+        let cache = NSCache<NSString, ChatPicture>()
         cache.totalCostLimit = 24 * 1024 * 1024
         return cache
     }()
@@ -58,17 +183,16 @@ enum AttachmentPreviewCache {
         return cache
     }()
 
-    static func image(host: String, cwd: String?, path: String) -> UIImage? {
+    static func image(host: String, cwd: String?, path: String) -> ChatPicture? {
         let exact = "\(host)\n\(cwd ?? "")\n\(path)" as NSString
-        if let hit = images.object(forKey: exact) { return hit.image }
+        if let hit = images.object(forKey: exact) { return hit }
         let fallback = "\(host)\n\n\(path)" as NSString
-        return images.object(forKey: fallback)?.image
+        return images.object(forKey: fallback)
     }
 
-    static func storeImage(_ image: UIImage, host: String, cwd: String?, path: String) {
-        let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+    static func storeImage(_ image: ChatPicture, host: String, cwd: String?, path: String) {
         let key = "\(host)\n\(cwd ?? "")\n\(path)" as NSString
-        images.setObject(ImageBox(image), forKey: key, cost: max(cost, 1))
+        images.setObject(image, forKey: key, cost: max(image.cost, 1))
     }
 
     fileprivate static func filePreview(host: String, cwd: String?, path: String) -> PreviewBox? {
@@ -78,11 +202,16 @@ enum AttachmentPreviewCache {
         return previews.object(forKey: fallback)
     }
 
+    static func cachedThumbnail(host: String, cwd: String?, path: String) -> ChatPicture? {
+        if case .pageImage(let image, _) = filePreview(host: host, cwd: cwd, path: path)?.shown { return image }
+        return image(host: host, cwd: cwd, path: path)
+    }
+
     static func storeFilePreview(_ shown: ShownFilePreview, etag: String?, host: String, cwd: String?, path: String) {
         let cost: Int
         switch shown {
         case .pageImage(let img, _):
-            cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
+            cost = img.cost
         case .video(let poster, _, _, _, _):
             cost = poster.map { Int($0.size.width * $0.scale * $0.size.height * $0.scale * 4) } ?? 128
         case .text(let text, _):
@@ -96,7 +225,7 @@ enum AttachmentPreviewCache {
 
     static func primePickedAttachment(host: String, attachment: Attachment, data: Data) {
         if attachment.isImage {
-            if let img = decodeDownsampledImage(data) {
+            if let img = ChatPicture(data: data, original: true) {
                 storeImage(img, host: host, cwd: nil, path: attachment.path)
             }
             return
@@ -130,25 +259,34 @@ enum AttachmentPreviewCache {
     }
 }
 
-nonisolated func decodeDownsampledImage(_ data: Data, maxPixelSize: CGFloat = 2048) -> UIImage? {
-    let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
-    guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
-        return UIImage(data: data)
-    }
-    let downsample: [CFString: Any] = [
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceShouldCacheImmediately: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-    ]
-    if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, downsample as CFDictionary) {
-        return UIImage(cgImage: cgImage)
-    }
-    return UIImage(data: data)
+nonisolated func decodeDownsampledImage(_ data: Data, maxPixelSize: Int = 2048) -> UIImage? {
+    ChatPicture(data: data, maxPixelSize: maxPixelSize)?.poster ?? UIImage(data: data)
 }
 
-/// Trailing-aligned wrapping flow layout for sent message attachments below a user bubble.
-struct TrailingFlowLayout: Layout {
+struct PictureSurface<Content: View>: View {
+    let picture: ChatPicture
+    let maxPixelSize: Int
+    var playing = true
+    let content: (UIImage) -> Content
+    @Environment(\.scenePhase) private var phase
+    @State private var frame: UIImage?
+
+    var body: some View {
+        let active = playing && phase == .active && picture.animation != nil
+        content(active ? frame ?? picture.poster : picture.poster)
+            .task(id: active ? ObjectIdentifier(picture) : nil) {
+                frame = nil
+                guard active, let animation = picture.animation else { return }
+                try? await animation.play(maxPixelSize: maxPixelSize) { next in
+                    if !Task.isCancelled { frame = UIImage(cgImage: next) }
+                }
+            }
+    }
+}
+
+/// Files follow the alignment of their message, including when the row wraps.
+private struct AttachmentFlowLayout: Layout {
+    let received: Bool
     var spacing: CGFloat = 8
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -172,7 +310,7 @@ struct TrailingFlowLayout: Layout {
         var y = bounds.minY
         for row in rows {
             let height = row.map(\.size.height).max() ?? 0
-            var x = bounds.maxX - rowWidth(row)
+            var x = received ? bounds.minX : bounds.maxX - rowWidth(row)
             for item in row {
                 item.subview.place(
                     at: CGPoint(x: x, y: y),
@@ -221,22 +359,125 @@ struct TrailingFlowLayout: Layout {
 
 private struct ZoomedPicture: Identifiable {
     let id = UUID()
-    let image: UIImage
+    let image: ChatPicture
     let label: String
 }
 
-/// Sent message attachments rendered outside and below the user chat bubble:
-/// pure 120pt-tall image previews (no footer) and 128×120pt file preview cards.
+/// A reply's image lives on the thread's computer, never on the phone's filesystem.
+struct ChatPictureView: View {
+    let source: AttachmentSource
+    let path: String
+    let label: String
+    var attachmentName: String?
+    var mediaType: String?
+
+    var body: some View {
+        // A streaming edit can replace a picture without changing the Markdown block's ID.
+        ChatPictureContent(source: source, path: path, label: label, filename: attachmentName ?? path, mediaType: mediaType)
+            .id([source.host, source.cwd, path])
+    }
+}
+
+/// Keep the row's height, but not its decoded pixels, outside the viewport.
+struct ChatPictureState {
+    private(set) var visible = false
+    private(set) var height: CGFloat = 120
+    var image: ChatPicture?
+
+    mutating func measure(_ measured: CGFloat?) {
+        visible = measured != nil
+        if let measured, measured > 0 { height = measured }
+        if !visible { image = nil }
+    }
+}
+
+private struct ChatPictureContent: View {
+    let source: AttachmentSource
+    let path: String
+    let label: String
+    let filename: String
+    let mediaType: String?
+    @Environment(Dictation.self) private var voice: Dictation?
+    @Environment(\.pictureStreaming) private var streaming
+    @State private var picture = ChatPictureState()
+    @State private var opening: ZoomedPicture?
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        let host = source.store.host(source.host)
+        let online = host?.online == true
+        VStack(alignment: .leading, spacing: 0) {
+            if !picture.visible {
+                Color.clear.frame(height: picture.height)
+            } else if let image = picture.image ?? AttachmentPreviewCache.cachedThumbnail(host: source.host, cwd: source.cwd, path: path) {
+                Button {
+                    voice?.interrupt()
+                    opening = ZoomedPicture(image: image, label: label)
+                } label: {
+                    PictureSurface(picture: image, maxPixelSize: 640, playing: opening == nil) { Image(uiImage: $0).resizable() }
+                        .scaledToFit()
+                        .frame(maxHeight: 260)
+                        .clipShape(Theme.shape(Theme.Radius.block))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(label)
+                .accessibilityIdentifier("chat-picture")
+            } else if !online || failed {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(label, systemImage: "photo")
+                    if online { Button("Try again") { attempt += 1 } }
+                }
+                .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ProgressView(label).font(.footnote).frame(height: picture.height)
+            }
+        }
+        .onGeometryChange(for: CGFloat?.self) { proxy in
+            let frame = proxy.frame(in: .scrollView)
+            if let viewport = proxy.bounds(of: .scrollView), frame.maxY <= 0 || frame.minY >= viewport.height { return nil }
+            return proxy.size.height
+        } action: { measured in
+            picture.measure(measured)
+        }
+        .fullScreenCover(item: $opening) { item in
+            RemotePictureLightboxSheet(source: source, path: path, label: item.label, initial: item.image, refresh: online, filename: filename)
+        }
+        // The host may not have captured a generated image until the reply finishes.
+        .task(id: [picture.visible && online ? host?.syncGeneration : nil, attempt, streaming ? 1 : 0]) {
+            guard picture.visible, online else { return }
+            failed = false
+            do {
+                let image = try await source.thumbnail(path, mediaType: mediaType)
+                try Task.checkCancellation()
+                guard picture.visible else { return }
+                picture.image = image
+                failed = image == nil
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+}
+
 struct MessageAttachmentsView: View {
     let attachments: [Attachment]
+    let text: String
+    var received = false
     @Environment(\.attachmentSource) private var source
 
     var body: some View {
-        if !attachments.isEmpty {
-            TrailingFlowLayout(spacing: 8) {
-                ForEach(attachments, id: \.path) { attachment in
+        let files = source?.remainingFiles(attachments, in: text) ?? attachments
+        if !files.isEmpty {
+            AttachmentFlowLayout(received: received) {
+                ForEach(files, id: \.path) { attachment in
                     if attachment.isImage, let source, source.reads(attachment.path) {
-                        SentPictureThumbnailView(source: source, attachment: attachment)
+                        if received {
+                            let name = attachment.name.isEmpty ? attachment.path : attachment.name
+                            ChatPictureView(source: source, path: attachment.path, label: name, attachmentName: name, mediaType: attachment.mediaType)
+                        } else {
+                            PictureTile(source: source, attachment: attachment, compact: false)
+                        }
                     } else if attachment.isVideo, let source, source.reads(attachment.path) {
                         SentVideoThumbnailView(source: source, attachment: attachment)
                     } else {
@@ -263,7 +504,7 @@ struct ComposerAttachmentsStrip: View {
                     ForEach(attachments, id: \.path) { attachment in
                         ZStack(alignment: .topTrailing) {
                             if attachment.isImage, let source, source.reads(attachment.path) {
-                                ComposerPictureTileView(source: source, attachment: attachment)
+                                PictureTile(source: source, attachment: attachment, compact: true)
                             } else if attachment.isVideo, let source, source.reads(attachment.path) {
                                 ComposerVideoTileView(source: source, attachment: attachment)
                             } else {
@@ -297,13 +538,16 @@ private struct OpeningRemotePicture: Identifiable {
     let id = UUID()
     let source: AttachmentSource
     let attachment: Attachment
-    let preview: UIImage?
+    let preview: ChatPicture?
 }
 
-private struct SentPictureThumbnailView: View {
+private struct PictureTile: View {
     let source: AttachmentSource
     let attachment: Attachment
-    @State private var thumb: UIImage?
+    let compact: Bool
+    @State private var thumb: ChatPicture?
+    @State private var visible = false
+    @State private var measured: CGSize?
     @State private var failed = false
     @Environment(Dictation.self) private var voice: Dictation?
     @State private var opening: OpeningRemotePicture?
@@ -312,34 +556,30 @@ private struct SentPictureThumbnailView: View {
 
     var body: some View {
         let hostState = source.store.host(source.host)
-        let canPreview = hostState?.online == true && hostState?.snapshot?.capabilities?.attachmentPreviews == true
-        let cachedFull = AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: attachment.path)
-        let cachedPreview: UIImage? = {
-            if case .pageImage(let img, _) = AttachmentPreviewCache.filePreview(host: source.host, cwd: source.cwd, path: attachment.path)?.shown {
-                return img
-            }
-            return nil
-        }()
-        let displayImage = cachedFull ?? thumb ?? cachedPreview
-
-        Group {
-            if let image = displayImage {
-                let ratio = image.size.height > 0 ? min(max(image.size.width / image.size.height, 0.5), 2.5) : 1.33
+        let mayAnimate = AttachmentSource.mayAnimate(attachment.path, mediaType: attachment.mediaType)
+        let canPreview = hostState?.online == true && (hostState?.snapshot?.capabilities?.attachmentPreviews == true || mayAnimate)
+        VStack(spacing: 0) {
+            if !visible {
+                Color.clear.frame(width: measured?.width ?? (compact ? 56 : 160), height: measured?.height ?? (compact ? 56 : 120))
+            } else if let image = thumb ?? AttachmentPreviewCache.cachedThumbnail(host: source.host, cwd: source.cwd, path: attachment.path) {
+                let size = image.poster.size
+                let ratio = size.height > 0 ? min(max(size.width / size.height, 0.5), 2.5) : 1.33
                 Button {
                     voice?.interrupt()
                     opening = OpeningRemotePicture(source: source, attachment: attachment, preview: image)
                 } label: {
-                    Image(uiImage: image)
-                        .resizable()
+                    PictureSurface(picture: image, maxPixelSize: compact ? 168 : 640, playing: opening == nil) {
+                        Image(uiImage: $0).resizable()
+                    }
                         .scaledToFill()
-                        .frame(width: min(max(120 * ratio, 56), 300), height: 120)
+                        .frame(width: compact ? 56 : min(max(120 * ratio, 56), 300), height: compact ? 56 : 120)
                         .clipShape(shape)
                         .overlay(shape.stroke(Theme.Palette.border, lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(attachment.name.isEmpty ? "Attached image" : attachment.name)
                 .accessibilityIdentifier("sent-picture")
-            } else if failed || !canPreview {
+            } else if !compact && (failed || !canPreview) {
                 Button {
                     voice?.interrupt()
                     opening = OpeningRemotePicture(source: source, attachment: attachment, preview: nil)
@@ -357,154 +597,63 @@ private struct SentPictureThumbnailView: View {
                 } label: {
                     shape
                         .fill(Theme.Palette.surface)
-                        .frame(width: 160, height: 120)
+                        .frame(width: compact ? 56 : 160, height: compact ? 56 : 120)
                         .overlay(shape.stroke(Theme.Palette.border, lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(attachment.name)
                 .accessibilityIdentifier("picture-loading")
             }
         }
-        .task(id: "\(source.host)\n\(source.cwd ?? "")\n\(attachment.path)\n\(canPreview)") {
-            if AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: attachment.path) != nil {
-                return
-            }
-            let existing = AttachmentPreviewCache.filePreview(host: source.host, cwd: source.cwd, path: attachment.path)
-            if case .pageImage(let img, _) = existing?.shown {
-                thumb = img
-                return
+        .onGeometryChange(for: CGSize?.self) { proxy in
+            if let viewport = proxy.bounds(of: .scrollView),
+               !proxy.frame(in: .scrollView).intersects(CGRect(origin: .zero, size: viewport.size)) { return nil }
+            return proxy.size
+        } action: { size in
+            visible = size != nil
+            if let size { measured = size } else { thumb = nil }
+        }
+        .task(id: "\(source.host)\n\(source.cwd ?? "")\n\(attachment.path)\n\(canPreview)\n\(visible)") {
+            guard visible else { return }
+            if let cached = AttachmentPreviewCache.cachedThumbnail(host: source.host, cwd: source.cwd, path: attachment.path) {
+                thumb = cached
+                if !mayAnimate || cached.animation != nil { return }
             }
             guard canPreview else { return }
             failed = false
-            do {
-                guard let fetched = try await source.store.readAttachmentPreview(
-                    host: source.host,
-                    path: attachment.path,
-                    cwd: source.cwd ?? "",
-                    known: existing?.etag
-                ) else { return }
-                if case .image(_, let data, let size, let etag) = fetched,
-                   let decoded = await Task.detached(priority: .userInitiated, operation: {
-                       decodeDownsampledImage(data, maxPixelSize: 640)
-                   }).value
-                {
-                    AttachmentPreviewCache.storeFilePreview(.pageImage(decoded, size), etag: etag, host: source.host, cwd: source.cwd, path: attachment.path)
-                    thumb = decoded
-                } else {
-                    failed = true
-                }
-            } catch is CancellationError {
-                return
-            } catch {
-                failed = true
-            }
+            let fetched = try? await source.thumbnail(attachment.path, mediaType: attachment.mediaType)
+            guard visible, !Task.isCancelled else { return }
+            thumb = fetched
+            failed = fetched == nil
         }
         .fullScreenCover(item: $opening) { item in
-            RemotePictureLightboxSheet(source: item.source, attachment: item.attachment, initial: item.preview)
-        }
-    }
-}
-
-private struct ComposerPictureTileView: View {
-    let source: AttachmentSource
-    let attachment: Attachment
-    @State private var thumb: UIImage?
-    @Environment(Dictation.self) private var voice: Dictation?
-    @State private var opening: OpeningRemotePicture?
-
-    private var shape: RoundedRectangle { Theme.shape(Theme.Radius.block) }
-
-    var body: some View {
-        let hostState = source.store.host(source.host)
-        let canPreview = hostState?.online == true && hostState?.snapshot?.capabilities?.attachmentPreviews == true
-        let cachedFull = AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: attachment.path)
-        let cachedPreview: UIImage? = {
-            if case .pageImage(let img, _) = AttachmentPreviewCache.filePreview(host: source.host, cwd: source.cwd, path: attachment.path)?.shown {
-                return img
-            }
-            return nil
-        }()
-        let displayImage = cachedFull ?? thumb ?? cachedPreview
-
-        Group {
-            if let image = displayImage {
-                Button {
-                    voice?.interrupt()
-                    opening = OpeningRemotePicture(source: source, attachment: attachment, preview: image)
-                } label: {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 56, height: 56)
-                        .clipShape(shape)
-                        .overlay(shape.stroke(Theme.Palette.border, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(attachment.name)
-            } else {
-                Button {
-                    voice?.interrupt()
-                    opening = OpeningRemotePicture(source: source, attachment: attachment, preview: nil)
-                } label: {
-                    shape
-                        .fill(Theme.Palette.surface)
-                        .frame(width: 56, height: 56)
-                        .overlay(shape.stroke(Theme.Palette.border, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(attachment.name)
-            }
-        }
-        .task(id: "\(source.host)\n\(source.cwd ?? "")\n\(attachment.path)\n\(canPreview)") {
-            if AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: attachment.path) != nil {
-                return
-            }
-            let existing = AttachmentPreviewCache.filePreview(host: source.host, cwd: source.cwd, path: attachment.path)
-            if case .pageImage(let img, _) = existing?.shown {
-                thumb = img
-                return
-            }
-            guard canPreview else { return }
-            if let fetched = try? await source.store.readAttachmentPreview(
-                host: source.host,
-                path: attachment.path,
-                cwd: source.cwd ?? "",
-                known: existing?.etag
-            ),
-               case .image(_, let data, let size, let etag) = fetched,
-               let decoded = decodeDownsampledImage(data, maxPixelSize: 640)
-            {
-                AttachmentPreviewCache.storeFilePreview(.pageImage(decoded, size), etag: etag, host: source.host, cwd: source.cwd, path: attachment.path)
-                thumb = decoded
-            }
-        }
-        .fullScreenCover(item: $opening) { item in
-            RemotePictureLightboxSheet(source: item.source, attachment: item.attachment, initial: item.preview)
+            RemotePictureLightboxSheet(source: item.source, path: item.attachment.path, label: item.attachment.name, initial: item.preview)
         }
     }
 }
 
 private struct RemotePictureLightboxSheet: View {
     let source: AttachmentSource
-    let attachment: Attachment
-    let initial: UIImage?
+    let path: String
+    let label: String
+    let initial: ChatPicture?
+    var refresh = false
+    var filename: String?
     @Environment(\.dismiss) private var dismiss
-    @State private var fullImage: UIImage?
+    @State private var fullImage: ChatPicture?
+    @State private var original: HostImage?
+    @State private var checkedOriginal = false
     @State private var errorText: String?
 
     var body: some View {
         let shown = fullImage
-            ?? AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: attachment.path)
+            ?? (refresh || initial?.animation != nil ? nil : AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: path))
             ?? initial
         ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
             if let shown {
-                Image(uiImage: shown)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityLabel(attachment.name)
-                    .accessibilityIdentifier("picture-whole")
-                    .onTapGesture { dismiss() }
+                ZoomablePicture(image: shown, label: label) { dismiss() }
+                    .ignoresSafeArea()
             } else if let errorText {
                 VStack(spacing: 12) {
                     Image(systemName: "photo")
@@ -523,7 +672,15 @@ private struct RemotePictureLightboxSheet: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             HStack(spacing: 12) {
-                if let shown { LightboxShareButton(image: shown, name: attachment.name) }
+                if let shown { LightboxShareButton(image: shown.poster, name: label) }
+                if original != nil || shown != nil {
+                    SaveToFilesButton(lightbox: true, canPrepare: !refresh || checkedOriginal) {
+                        let bytes: HostImage
+                        if let original = original ?? shown?.animation?.original { bytes = original }
+                        else { bytes = try await source.store.readImage(host: source.host, path: path, cwd: source.cwd ?? "") }
+                        return try await AttachmentFile.image(bytes, named: filename ?? (label.isEmpty ? path : label))
+                    }
+                }
                 Button {
                     dismiss()
                 } label: {
@@ -540,26 +697,24 @@ private struct RemotePictureLightboxSheet: View {
             .padding(18)
         }
         .task {
-            if let hit = AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: attachment.path) {
-                fullImage = hit
-                return
-            }
+            // Do not export a cached animation while checking for a newer revision.
+            defer { checkedOriginal = true }
+            if shown != nil, source.store.host(source.host)?.online == false { return }
+            let failure: String
             do {
-                let remote = try await source.store.readImage(host: source.host, path: attachment.path, cwd: source.cwd ?? "")
-                let decoded = await Task.detached(priority: .userInitiated) {
-                    decodeDownsampledImage(remote.data)
-                }.value
-                if let decoded {
-                    AttachmentPreviewCache.storeImage(decoded, host: source.host, cwd: source.cwd, path: attachment.path)
+                if let decoded = try await source.loadPicture(path, refresh: refresh, initial: shown, onOriginal: { original = $0 }) {
                     fullImage = decoded
-                } else {
-                    errorText = "Unsupported image format."
+                    return
                 }
+                failure = "Unsupported image format."
             } catch is CancellationError {
                 return
             } catch {
-                errorText = error.localizedDescription
+                failure = error.localizedDescription
             }
+            guard shown == nil, !Task.isCancelled else { return }
+            fullImage = try? await source.fallbackPreview(path)
+            if fullImage == nil, !Task.isCancelled { errorText = failure }
         }
     }
 }
@@ -632,7 +787,8 @@ private struct SentVideoThumbnailView: View {
                 }
                 return (poster, durationMs, min(max(rawRatio, 0.5), 2.5))
             }
-            if case .pageImage(let poster, _) = shown {
+            if case .pageImage(let image, _) = shown {
+                let poster = image.poster
                 let rawRatio = poster.size.height > 0 ? poster.size.width / poster.size.height : (16.0 / 9.0)
                 return (poster, nil, min(max(rawRatio, 0.5), 2.5))
             }
@@ -716,7 +872,7 @@ private struct ComposerVideoTileView: View {
         let shown = loaded ?? cached?.shown
         let (poster, durationMs): (UIImage?, Int64?) = {
             if case .video(let p, let d, _, _, _) = shown { return (p, d) }
-            if case .pageImage(let p, _) = shown { return (p, nil) }
+            if case .pageImage(let p, _) = shown { return (p.poster, nil) }
             return (nil, nil)
         }()
 
@@ -798,6 +954,7 @@ private struct VideoLightboxSheet: View {
     var onLoadedPreview: ((AttachmentPreviewCache.ShownFilePreview) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    @State private var autoplay = true
     @State private var errorText: String?
 
     var body: some View {
@@ -822,19 +979,31 @@ private struct VideoLightboxSheet: View {
                 ProgressView()
                     .tint(.white)
             }
-            Button {
-                player?.pause()
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.18), in: Circle())
+            HStack(spacing: 12) {
+                SaveToFilesButton(lightbox: true, canPrepare: source.store.canDownloadAttachments(host: source.host)) {
+                    // Save also pauses a player whose download hasn't finished yet.
+                    autoplay = false
+                    player?.pause()
+                    // The playback cache is not a revision-checked original.
+                    guard let file = try await source.store.downloadAttachment(
+                        host: source.host, attachment: attachment, cwd: source.cwd ?? ""
+                    ) else { throw CocoaError(.fileReadUnknown) }
+                    return file
+                }
+                Button {
+                    player?.pause()
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.18), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
-            .buttonStyle(.plain)
             .padding(18)
-            .accessibilityLabel("Close")
         }
         .task {
             do {
@@ -843,9 +1012,10 @@ private struct VideoLightboxSheet: View {
                     path: attachment.path,
                     cwd: source.cwd ?? ""
                 )
+                try Task.checkCancellation()
                 let avPlayer = AVPlayer(url: localUrl)
                 player = avPlayer
-                avPlayer.play()
+                if autoplay { avPlayer.play() }
                 let posterInfo = await extractLocalVideoPoster(from: localUrl)
                 let decoded = posterInfo.posterJpeg.flatMap { decodeDownsampledImage($0, maxPixelSize: 640) }
                 let size = Int64((try? localUrl.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -887,41 +1057,6 @@ private struct LightboxShareButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Share")
         .accessibilityIdentifier("picture-share")
-    }
-}
-
-private struct PictureLightboxView: View {
-    let image: UIImage
-    let label: String
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityLabel(label)
-                .accessibilityIdentifier("picture-whole")
-                .onTapGesture { dismiss() }
-            HStack(spacing: 12) {
-                LightboxShareButton(image: image, name: label)
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.18), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
-                .accessibilityIdentifier("picture-close")
-            }
-            .padding(18)
-        }
     }
 }
 
@@ -1009,7 +1144,7 @@ struct AttachmentFileCardView: View {
                 break
             case .image(_, let data, let size, let etag):
                 if let decoded = await Task.detached(priority: .userInitiated, operation: {
-                    decodeDownsampledImage(data, maxPixelSize: 640)
+                    ChatPicture(data: data, maxPixelSize: 640)
                 }).value {
                     let next = AttachmentPreviewCache.ShownFilePreview.pageImage(decoded, size)
                     AttachmentPreviewCache.storeFilePreview(next, etag: etag, host: source.host, cwd: source.cwd, path: attachment.path)
@@ -1035,6 +1170,7 @@ struct AttachmentFileCardView: View {
                 ) { next in
                     loaded = next
                 }
+                .id([source.host, source.cwd, attachment.path])
             }
         }
     }
@@ -1048,7 +1184,7 @@ struct AttachmentFileCardView: View {
         switch shown {
         case .pageImage(let image, _):
             GeometryReader { geo in
-                Image(uiImage: image)
+                Image(uiImage: image.poster)
                     .resizable()
                     .scaledToFill()
                     .frame(width: max(geo.size.width - (compact ? 14 : 12), 10), height: max(geo.size.height - (compact ? 6 : 8), 10), alignment: .top)
@@ -1247,12 +1383,22 @@ private struct AttachmentFilePreviewSheet: View {
     @State private var shown: AttachmentPreviewCache.ShownFilePreview?
     @State private var loading = false
     @State private var errorText: String?
+    @State private var original: AttachmentFile?
+    @State private var originalText: String?
+    @State private var downloading = false
+    @State private var downloadFailed = false
+    @State private var attempt = 0
 
     var body: some View {
-        let active = shown ?? initial
+        let active = originalText.map { AttachmentPreviewCache.ShownFilePreview.text($0, nil) } ?? shown ?? initial
+        let host = source.store.host(source.host)
+        let canDownload = source.store.canDownloadAttachments(host: source.host)
         NavigationStack {
             Group {
-                if loading && active == nil {
+                if let original, originalText == nil, QLPreviewController.canPreview(original.url as NSURL) {
+                    AttachmentQuickLook(file: original)
+                        .id(original.id)
+                } else if (loading || downloading) && active == nil {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let errorText, active == nil {
@@ -1270,12 +1416,7 @@ private struct AttachmentFilePreviewSheet: View {
                 } else {
                     switch active {
                     case .pageImage(let image, _):
-                        ScrollView([.horizontal, .vertical]) {
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFit()
-                                .padding(16)
-                        }
+                        ZoomablePicture(image: image, label: attachment.name)
                     case .text(let text, _):
                         ScrollView {
                             Text(text)
@@ -1301,12 +1442,47 @@ private struct AttachmentFilePreviewSheet: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if downloadFailed && canDownload {
+                    HStack {
+                        Text("Original file unavailable.")
+                        Button("Retry") { attempt += 1 }
+                    }
+                    .font(.footnote)
+                    .padding()
+                } else if !canDownload && original == nil {
+                    Text(host?.online == true ? "This computer only supports previews." : "Reconnect to the computer to save the original.")
+                        .font(.footnote).foregroundStyle(.secondary).padding()
+                }
+            }
             .navigationTitle(attachment.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let original {
+                        SaveToFilesButton { original }
+                    } else if downloading {
+                        ProgressView().accessibilityLabel("Downloading original file")
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+        }
+        .task(id: canDownload ? attempt : nil) {
+            guard canDownload, original == nil else { return }
+            downloading = true
+            downloadFailed = false
+            defer { downloading = false }
+            do {
+                let file = try await source.store.downloadAttachment(host: source.host, attachment: attachment, cwd: source.cwd ?? "")
+                let text = await file?.text(for: attachment)
+                try Task.checkCancellation()
+                originalText = text
+                original = file
+            } catch {
+                if !Task.isCancelled { downloadFailed = true }
             }
         }
         .task {
@@ -1321,13 +1497,13 @@ private struct AttachmentFilePreviewSheet: View {
                     let remote = try await source.store.readImage(host: source.host, path: attachment.path, cwd: source.cwd ?? "")
                     let data = remote.data
                     let decoded = await Task.detached(priority: .userInitiated) {
-                        decodeDownsampledImage(data)
+                        ChatPicture(data: data, original: true)
                     }.value
                     if let decoded {
                         AttachmentPreviewCache.storeImage(decoded, host: source.host, cwd: source.cwd, path: attachment.path)
                         let next = AttachmentPreviewCache.ShownFilePreview.pageImage(decoded, Int64(data.count))
                         shown = next
-                        onImageLoaded?(decoded)
+                        onImageLoaded?(decoded.poster)
                     }
                     return
                 }
@@ -1342,7 +1518,7 @@ private struct AttachmentFilePreviewSheet: View {
                     break
                 case .image(_, let data, let size, let etag):
                     let decoded = await Task.detached(priority: .userInitiated) {
-                        decodeDownsampledImage(data, maxPixelSize: 1600)
+                        ChatPicture(data: data, maxPixelSize: 1600)
                     }.value
                     if let decoded {
                         let next = AttachmentPreviewCache.ShownFilePreview.pageImage(decoded, size)

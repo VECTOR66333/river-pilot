@@ -34,8 +34,12 @@ import ai.river.pilot.ui.ThreadRowActions
 import ai.river.pilot.ui.retiredIndex
 import ai.river.pilot.ui.retiredMatches
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,9 +50,11 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 
 internal fun threadsReady(id: String): String =
     when (id) {
@@ -132,7 +138,7 @@ internal fun LabTab(tab: AppTab, content: @Composable (Dp, (Boolean) -> Unit) ->
         pillCount = 0,
         onQuestions = { open("inbox") },
         controls = {
-            Box(Modifier.weight(1f)) {
+            Box(Modifier.fillMaxWidth(.45f), contentAlignment = Alignment.CenterEnd) {
                 ConnectionStatusButton(
                     "Studio Mac",
                     connected = true,
@@ -210,47 +216,56 @@ private fun RowScope.ThreadControls(
     val online = computers.shown.any { it.online }
     val name = host?.name ?: stringResource(R.string.sidebar_all_computers)
     var help by remember { mutableStateOf(id == "offline") }
-    ConnectionStatusButton(
-        name,
-        connected = online && host?.syncing != true && host?.error == null,
-        offline = !online && id != "disconnect-grace",
-        syncing = host?.syncing == true,
-        showHost = true,
-        compact = true,
-        onSettings = { open(if (online) "settings" else "settings-offline") },
-        onOffline = { help = true },
-    )
-    if (help)
-        OfflineSheetContent(
+    val hasPicker =
+        computers.entries.size > 1 || (!computers.unified && computers.selected != host?.id)
+    Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        ConnectionStatusButton(
             name,
-            host?.lastSeen,
-            threadTime.toEpochMilli(),
-            host?.snapshot?.capabilities?.commands == true,
-            failure = null,
-            onRetry = {
-                samples.refresh()
-                help = false
-            },
-            onDismiss = { help = false },
-            onSettings = {
-                help = false
-                open("settings-offline")
-            },
+            connected = online && host?.syncing != true && host?.error == null,
+            offline = !online && id != "disconnect-grace",
+            syncing = host?.syncing == true,
+            showHost = true,
+            compact = hasPicker,
+            onSettings = { open(if (online) "settings" else "settings-offline") },
+            onOffline = { help = true },
         )
-    Box(Modifier.weight(1f)) {
-        ComputerPickerContent(
-            computers.entries,
-            computers.selected,
-            host?.id,
-            computers.pairedNames::get,
-            onSelect = { samples.selected = it },
-            initiallyOpen = id == "host-picker",
-            connections = { { computers.connection } },
-        )
+        if (help)
+            OfflineSheetContent(
+                name,
+                host?.lastSeen,
+                threadTime.toEpochMilli(),
+                host?.snapshot?.capabilities?.commands == true,
+                failure = null,
+                onRetry = {
+                    samples.refresh()
+                    help = false
+                },
+                onDismiss = { help = false },
+                onSettings = {
+                    help = false
+                    open("settings-offline")
+                },
+            )
+        if (hasPicker) {
+            Spacer(Modifier.width(4.dp))
+            Box(Modifier.weight(1f)) {
+                ComputerPickerContent(
+                    computers.entries,
+                    computers.selected,
+                    host?.id,
+                    computers.pairedNames::get,
+                    onSelect = { samples.selected = it },
+                    initiallyOpen = id == "host-picker",
+                    connections = { { computers.connection } },
+                )
+            }
+        }
     }
     val chief = computers.hosts.first().thread("chief")
-    if (samples.placement == Placement.Active && chief != null)
+    if (samples.placement == Placement.Active && chief != null) {
         ChiefButton(chief.unread) { open("chief") }
+        Spacer(Modifier.width(8.dp))
+    }
     Box {
         SidebarOptionsContent(
             computers,

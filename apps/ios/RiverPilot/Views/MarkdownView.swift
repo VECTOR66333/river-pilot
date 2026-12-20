@@ -62,11 +62,18 @@ enum MarkdownCache {
 
 struct MarkdownBlockView: View {
     let block: MarkdownBlock
+    @Environment(\.attachmentSource) private var source
 
     var body: some View {
         switch block {
         case .paragraph(_, let inline):
             InlineText(inline)
+        case .picture(_, let path, let label):
+            if let source, source.reads(path) {
+                ChatPictureView(source: source, path: path, label: label)
+            } else {
+                Text(verbatim: label).foregroundStyle(.secondary)
+            }
         case .heading(_, let level, let inline):
             InlineText(inline).font(level <= 1 ? .title3.weight(.bold) : level == 2 ? .headline : .callout.weight(.semibold))
         case .code(_, let language, let code):
@@ -113,6 +120,7 @@ struct MarkdownBlockView: View {
     /// A task-list item: whether it is done, and its blocks without the box the parser wrote.
     private static func task(_ item: [MarkdownBlock]) -> (done: Bool, blocks: [MarkdownBlock])? {
         guard case .paragraph(let id, let inline) = item.first, let task = MarkdownParser.task(inline) else { return nil }
+        if task.text.isEmpty { return (task.done, Array(item.dropFirst())) }
         return (task.done, [.paragraph(id: id, inline: task.text)] + item.dropFirst())
     }
 }

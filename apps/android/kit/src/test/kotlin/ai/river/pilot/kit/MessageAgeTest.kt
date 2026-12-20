@@ -22,6 +22,28 @@ class MessageAgeTest {
     ) = MessageAge.label(at, now, zone, hour24, Locale.US)
 
     @Test
+    fun compactAgeUsesRelativeMinutesHoursDaysThenMonthDay() {
+        val date = DateTimeFormatter.ofPattern("MMM d", Locale.US)
+        fun age(millis: Long) = MessageAge.compactAge(ago(millis), now, utc, date)
+        fun changes(millis: Long) = MessageAge.compactAgeChangesIn(ago(millis), now)
+        val hour = 3_600_000L
+        val day = 24 * hour
+        assertEquals("now", age(59_999))
+        assertEquals(1, changes(59_999))
+        assertEquals("1m", age(60_000))
+        assertEquals("59m", age(hour - 1))
+        assertEquals("1h", age(hour))
+        assertEquals(hour, changes(hour))
+        assertEquals("2h", age(2 * hour + 15 * 60_000))
+        assertEquals("23h", age(day - 1))
+        assertEquals(1, changes(day - 1))
+        assertEquals("1d", age(day))
+        assertEquals("29d", age(30 * day - 1))
+        assertEquals("Dec 16", age(30 * day))
+        assertNull(changes(30 * day))
+    }
+
+    @Test
     fun sidebarUsesMinutesThenLocalClockWeekdayAndMonthDay() {
         val clock = DateTimeFormatter.ofPattern("HH:mm", Locale.UK)
         val date = DateTimeFormatter.ofPattern("d MMM", Locale.UK)

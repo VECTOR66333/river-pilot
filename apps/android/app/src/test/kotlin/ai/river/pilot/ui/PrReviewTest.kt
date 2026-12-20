@@ -174,6 +174,29 @@ class PrReviewTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun conflictsAndUnavailableStatusRevokeConfirmationEvenWithPassingChecks() {
+        dashboard()
+        openDetail()
+        val merge = compose.onNodeWithTag("pr-merge")
+        merge.performClick()
+        row = row.copy(mergeable = "CONFLICTING")
+        refreshChecks()
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        compose.onNodeWithText("Conflicts").assertIsDisplayed()
+        merge.assertIsNotEnabled()
+        row = row.copy(mergeable = null, checkUnavailable = true, checkDetails = listOf(PullRequestCheck("Lint", "passed")))
+        refreshChecks()
+        compose.onNodeWithText("Status unavailable").assertIsDisplayed()
+        compose.onNodeWithTag("pr-check-0").assertDoesNotExist()
+        compose.onNodeWithTag("pr-check-summary").assertDoesNotExist()
+        merge.assertIsNotEnabled()
+        row = row.copy(checkUnavailable = false)
+        refreshChecks()
+        merge.assertIsEnabled()
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
     fun refreshPreservesLogAndSearchButNeverReusesConfirmation() {
         dashboard(listOf(PullRequestCheck("Lint", "failed", required = false)))
         openDetail()

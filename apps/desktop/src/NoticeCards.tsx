@@ -52,6 +52,7 @@ export function NoticeCards({
   dismissApp,
   settingUp = false,
   openProviders,
+  openHosts,
   checkUpdate,
   config,
 }: {
@@ -62,6 +63,7 @@ export function NoticeCards({
   settingUp?: boolean;
   /** Opens Settings → Providers from a notice whose fix is adding or switching providers. */
   openProviders?(): void;
+  openHosts?(): void;
   /** Checks for a River Pilot update when the updater is available in this build. */
   checkUpdate?(): void;
   /** Current host config, used by overflow actions such as continuing with wallet credits. */
@@ -105,6 +107,11 @@ export function NoticeCards({
                 }}
               >
                 Check for updates
+              </button>
+            )}
+            {notice.openHosts && openHosts && (
+              <button type="button" className="primary" onClick={openHosts}>
+                Open Hosts
               </button>
             )}
             {notice.openProviders && openProviders && (

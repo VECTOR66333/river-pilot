@@ -582,6 +582,7 @@
   color: var(--muted);
 }
 .settings-body .provider-details details.settings-more > summary,
+.provider-details .provider-models > button,
 .provider-details .saved-resets .reset-link {
   display: flex;
   align-items: center;
@@ -617,6 +618,7 @@
 .provider-details > details > summary:has(.muted)::after {
   margin-left: 4px;
 }
+.provider-details .provider-models > button .muted,
 .provider-details > details > summary .muted {
   margin-left: auto;
   text-align: right;
@@ -774,10 +776,28 @@
   border-top: 1px solid var(--border);
   background: var(--panel);
 }
-.provider-details > :not(details, .saved-resets) {
+.provider-details > :not(details, .saved-resets, .provider-models) {
   padding-block: 8px;
 }
 .provider-details > * + * {
+  border-top: 1px solid var(--border);
+}
+/* Keep the provider editor from showing through the model names on glass. */
+.provider-models .provider-sheet-body {
+  background: var(--surface);
+}
+.provider-models ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(440px, 60vh);
+  overflow: auto;
+  user-select: text;
+}
+.provider-models li {
+  padding: 10px 0;
+}
+.provider-models li + li {
   border-top: 1px solid var(--border);
 }
 .provider-details section[aria-label$=' account'] > .row:empty {
@@ -1061,12 +1081,13 @@
   background: none;
   border: 0;
   padding: 4px 0;
-  color: var(--unread);
+  color: var(--text);
   font-weight: 500;
 }
-.provider-help-link:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+.provider-help-link:hover,
+.provider-details .provider-models > button:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 .modal.provider-sheet {
   width: min(440px, calc(100vw - 32px));

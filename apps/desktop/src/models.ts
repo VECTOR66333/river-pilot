@@ -13,20 +13,30 @@ const DEFAULT_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh'];
  * The efforts each listed model takes, from each host's latest catalog, by
  * `effortKey`: two hosts may configure one provider id apart.
  */
-const listedEfforts = new Map<string, readonly string[]>();
+const listedEfforts = new Map<string, { request: number; levels: readonly string[] }>();
+let nextListing = 0;
 
 /** A model's key among the efforts: this computer's by its reference, a linked host's apart. */
 function effortKey(model: string, host: string | undefined): string {
   return host ? `${host}\n${model}` : model;
 }
 
-/**
- * Keeps the efforts a catalog lists for each model: this computer's
- * daemon's, or the linked host's `host` names.
- */
+/** Concurrent catalogs can overlap. Only a newer listing of the same model
+ * on the same host supersedes its efforts. */
+export function beginEffortListing(host?: string) {
+  const request = ++nextListing;
+  return (models: readonly ModelOption[]) => {
+    for (const model of models) {
+      if (!model.efforts) continue;
+      const key = effortKey(model.id, host);
+      if ((listedEfforts.get(key)?.request ?? 0) < request)
+        listedEfforts.set(key, { request, levels: model.efforts });
+    }
+  };
+}
+
 export function rememberEfforts(models: readonly ModelOption[], host?: string) {
-  for (const model of models)
-    if (model.efforts) listedEfforts.set(effortKey(model.id, host), model.efforts);
+  beginEffortListing(host)(models);
 }
 
 /**
@@ -44,7 +54,7 @@ export function hasListedEfforts(model: string, host?: string): boolean {
  * none. A model no catalog of that host has listed offers the common four.
  */
 export function modelEfforts(model: string, host?: string): readonly string[] {
-  return listedEfforts.get(effortKey(model, host)) ?? DEFAULT_EFFORTS;
+  return listedEfforts.get(effortKey(model, host))?.levels ?? DEFAULT_EFFORTS;
 }
 
 /**

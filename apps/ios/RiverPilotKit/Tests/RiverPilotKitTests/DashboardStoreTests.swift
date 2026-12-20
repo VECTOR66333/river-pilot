@@ -18,7 +18,7 @@ struct DashboardStoreTests {
         socket.responder = { frame in
             if frame["call"]?.stringValue == "snapshot" {
                 var value = snapshot.objectValue!
-                value["capabilities"] = capability ? ["dashboard": true] : [:]
+                value["capabilities"] = capability ? ["dashboard": true, "mergePr": true] : [:]
                 return ["type": "result", "host": frame["host"]!, "id": frame["id"]!, "result": .object(value)]
             }
             if frame["call"]?.stringValue == "dashboard" {
@@ -212,6 +212,152 @@ struct DashboardStoreTests {
             #expect(rows.count == 1)
             #expect(rows.first?.hostId == min(Fixtures.mac, other))
             #expect(rows.first?.threadKey == ThreadKey(host: Fixtures.mac, thread: Fixtures.ship))
+        }
+    }
+
+    @Test func failedReplicaDoesNotBlockAnEquallyRecentOwner() async throws {
+        let (store, socket) = try await connected(capability: true)
+        defer { store.stop() }
+        let replica = try otherHost(store)
+        let dashboard = store.dashboard
+        let row = openRow(Self.pr7, checked: Self.earlier)
+        serve(socket, open: [Fixtures.mac: [row], replica: [row]])
+        await dashboard.refresh(store: store)
+        socket.responder = { [responder = socket.responder] frame in
+            if frame["host"]?.stringValue == replica {
+                return ["type": "error", "host": frame["host"]!, "id": frame["id"]!, "error": "Refresh failed"]
+            }
+            return responder?(frame)
+        }
+        await dashboard.refresh(store: store)
+        let result = try #require(dashboard.pullRequests(store: store).first)
+        #expect(result.hostId == Fixtures.mac)
+        #expect(dashboard.mergeObstacle(for: result, store: store) == nil)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func tiedLiveCopiesKeepReportedBlockersUntilANewerSuccess(ownerReportsBlocker: Bool, conflict: Bool) async throws {
+        let (store, socket) = try await connected(capability: true)
+        defer { store.stop() }
+        let dashboard = DashboardStore()
+        let replica = try otherHost(store)
+        let reporter = ownerReportsBlocker ? Fixtures.mac : replica
+        let other = ownerReportsBlocker ? replica : Fixtures.mac
+        let row = openRow(Self.pr7, checked: Self.earlier)
+        serve(socket, open: [other: [row]])
+        await dashboard.refresh(store: store)
+        let opened = try #require(dashboard.pullRequests(store: store).first)
+        var blocked = try #require(row.objectValue)
+        if conflict { blocked["mergeable"] = "CONFLICTING" }
+        else { blocked["checkUnavailable"] = true }
+        serve(socket, open: [other: [row], reporter: [.object(blocked)]])
+        await dashboard.refresh(store: store)
+        #expect(dashboard.pullRequests(store: store).first?.pr.stage == .blocked)
+        #expect(dashboard.mergeObstacle(for: opened, store: store) == (conflict ? "Conflicts" : "Status unavailable"))
+        #expect(dashboard.merge(opened, method: .squash, store: store) == nil)
+        #expect(!socket.sentFrames.contains { $0["call"] == "merge_pr" })
+
+        serve(socket, open: [other: [openRow(Self.pr7, checked: Self.later)], reporter: [.object(blocked)]])
+        await dashboard.refresh(store: store)
+        let recovered = try #require(dashboard.pullRequests(store: store).first)
+        #expect(recovered.pr.stage == .ready)
+        #expect(dashboard.mergeObstacle(for: recovered, store: store) == nil)
+        #expect(dashboard.mergeObstacle(for: opened, store: store) != nil)
+    }
+
+    @Test func failedRefreshBlocksAnAlreadyOpenMergeSheetUntilRecovery() async throws {
+        let (store, socket) = try await connected(capability: true)
+        defer { store.stop() }
+        let dashboard = DashboardStore()
+        let initial = socket.responder
+        let open = [Fixtures.mac: [openRow(Self.pr7, checked: Self.earlier)]]
+        serve(socket, open: open)
+        await dashboard.refresh(store: store)
+        let opened = try #require(dashboard.pullRequests(store: store).first)
+        #expect(opened.pr.stage == .ready && dashboard.mergeObstacle(for: opened, store: store) == nil)
+        socket.responder = { frame in
+            ["type": "error", "host": frame["host"]!, "id": frame["id"]!, "error": "Refresh failed"]
+        }
+        await dashboard.refresh(store: store)
+        let stale = try #require(dashboard.pullRequests(store: store).first)
+        #expect(stale.pr.stage != .ready && stale.pr.statusLabel == "Status unavailable")
+        dashboard.merge(opened, method: .squash, store: store)
+        #expect(dashboard.merges[Self.pr7] == .failed("Status unavailable"))
+        #expect(!socket.sentFrames.contains { $0["call"] == "merge_pr" })
+        serve(socket, open: open)
+        await dashboard.refresh(store: store)
+        #expect(dashboard.pullRequests(store: store).first?.pr.stage == .ready)
+        #expect(dashboard.mergeObstacle(for: opened, store: store) == nil)
+
+        socket.responder = initial
+        store.resync(host: Fixtures.mac)
+        try #require(await eventually { store.host(Fixtures.mac)?.syncGeneration == 2 })
+        #expect(dashboard.mergeObstacle(for: opened, store: store) == "Status unavailable")
+    }
+
+    @Test(arguments: [true, false])
+    func approvalRequiresBothOwnerAndSourceToBeCurrent(resyncOwner: Bool) async throws {
+        let (store, socket) = try await connected(capability: true)
+        defer { store.stop() }
+        let initial = socket.responder
+        let worker = try otherHost(store)
+        let dashboard = store.dashboard
+        let row = NeedRow(id: "approval", kind: "pr_approval", title: "Merge", threadId: Fixtures.ship,
+                          pr: NeedPullRequest(url: Self.pr7, readyToMerge: true))
+        let need = try #require(NeedsInbox.rows(hosts: store.hosts, needs: [Fixtures.mac: [row]]).first { $0.row == row })
+        let recent = Date().ISO8601Format()
+        let rows = [Fixtures.mac: [openRow(Self.pr7, checked: Self.earlier)], worker: [openRow(Self.pr7, checked: recent)]]
+        serve(socket, open: rows)
+        await dashboard.refresh(store: store)
+        let opened = try dashboard.mergeCandidate(for: need, store: store)
+        #expect(opened.hostId == worker && opened.threadKey == need.threadKey)
+        let host = resyncOwner ? Fixtures.mac : worker
+        socket.responder = initial
+        store.resync(host: host)
+        try #require(await eventually { store.host(host)?.syncGeneration == 2 })
+        #expect(dashboard.pullRequests(store: store).first?.pr.stage == .blocked)
+        #expect(throws: DashboardError.self) { try dashboard.mergeCandidate(for: need, store: store) }
+        serve(socket, open: rows)
+        socket.responder = { [responder = socket.responder] frame in
+            if frame["host"]?.stringValue == host {
+                return ["type": "error", "host": frame["host"]!, "id": frame["id"]!, "error": "Refresh failed"]
+            }
+            return responder?(frame)
+        }
+        await dashboard.refresh(store: store)
+        #expect(throws: DashboardError.self) { try dashboard.mergeCandidate(for: need, store: store) }
+        serve(socket, open: rows)
+        await dashboard.refresh(store: store)
+        #expect(try dashboard.mergeCandidate(for: need, store: store).hostId == worker)
+        #expect(dashboard.merge(opened, method: .squash, store: store) == nil, "a reconnect invalidates the old sheet")
+        serve(socket, open: [Fixtures.mac: [openRow(Self.pr7, checked: recent)]])
+        await dashboard.refresh(store: store)
+        #expect(try dashboard.mergeCandidate(for: need, store: store).hostId == Fixtures.mac)
+        #expect(dashboard.merge(opened, method: .squash, store: store) == nil, "the source changed under the confirmation")
+        #expect(!socket.sentFrames.contains { $0["call"] == "merge_pr" })
+    }
+
+    @Test func approvalRequiresMatchingReadyAttachment() async throws {
+        let (store, socket) = try await connected(capability: true)
+        defer { store.stop() }
+        let dashboard = store.dashboard
+        let row = NeedRow(id: "approval", kind: "pr_approval", title: "Merge", threadId: Fixtures.ship,
+                          pr: NeedPullRequest(url: Self.pr7, readyToMerge: true))
+        let need = try #require(NeedsInbox.rows(hosts: store.hosts, needs: [Fixtures.mac: [row]]).first { $0.row == row })
+        serve(socket, open: [Fixtures.mac: [openRow(Self.pr8, checked: Self.later)]])
+        await dashboard.refresh(store: store)
+        #expect(throws: DashboardError.self) { try dashboard.mergeCandidate(for: need, store: store) }
+        let worker = try otherHost(store)
+        let original = try #require(openRow(Self.pr7, checked: Date().ISO8601Format()).objectValue)
+        let expired = Date().addingTimeInterval(-601).ISO8601Format()
+        for field: [String: JSONValue] in [
+            ["lastCheckedAt": .null], ["lastCheckedAt": .string(expired)], ["lastCheckedAt": "invalid"],
+            ["threadHost": .string(worker)], ["mergeable": "CONFLICTING"], ["checkUnavailable": true], ["checks": "failed"],
+        ] {
+            let pr = original.merging(field) { _, new in new }
+            serve(socket, open: [Fixtures.mac: [.object(pr)]])
+            await dashboard.refresh(store: store)
+            #expect(throws: DashboardError.self) { try dashboard.mergeCandidate(for: need, store: store) }
         }
     }
 

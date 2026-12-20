@@ -204,6 +204,81 @@ class ThreadStoreTest {
         }
 
     @Test
+    fun accountLimitsAreOnDemandAndDoNotSurviveAHostOrSignInChange() = runTest {
+        val snapshot = Fixtures.snapshotJson()
+        val capable = JsonObject(snapshot + ("capabilities" to buildJsonObject { put("accountLimits", true) }))
+        val limits = RiverPilotJson.parseToJsonElement(
+            """{"providers":[
+                {"provider":"Hosted","windows":[{"label":"5h","pool":"Pool 1","remainingPercent":72,"resetsAt":"2026-12-04T01:00:00Z"},{"label":"7d","remainingPercent":0}]},
+                {"provider":"ChatGPT","windows":[],"credits":{"unlimited":false,"hasCredits":true,"balance":"42.50"}}
+            ]}"""
+        )
+        var answer = limits
+        val gate = Gate(held = { it.call() == "account_limits" }) { frame ->
+            when (frame.call()) {
+                "snapshot" -> FakeHost.result(frame, if (frame.host() == Fixtures.MAC) capable else snapshot)
+                "account_limits" -> FakeHost.result(frame, answer)
+                else -> FakeHost.responder()(frame)
+            }
+        }
+        val harness = Harness(this, responder = gate)
+        harness.connect(this)
+        val store = harness.store
+        assertNull(store.accountLimits(Fixtures.MINI))
+        assertTrue(gate.waiting.isEmpty())
+        val reading = async { store.accountLimits(Fixtures.MAC) }
+        runCurrent()
+        assertEquals(Fixtures.MAC, gate.waiting.single().host())
+        gate.release(harness.socket)
+        val providers = assertNotNull(reading.await())
+        assertEquals(listOf("Hosted", "ChatGPT"), providers.map { it.provider })
+        assertEquals("42.50", providers.last().credits?.balance)
+        val windows = assertNotNull(providers.first().windows)
+        assertEquals(listOf(72, 0), windows.map { it.remainingPercent })
+        assertEquals("Pool 1", windows.first().pool)
+        assertEquals("2026-12-04T01:00:00Z", windows.first().reset.toString())
+        assertNull(windows.last().reset)
+
+        for (rows in listOf(
+            "null",
+            """[{"label":"Daily","remainingPercent":110}]""",
+            """[{"label":"$12","remainingPercent":20}]""",
+            """[{"label":"Daily","remainingPercent":20,"resetsAt":"invalid"}]""",
+            "[]",
+        )) {
+            answer = RiverPilotJson.parseToJsonElement("""{"providers":[{"provider":"Hosted","windows":$rows}]}""")
+            val result = async { store.accountLimits(Fixtures.MAC) }
+            runCurrent()
+            gate.release(harness.socket)
+            assertEquals(if (rows == "[]") 0 else null, result.await()?.single()?.windows?.size)
+        }
+        answer = RiverPilotJson.parseToJsonElement(
+            """{"providers":[{"provider":"ChatGPT","windows":[],"credits":{"unlimited":false,"hasCredits":true,"balance":"not-a-balance"}}]}"""
+        )
+        val invalid = async { store.accountLimits(Fixtures.MAC) }
+        runCurrent()
+        gate.release(harness.socket)
+        assertNull(invalid.await())
+        answer = limits
+        for (signOut in listOf(true, false)) {
+            val stale = async { store.accountLimits(Fixtures.MAC) }
+            runCurrent()
+            assertEquals(1, gate.waiting.size)
+            if (signOut) {
+                harness.socket.deliver(FakeHost.event(buildJsonObject {}, event = "river-pilot-limits-changed"))
+                runCurrent()
+                assertEquals(1, harness.mac().limitsRevision)
+                assertEquals(0, store.host(Fixtures.MINI)?.limitsRevision)
+            } else {
+                store.resync(Fixtures.MAC)
+                runCurrent()
+            }
+            gate.release(harness.socket)
+            assertNull(stale.await())
+        }
+    }
+
+    @Test
     fun eventsBeforeTheSnapshotAreBufferedAndApplied() =
         runTest {
             val gate = Gate({ it.call() == "snapshot" && it.host() == Fixtures.MAC })

@@ -9,10 +9,16 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -93,6 +99,157 @@ class MultiRelayTest {
             pongTimeout = 10_000,
             stableConnection = 60_000,
         )
+
+    private fun uploadSocket() = ScriptedSocket().apply {
+        responder = { frame ->
+            when (frame.getValue("call").jsonPrimitive.content) {
+                "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
+                "save_attachment" -> null
+                else -> FakeHost.responder()(frame)
+            }
+        }
+    }
+
+    private fun ScriptedSocket.uploads() = calls("save_attachment").map { it.getValue("host").jsonPrimitive.content }
+
+    private fun ScriptedSocket.confirmUpload() {
+        val frame = calls("save_attachment").last()
+        val name = frame.getValue("args").jsonObject.getValue("name").jsonPrimitive.content
+        deliver(FakeHost.result(frame, Attachment("/data/$name", name, "text/plain").toJson()))
+    }
+
+    private suspend fun TestScope.withUploadRoutes(
+        test: suspend (ThreadStore, ScriptedSocket, ScriptedSocket, ScriptedSocket) -> Unit,
+    ) {
+        val a = uploadSocket()
+        val b = uploadSocket()
+        val replacement = uploadSocket()
+        val socketsA = ArrayDeque(listOf(a, replacement))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val relay = MultiRelay(
+            url = "wss://river-pilot.invalid/client",
+            initialPairings = listOf(pairingA, pairingB),
+            routes = { address ->
+                object : DirectRoute {
+                    override val hasConnectDeadline = false
+                    override suspend fun admit(
+                        request: RelayRequest,
+                        claim: PairingClaim?,
+                        confirm: (String) -> Unit,
+                    ) = if (address == epA) Admission(socketsA.removeFirst(), pairingA) else Admission(b, pairingB)
+                }
+            },
+            dispatcher = dispatcher,
+        )
+        val store = ThreadStore(relay, backgroundScope, dispatcher, prefetchLimit = 0)
+        try {
+            store.start()
+            a.deliver(hostsFrame("host-a" to "MacBook", "proxy" to "Linked"))
+            b.deliver(hostsFrame("host-b" to "Fedora"))
+            runCurrent()
+            test(store, a, b, replacement)
+        } finally {
+            relay.close()
+        }
+    }
+
+    @Test
+    fun uploadDeadlineReplacesOnlyTheStalledSocketAndItsProxyWaitsForTheNewSnapshot() = runTest {
+        withUploadRoutes { store, a, b, replacement ->
+            fun save(host: String) = async { store.saveAttachment(host, host, "text/plain", byteArrayOf(1)) }
+            val stalled = save("host-a")
+            val queued = save("proxy")
+            runCurrent()
+            stalled.cancel()
+            advanceTimeBy(1_000)
+            val other = save("host-b")
+            runCurrent()
+            assertEquals(listOf("host-a"), a.uploads())
+            assertEquals(listOf("host-b"), b.uploads())
+            advanceTimeBy(RelayClient.ATTACHMENT_TIMEOUT_MS - 1_000)
+            runCurrent()
+            assertTrue(a.closed && queued.isActive && replacement.uploads().isEmpty())
+            assertFalse(b.closed)
+            b.confirmUpload()
+            replacement.deliver(hostsFrame("host-a" to "MacBook", "proxy" to "Linked"))
+            runCurrent()
+            assertEquals("host-b", other.await().name)
+            assertEquals(listOf("proxy"), replacement.uploads())
+            replacement.confirmUpload()
+            assertEquals("proxy", queued.await().name)
+        }
+    }
+
+    @Test
+    fun queuedUploadRechecksTheProxyRouteEvenWhenTheOldHubRemainsOpen() = runTest {
+        withUploadRoutes { store, a, b, _ ->
+            val direct = async { store.saveAttachment("host-a", "direct", "text/plain", byteArrayOf(1)) }
+            val queued = async { store.saveAttachment("proxy", "linked", "text/plain", byteArrayOf(2)) }
+            runCurrent()
+            assertEquals(listOf("host-a"), a.uploads())
+            b.deliver(hostsFrame("host-b" to "Fedora", "proxy" to "Linked"))
+            a.deliver(hostsFrame("host-a" to "MacBook"))
+            runCurrent()
+            a.confirmUpload()
+            runCurrent()
+            assertEquals("direct", direct.await().name)
+            assertEquals(listOf("host-a"), a.uploads())
+            assertEquals(listOf("proxy"), b.uploads())
+            b.confirmUpload()
+            assertEquals("linked", queued.await().name)
+        }
+    }
+
+    @Test
+    fun aRemovalFollowedImmediatelyByAnUploadAckCannotBeatTheRouteCollector() = runTest {
+        withUploadRoutes { store, a, b, _ ->
+            val saved = async { runCatching { store.saveAttachment("proxy", "file", "text/plain", byteArrayOf(1)) } }
+            runCurrent()
+            a.deliver(hostsFrame("host-a" to "MacBook"))
+            a.confirmUpload()
+            runCurrent()
+            assertTrue(saved.await().exceptionOrNull() is RelayError.ConnectionLost)
+            assertEquals(listOf("proxy"), a.uploads())
+            assertTrue(b.uploads().isEmpty())
+        }
+    }
+
+    @Test
+    fun anAwayProxyCannotReviveAnAdmittedUploadOrReleaseItsSlotBeforeTheAck() = runTest {
+        withUploadRoutes { store, a, _, _ ->
+            val saved = async { runCatching { store.saveAttachment("proxy", "file", "text/plain", byteArrayOf(1)) } }
+            val queued = async { store.saveAttachment("host-a", "next", "text/plain", byteArrayOf(2)) }
+            runCurrent()
+            a.deliver("""{"type":"hosts","hosts":[{"id":"host-a","name":"MacBook","protocol":1,"version":"1.0"},
+                {"id":"proxy","name":"Linked","protocol":1,"version":"1.0","online":false}]}""")
+            a.deliver(hostsFrame("host-a" to "MacBook", "proxy" to "Linked"))
+            runCurrent()
+            assertTrue(saved.isActive)
+            assertEquals(listOf("proxy"), a.uploads())
+            a.confirmUpload()
+            runCurrent()
+            assertTrue(saved.await().exceptionOrNull() is RelayError.ConnectionLost)
+            assertEquals(listOf("proxy", "host-a"), a.uploads())
+            a.confirmUpload()
+            assertEquals("next", queued.await().name)
+        }
+    }
+
+    @Test
+    fun aLateAnswerFromTheFormerProxyCannotAttachAPathOrReplayTheUpload() = runTest {
+        withUploadRoutes { store, a, b, _ ->
+            val admitted = async { runCatching { store.saveAttachment("proxy", "linked", "text/plain", byteArrayOf(2)) } }
+            runCurrent()
+            assertEquals(listOf("proxy"), a.uploads())
+            b.deliver(hostsFrame("host-b" to "Fedora", "proxy" to "Linked"))
+            a.deliver(hostsFrame("host-a" to "MacBook"))
+            runCurrent()
+            a.confirmUpload()
+            runCurrent()
+            assertTrue(admitted.await().exceptionOrNull() is RelayError.ConnectionLost)
+            assertTrue(b.uploads().isEmpty())
+        }
+    }
 
     @Test
     fun connectsTwoComputersSimultaneouslyRoutesCallsAndIsolatesDisconnects() = runBlocking {

@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
@@ -53,6 +54,7 @@ private const val INLINE_STEPS = 12
 
 @Composable
 internal fun InlineWork(
+    id: String,
     store: ThreadStore,
     thread: ThreadKey,
     members: List<Item>,
@@ -63,6 +65,7 @@ internal fun InlineWork(
     val recent = remember(members) { members.takeLast(INLINE_STEPS) }
     val rows = workRows(store, thread, recent, attempt)
     InlineWorkContent(
+        id,
         rows,
         members.size,
         showAll,
@@ -75,6 +78,7 @@ internal fun InlineWork(
 
 @Composable
 internal fun InlineWorkContent(
+    id: String,
     rows: List<WorkRow>,
     memberCount: Int,
     showAll: () -> Unit,
@@ -123,7 +127,17 @@ internal fun InlineWorkContent(
                 }
             }
         }
-        TextButton(onClick = collapse) { Text(stringResource(R.string.chat_collapse_work)) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val openLabel = stringResource(R.string.conversation_open_work)
+            TextButton(onClick = collapse) { Text(stringResource(R.string.chat_collapse_work)) }
+            TextButton(
+                onClick = showAll,
+                modifier =
+                    Modifier.testTag("work-sheet-$id").semantics { contentDescription = openLabel },
+            ) {
+                Text(stringResource(R.string.work_details_label))
+            }
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { Fragment, useContext, useEffect, useRef, useState } from 'react';
 import { AddHost } from './AddHost';
+import { GitHubStatus } from './GitHubStatus';
+import { DaemonCapabilities } from './hooks';
 import { backend } from './api';
 import { type HostLink, hostMigration, isHostRefusal, loadHosts, useHosts } from './hosts';
 import { KeyConfig, label } from './keys';
@@ -111,6 +113,7 @@ export function HostsSettings({
 }) {
   const hosts = useHosts();
   const isShared = sharedDaemon ?? hosts.self.shared ?? false;
+  const hasGitHubStatus = useContext(DaemonCapabilities).includes('github_cli_status') && !isShared;
   const newThread = label(useContext(KeyConfig), 'new_thread');
   const [known, setKnown] = useState<string[]>([]);
   const [retiredProfiles, setRetiredProfiles] = useState<RetiredSharedProfile[]>([]);
@@ -341,6 +344,7 @@ export function HostsSettings({
               </div>
             </td>
           </tr>
+          {hasGitHubStatus && <GitHubStatus key={hosts.self.id} name={hosts.self.name} />}
           {rows.map((row) => {
             const link = row.link;
             const id = link?.id;
@@ -528,6 +532,13 @@ export function HostsSettings({
                     </div>
                   </td>
                 </tr>
+                {hasGitHubStatus &&
+                  id &&
+                  !remoteShared &&
+                  link?.state === 'connected' &&
+                  link.daemon?.capabilities?.includes('github_cli_status') && (
+                    <GitHubStatus key={id} name={rowLabel} host={id} />
+                  )}
                 {id && (
                   <LinkedSignInLines
                     name={rowLabel}

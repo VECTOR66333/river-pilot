@@ -43,7 +43,7 @@ final class SampleMode {
         clear()
         let computer = SampleComputer(name: capturing ? "Studio Mac" : "Sample computer")
         if let game = UIImage(named: "SampleGame") {
-            AttachmentPreviewCache.storeImage(game, host: SampleComputer.hostId, cwd: nil, path: SampleComputer.gamePicturePath)
+            AttachmentPreviewCache.storeImage(ChatPicture(game), host: SampleComputer.hostId, cwd: nil, path: SampleComputer.gamePicturePath)
         }
         let opener = computer.opener
         let defaults = UserDefaults(suiteName: Self.suite) ?? .standard

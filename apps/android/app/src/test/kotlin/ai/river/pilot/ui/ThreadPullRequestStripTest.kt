@@ -9,7 +9,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -30,7 +29,7 @@ class ThreadPullRequestStripTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun narrowStripShowsWholeBadgesAndStillAnnouncesEveryStatus() {
+    fun compactChipShowsNumberAndStatusDotWhileAnnouncingEveryStatus() {
         val pr =
             DashboardPR(
                 id = "pr",
@@ -46,32 +45,19 @@ class ThreadPullRequestStripTest {
                 mergeQueue = "queued",
                 autoMerge = false,
             )
-        val width = mutableStateOf(400.dp)
         val linked = mutableStateOf(true)
         var opens = 0
         compose.setContent {
             RiverPilotTheme {
-                Box(Modifier.width(width.value)) {
+                Box(Modifier.width(400.dp)) {
                     ThreadPullRequestStrip(pr, open = if (linked.value) ({ opens++ }) else null)
                 }
             }
         }
         val strip = compose.onNodeWithTag("thread-pr")
-        compose.onNodeWithText("Draft", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithText("Checks passed", useUnmergedTree = true).assertIsDisplayed()
-        val dot = compose.onNodeWithTag("thread-pr-dot", useUnmergedTree = true)
-        dot.assertIsNotDisplayed()
-        compose.runOnIdle { width.value = 215.dp }
-        compose.onNodeWithText("Draft", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithText("Checks passed", useUnmergedTree = true).assertIsNotDisplayed()
-        dot.assertIsDisplayed()
-        // Include the boundary where Draft alone fits but Draft and a dot do not.
-        for (narrow in 212 downTo 146 step 6) {
-            compose.runOnIdle { width.value = narrow.dp }
-            dot.assertIsDisplayed()
-        }
-        compose.onNodeWithText("Draft", useUnmergedTree = true).assertIsNotDisplayed()
-        dot.assertIsDisplayed()
+        compose.onNodeWithText("#147", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("thread-pr-dot", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Checks passed", useUnmergedTree = true).assertDoesNotExist()
         for (word in
             listOf("#147", "File picker", "Draft", "Checks passed", "Approved", "In merge queue")) {
             strip.assertContentDescriptionContains(word, substring = true)

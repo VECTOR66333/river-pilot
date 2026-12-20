@@ -71,6 +71,8 @@ class NeedPullRequestTest {
                 pr.copy(isDraft = true),
                 pr.copy(state = "closed"),
                 pr.copy(checks = null),
+                pr.copy(checkUnavailable = true),
+                pr.copy(mergeable = "CONFLICTING"),
                 pr.copy(checks = "pending"),
                 pr.copy(reviewDecision = "CHANGES_REQUESTED"),
                 pr.copy(checkDetails = listOf(pending)),

@@ -37,6 +37,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -127,6 +128,7 @@ class ConnectDirectlyTest {
             null,
     ) : WebSocketConnection {
         val incoming = Channel<String>(Channel.UNLIMITED)
+        val githubRequests = Channel<Long>(Channel.UNLIMITED)
         val directPairCalls = mutableListOf<Pair<String, JsonElement?>>()
         val snapshotCalls = mutableListOf<String>()
         val calls = mutableListOf<Triple<String, String, JsonElement?>>()
@@ -178,6 +180,7 @@ class ConnectDirectlyTest {
                     }
                     incoming.trySend(reply.toString())
                 }
+                "github_cli_status" -> githubRequests.trySend(id)
                 "direct_pair" -> {
                     synchronized(directPairCalls) { directPairCalls.add(host to args) }
                     onDirectPair?.invoke(host, id, args)?.let { incoming.trySend(it) }
@@ -369,6 +372,105 @@ class ConnectDirectlyTest {
         settled { model.store.host(hubId)?.online == false }
         assertTrue(model.store.host(peerId)?.online == true)
         assertFalse(peerConn.closed)
+    }
+
+    @Test
+    fun githubStatusChecksOnlyTheDirectRouteAndDiscardsStaleReplies() {
+        PairingPreferences(app).saveAll(listOf(hubPairing, peerPairing))
+        val supported = snap(null).copy(capabilities = Capabilities(githubCliStatus = true))
+        val hub =
+            ScriptedConnection(
+                listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                mapOf(hubId to snap(null), peerId to supported),
+            )
+        val peer = ScriptedConnection(listOf(peerId to "Build VM"), mapOf(peerId to supported))
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                if (address == epHub) Admission(hub, hubPairing)
+                                else Admission(peer, peerPairing)
+                        }
+                    },
+                    timing = fastRelayTiming.copy(firstBackoff = 120_000, maxBackoff = 120_000),
+                    autoDirectPair = false,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { model.store.hosts.value.count { it.hasCurrentSnapshot } == 2 }
+        compose.setContent { RiverPilotTheme { SettingsScreen(model, onDone = {}) } }
+        fun request(): Long {
+            var id: Long? = null
+            settled {
+                id = peer.githubRequests.tryReceive().getOrNull()
+                id != null
+            }
+            return checkNotNull(id)
+        }
+        fun reply(id: Long, state: String) {
+            peer.incoming.trySend(
+                """{"type":"result","host":"$peerId","id":$id,"result":{"state":"$state","login":"ada","version":"2.4","path":"/bin/gh","checkedAt":"2026-01-01T10:00:00Z","lastSyncAt":"2026-01-01T09:59:00Z"}}"""
+            )
+        }
+        fun displayed(text: String) {
+            settled { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(text).assertIsDisplayed()
+        }
+        val first = request()
+        displayed("Checking…")
+        reply(first, "connected")
+        displayed("Connected as @ada")
+        compose.onNodeWithText("Path: /bin/gh").assertDoesNotExist()
+        compose.onNodeWithText("GitHub").performClick()
+        displayed("Path: /bin/gh")
+        displayed("GitHub CLI: 2.4")
+        compose.onNodeWithText("Checked:", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Last successful PR sync:", substring = true).assertIsDisplayed()
+        val retry = compose.onNodeWithText("Check again")
+        retry.performClick()
+        val stale = request()
+        retry.assertIsNotEnabled()
+        compose.onNodeWithText("Connected as @ada").assertDoesNotExist()
+        compose.runOnIdle { model.store.resync(peerId) }
+        val next = request()
+        reply(next, "signedOut")
+        displayed("Signed out")
+        reply(stale, "connected")
+        compose.onNodeWithText("GitHub").performClick()
+        compose.onNodeWithText("gh auth login", substring = true).assertIsDisplayed()
+        retry.performClick()
+        reply(request(), "notFound")
+        displayed("CLI not found")
+        compose.onNodeWithText("Install GitHub CLI", substring = true).assertIsDisplayed()
+        retry.performClick()
+        reply(request(), "unavailable")
+        displayed("Status unavailable")
+        compose.onNodeWithText("gh auth status", substring = true).assertIsDisplayed()
+        retry.performClick()
+        peer.incoming.trySend(directPairError(peerId, request(), "private error"))
+        displayed("Status unavailable")
+        compose.onNodeWithText("private error", substring = true).assertDoesNotExist()
+        val generation = checkNotNull(model.store.host(peerId)).syncGeneration
+        peer.close()
+        settled {
+            val host = model.store.host(peerId)
+            host?.hasCurrentSnapshot == true && host.syncGeneration > generation
+        }
+        compose.onNodeWithText("GitHub").assertDoesNotExist()
+        assertNull(model.store.githubCliCheck(peerId))
+        assertTrue(hub.calls.none { it.second == "github_cli_status" })
+        val checks = peer.calls.filter { it.second == "github_cli_status" }
+        assertEquals(6, checks.size)
+        assertTrue(checks.all { it.first == peerId && it.third == JsonObject(emptyMap()) })
     }
 
     @Test

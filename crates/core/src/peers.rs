@@ -2039,6 +2039,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PROVIDER_OFFER,
     link::MODEL_AVAILABILITY,
     link::HOST_MODELS,
+    crate::github_cli::METHOD,
     link::CHECK_PROVIDER,
     #[cfg(river_pilot_chatgpt_sign_in)]
     link::wire::CHATGPT_USAGE,
@@ -2056,6 +2057,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::FILE_REMOTE_URL,
     link::ATTACHMENT_PREVIEW,
     link::PHONE_ATTACHMENT_PREVIEW,
+    link::ATTACHMENT_SLICE,
     link::CREATE_FIRST_MESSAGE_ADVANCE,
     link::CREATE_WARP_PROJECT,
     link::CREATE_FINISHES_SETUP,
@@ -3127,6 +3129,10 @@ pub fn receive(core: &Core, host: &str, event: &str, payload: &Value) -> Result<
         }
         // Its ChatGPT sign-in or its settings, providers among them, changed.
         "river-pilot-chatgpt" | "river-pilot-config" => host_models_changed(core, host),
+        crate::github_cli::EVENT => {
+            crate::github_cli::peer_health(core, host, payload, true);
+            Ok(())
+        }
         // A peer's phones status and Needs-you notices belong to that host alone.
         "river-pilot-phones" | "river-pilot-notices" => Ok(()),
         crate::artifact_shares::EVENT => {

@@ -1,20 +1,28 @@
 package ai.river.pilot.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
@@ -31,15 +39,18 @@ import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 
 // Nested sheets live in separate windows. Keep the root pairing prompt above all of them.
@@ -80,8 +91,11 @@ internal fun PilotSheet(
                 shouldDismissOnBackPress = !locked && dismissOnBack,
                 shouldDismissOnClickOutside = !locked,
             ),
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-        containerColor = RiverPilotPalette.page,
+        shape = RoundedCornerShape(topStart = 36.dp, topEnd = 36.dp),
+        scrimColor = Color.Black.copy(alpha = 0.50f),
+        // Keep Material's expand/collapse accessibility actions without the visible grabber.
+        dragHandle = { Spacer(Modifier.width(48.dp).height(4.dp)) },
+        containerColor = RiverPilotPalette.colors.canvas,
         contentColor = RiverPilotPalette.ink,
     ) {
         val keyboard = WindowInsets.ime.getBottom(density) > 0
@@ -123,48 +137,39 @@ internal fun SheetHeader(
     titleModifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-        val side =
-            (84.dp * LocalDensity.current.fontScale).coerceIn(
-                76.dp,
-                (maxWidth / 3).coerceAtLeast(76.dp),
-            )
-        val stacked = maxWidth - side * 2 < 112.dp * LocalDensity.current.fontScale
-        val titleText: @Composable (Modifier) -> Unit = { layout ->
+    BoxWithConstraints(
+        modifier.fillMaxWidth().padding(start = 26.dp, end = 16.dp, top = 6.dp, bottom = 6.dp)
+    ) {
+        val stacked = maxWidth < 200.dp * LocalDensity.current.fontScale
+        val headingText: @Composable (Modifier) -> Unit = { layout ->
             Text(
                 title,
                 layout.then(titleModifier).semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
-                textAlign = TextAlign.Center,
+                color = RiverPilotPalette.ink,
+                style = MaterialTheme.typography.titleLarge,
+                fontSize = 21.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         Column {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.topBarHeight),
+                Modifier.fillMaxWidth().heightIn(min = 56.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (stacked) Spacer(Modifier.weight(1f)) else headingText(Modifier.weight(1f))
                 TextButton(
                     onClick = onNavigate,
                     enabled = enabled,
-                    contentPadding = PaddingValues(horizontal = 4.dp),
-                    modifier =
-                        navigationModifier.width(side).heightIn(min = RiverPilotMetrics.touchTarget),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = navigationModifier.heightIn(min = RiverPilotMetrics.touchTarget),
                 ) {
-                    Text(label, textAlign = TextAlign.Center)
+                    Text(label)
                 }
-                if (stacked) Spacer(Modifier.weight(1f)) else titleText(Modifier.weight(1f))
-                if (trailing == null) Spacer(Modifier.width(side))
-                else
-                    androidx.compose.foundation.layout.Box(
-                        Modifier.width(side),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        trailing()
-                    }
+                trailing?.invoke()
             }
-            if (stacked) titleText(Modifier.fillMaxWidth().padding(horizontal = 8.dp))
+            if (stacked) headingText(Modifier.fillMaxWidth())
         }
     }
 }
@@ -185,10 +190,34 @@ internal fun SheetAction(
     }
 }
 
-internal fun groupShape(first: Boolean, last: Boolean): Shape {
-    val top = if (first) 16.dp else 0.dp
-    val bottom = if (last) 16.dp else 0.dp
-    return RoundedCornerShape(top, top, bottom, bottom)
+@Composable
+internal fun SheetChoiceRow(
+    selected: Boolean,
+    modifier: Modifier,
+    selectionLabel: String? = null,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (selected) RiverPilotPalette.ink.copy(alpha = 0.1f) else Color.Transparent
+            )
+            .then(modifier)
+            .heightIn(min = 64.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        content()
+        if (selected)
+            Icon(
+                Icons.Filled.Check,
+                selectionLabel,
+                Modifier.size(22.dp),
+                tint = RiverPilotPalette.ink,
+            )
+    }
 }
 
 @Composable

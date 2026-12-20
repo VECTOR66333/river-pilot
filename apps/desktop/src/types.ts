@@ -983,6 +983,7 @@ export interface NeedsYouNotice {
   signIn?: string;
   /** Offers a button to open Settings → Providers (e.g. quota or capacity spent). */
   openProviders?: boolean;
+  openHosts?: boolean;
   /** Overflow CTA metadata when a free/trace-shared provider exhausts its usage quota. */
   overflowTarget?: OverflowNotice;
   /** The sign-in account whose readiness or status supersedes this card. */

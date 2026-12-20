@@ -6,23 +6,23 @@ import ai.river.pilot.kit.HostedPR
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.checksResult
 import ai.river.pilot.kit.stage
+import ai.river.pilot.kit.statusProblem
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material3.Badge
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,16 +46,10 @@ import androidx.compose.ui.unit.dp
 import java.time.Instant
 import kotlinx.coroutines.delay
 
-internal fun openThreadPRs(
-    rows: List<HostedPR>,
-    failedSources: Set<String> = emptySet(),
-): Map<ThreadKey, List<DashboardPR>> =
+internal fun openThreadPRs(rows: List<HostedPR>): Map<ThreadKey, List<DashboardPR>> =
     rows
         .filter { it.pr.state.equals("open", ignoreCase = true) }
-        .groupBy(
-            { it.threadKey },
-            { if (it.hostId in failedSources) it.pr.copy(checkUnavailable = true) else it.pr },
-        )
+        .groupBy({ it.threadKey }, { it.pr })
         .mapValues { (_, prs) ->
             prs.sortedByDescending { it.lastCheckedAt }.distinctBy { it.url }.sortedBy { it.url }
         }
@@ -69,7 +63,7 @@ internal enum class CheckDot(@get:StringRes val label: Int) {
 
 internal val DashboardPR.dot: CheckDot
     get() =
-        if (isDraft == true) CheckDot.Unknown
+        if (isDraft == true || statusProblem != null) CheckDot.Unknown
         else
             when (checksResult) {
                 "failed" -> CheckDot.Failed
@@ -106,7 +100,7 @@ internal fun threadPRBadge(prs: List<DashboardPR>, live: Boolean): ThreadPRBadge
         }
     val labels =
         prs.map { pr ->
-            val stage = pr.stage.localizedTitle()
+            val stage = pr.statusProblem?.label ?: pr.stage.localizedTitle()
             val title =
                 pr.number?.let { stringResource(R.string.thread_row_pr, it, stage) }
                     ?: stringResource(R.string.thread_row_pr_status, stage)
@@ -126,54 +120,63 @@ internal fun threadPRBadge(prs: List<DashboardPR>, live: Boolean): ThreadPRBadge
 @Composable
 internal fun ThreadBadges(pr: ThreadPRBadge?, waiting: Int, time: String? = null) {
     if (time == null && pr == null && waiting <= 0) return
-    // Share one trailing column so badges don't take the title's space on narrow screens.
-    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (time != null)
-            Text(
-                time,
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                color = RiverPilotPalette.subtle,
-                maxLines = 1,
-            )
-        if (pr == null && waiting <= 0) return@Column
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            if (pr != null) {
-                val tint =
-                    when (pr.dot) {
-                        CheckDot.Unknown -> RiverPilotPalette.subtle
-                        CheckDot.Passed -> RiverPilotPalette.success
-                        CheckDot.Failed -> RiverPilotPalette.error
-                        CheckDot.Pending -> RiverPilotPalette.needsYouMark
-                    }
-                Box(Modifier.size(18.dp).testTag("thread-pr")) {
-                    ThreadIcon(githubMark, Modifier.size(15.dp))
-                    Spacer(
-                        Modifier.align(Alignment.BottomEnd)
-                            .size(7.dp)
-                            .background(RiverPilotPalette.card, CircleShape)
-                            .padding(1.dp)
-                            .alpha(if (pr.stale) 0.45f else 1f)
-                            .background(tint, CircleShape)
-                    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (pr != null) {
+            val tint =
+                when (pr.dot) {
+                    CheckDot.Unknown -> RiverPilotPalette.subtle
+                    CheckDot.Passed -> RiverPilotPalette.success
+                    CheckDot.Failed -> RiverPilotPalette.error
+                    CheckDot.Pending -> RiverPilotPalette.needsYouMark
                 }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_pull_request),
+                    null,
+                    Modifier.size(14.dp).testTag("thread-pr"),
+                    tint,
+                )
+                Spacer(
+                    Modifier.size(6.dp)
+                        .alpha(if (pr.stale) 0.45f else 1f)
+                        .background(tint, CircleShape)
+                )
                 if (pr.count > 1)
                     Text(
                         if (pr.count > 99) "99+" else pr.count.toString(),
                         style = MaterialTheme.typography.labelSmall,
                     )
             }
-            if (waiting > 0) {
-                Badge(
-                    Modifier.clearAndSetSemantics {},
-                    containerColor = RiverPilotPalette.needsYou,
-                    contentColor = RiverPilotPalette.needsYouInk,
-                ) {
-                    Text(waiting.toString(), maxLines = 1)
-                }
+        }
+        if (waiting > 0) {
+            Box(
+                Modifier.clearAndSetSemantics {}
+                    .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                    .background(RiverPilotPalette.needsYou, CircleShape)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    waiting.toString(),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = RiverPilotPalette.needsYouInk,
+                    maxLines = 1,
+                )
             }
+        }
+        if (time != null) {
+            Text(
+                time,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = RiverPilotPalette.muted,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -187,22 +190,24 @@ internal fun ChiefGlyph(modifier: Modifier) {
 internal fun ChiefButton(unread: Boolean, onClick: () -> Unit) {
     val label = stringResource(R.string.sidebar_chief)
     val state = stringResource(R.string.sidebar_unread)
-    IconButton(
-        onClick,
-        Modifier.size(RiverPilotMetrics.touchTarget).testTag("chief-card").semantics {
-            contentDescription = label
-            if (unread) stateDescription = state
-        },
+    Surface(
+        onClick = onClick,
+        modifier =
+            Modifier.size(44.dp).testTag("chief-card").semantics {
+                contentDescription = label
+                if (unread) stateDescription = state
+            },
+        shape = CircleShape,
+        color = RiverPilotPalette.card,
+        border = BorderStroke(0.5.dp, RiverPilotPalette.border),
     ) {
-        Box(
-            Modifier.size(34.dp).background(RiverPilotPalette.card, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            ChiefGlyph(Modifier.size(21.dp))
+        Box(contentAlignment = Alignment.Center) {
+            ChiefGlyph(Modifier.size(20.dp))
             if (unread)
                 Spacer(
                     Modifier.align(Alignment.TopEnd)
-                        .size(9.dp)
+                        .offset(x = (-1).dp, y = 1.dp)
+                        .size(8.dp)
                         .background(RiverPilotPalette.unread, CircleShape)
                 )
         }

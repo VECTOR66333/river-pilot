@@ -128,6 +128,19 @@ Traffic between the phone and the computer is encrypted end to end. The
 phone trusts only the computer it paired with, so neither a relay nor anyone
 on a shared Wi-Fi can read it or pretend to be your computer.
 
+## Preview and save attachments on iPhone
+
+Tap a picture in a conversation to open it. Pinch or double-tap to zoom,
+drag to pan, and double-tap again to fit the picture to the screen.
+
+Tap a file card to preview it. To keep the original, tap the download arrow,
+choose **On My iPhone** or another location in Files, then tap **Save**.
+You can save an attachment even if iOS can’t preview its format.
+
+For documents, the computer must support attachment downloads. Older
+computers can still show previews. A preview may contain only the first
+lines of a file, so the app never saves it in place of the original.
+
 ## Phones paired before
 
 A phone paired with an older River Pilot keeps working after the update, with

@@ -648,6 +648,70 @@ struct UnifiedListAndStopAllTests {
         #expect(defaults.string(forKey: "sidebarOrderingHost") == macId)
     }
 
+    @Test func sleepingDesktopStillOrdersAllComputersWhileTheVmServesTheThreads() async throws {
+        let cache = try tempDir("desktop-order")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let warps = [Warp(id: "a", name: "A", color: 0), Warp(id: "b", name: "B", color: 1)]
+        let layout: [(String, String?)] = [("b2", "b"), ("loose", nil), ("a", "a"), ("b1", "b"), ("gone", nil)]
+        let desktop = layout.enumerated().map { i, row in
+            SidebarThread(thread: RiverPilotThread(id: row.0, title: row.0, position: i, warp: row.1), host: vmId)
+        }
+        let capabilities = Capabilities(warpEdits: true, newThreads: true)
+        let mac = HostState(
+            id: macId, name: "Desktop", online: false, lastSeen: Date(),
+            snapshot: Snapshot(capabilities: capabilities, sidebarThreads: desktop), warps: warps)
+        SavedSidebar.save(mac, in: cache, at: mac.lastSeen)
+        await SavedSidebar.drain()
+        let owner = desktop.dropLast().sorted { $0.id < $1.id }.enumerated().map { i, row in
+            RiverPilotThread(id: row.id, title: row.id, position: i, status: .running, warp: row.warp)
+        }
+        let vm = try JSONValue(encoding: Snapshot(
+            threads: owner, warps: [warps[0], Warp(id: "b", name: "Renamed", color: 2)],
+            capabilities: capabilities, sidebarThreads: owner.map { SidebarThread(thread: $0, host: vmId) }))
+        let endpoints = UnifiedEndpoints()
+        let core = PhoneCore(
+            parseLink: { try .v1(PairingLink(parsing: $0)) }, newTransportSecret: { endpoints.nextSecret() },
+            makeClient: { _, _, _ in endpoints.makeClient() })
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(key: SoftwareDeviceKey()),
+            pairings: InMemoryDirectPairingStore([
+                DirectPairing(iroh: uDaemonMac, wss: nil, hostId: macId, hostName: "Desktop", device: "desktop"),
+                DirectPairing(iroh: uDaemonVm, wss: nil, hostId: vmId, hostName: "VM", device: "vm"),
+            ]),
+            transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore(),
+            core: core, device: uDeviceInfo,
+            defaults: UserDefaults(suiteName: "ai.river.pilot.unified.order.\(UUID().uuidString)")!, cacheDirectory: cache)
+        model.start()
+        defer { model.store.stop() }
+        try #require(await waitFor { endpoints.count >= 2 })
+        var dials = try #require(endpoints.client(1)).dials.makeAsyncIterator()
+        let dial = try #require(await dials.next())
+        let session = FakeSession()
+        defer { session.shutdown() }
+        session.responder = { frame in
+            guard let id = frame["id"], let host = frame["host"] else { return nil }
+            return ["type": "result", "host": host, "id": id, "result": frame["call"] == "snapshot" ? vm : [:]]
+        }
+        dial.give(.welcomed(session: session, welcome: IrohWelcome(
+            device: "vm", hostId: vmId, hostName: "VM", relays: [], lookup: .none, addrs: uDaemonVm.addrs, wss: nil)))
+        session.deliver(.frame(hostsFrame([(id: vmId, name: "VM")])))
+        try #require(await waitFor { model.store.isSynced(host: vmId) })
+        func sections() -> [WarpSection] {
+            ThreadGrouping.byWarp(hosts: model.store.hosts, orderingHost: model.orderingHost,
+                                  placement: .active, preferredOrderingHost: model.unifiedOrderingHost)
+        }
+        #expect(model.unifiedOrderingHost == macId)
+        let all = sections()
+        #expect(all.map { $0.rows.map(\.thread.id) } == [["b2", "b1"], ["loose"], ["a"]])
+        #expect(all.flatMap(\.rows).allSatisfy { $0.hostOnline && $0.thread.status == .running })
+        let shared = try #require(all.first)
+        #expect(shared.hostId == vmId)
+        #expect(shared.title == "Renamed" && shared.color == 2)
+        #expect(model.selectedHost?.id == vmId)
+        model.chooseOrderingHost(vmId)
+        #expect(sections().map(\.warpId) == ["a", "b", nil])
+    }
+
     @Test func selectingOfflinePairedComputerWithoutSnapshotKeepsSelectionConsistentAcrossViews() async throws {
         let endpoints = UnifiedEndpoints()
         let cache = try tempDir("partial-offline")

@@ -17,11 +17,13 @@ import ai.river.pilot.kit.owner
 import ai.river.pilot.kit.threadTitle
 import ai.river.pilot.kit.title
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -30,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -92,7 +95,6 @@ internal fun WorkLine(
     running: Boolean,
     expanded: Boolean,
     toggle: () -> Unit,
-    open: () -> Unit,
 ) {
     // Scope the 1s elapsed timer here so running work does not recompose the surrounding
     // conversation.
@@ -109,83 +111,56 @@ internal fun WorkLine(
             }
         }
     val now = fixed ?: clock
-    val events =
-        pluralStringResource(R.plurals.work_event_count, activity.eventCount, activity.eventCount)
-    val duration = if (running) activity.elapsed(now) else activity.duration
-    val status =
-        when {
-            duration == null ->
-                stringResource(if (running) R.string.work_title else R.string.work_done)
-            running -> stringResource(R.string.work_active_time, duration)
-            else -> stringResource(R.string.work_finished_time, duration)
-        }
+    val summary = activity.summaryLabel(running, now)
     val muted = RiverPilotPalette.muted
     val state = stringResource(if (expanded) R.string.work_expanded else R.string.work_collapsed)
     val action =
         stringResource(if (expanded) R.string.chat_collapse_work else R.string.chat_show_work)
+    val shape = RoundedCornerShape(12.dp)
+    val dotColor =
+        if (running) RiverPilotPalette.unread else RiverPilotPalette.subtle.copy(alpha = 0.7f)
     Row(
         Modifier.fillMaxWidth()
-            .background(ConversationColors.control, MaterialTheme.shapes.medium)
-            .padding(start = 8.dp),
+            .background(ConversationColors.panel, shape)
+            .border(1.dp, RiverPilotPalette.border, shape)
+            .clickable(role = Role.Button, onClickLabel = action, onClick = toggle)
+            .heightIn(min = 40.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag(id)
+            .semantics { stateDescription = "$state · $summary" },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            Modifier.weight(1f)
-                .clickable(role = Role.Button, onClickLabel = action, onClick = toggle)
-                .heightIn(min = RiverPilotMetrics.touchTarget)
-                .testTag(id)
-                .semantics {
-                    val details = activity.label(running, now)
-                    stateDescription = "$state · $details"
-                },
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                if (expanded) Icons.Filled.KeyboardArrowDown
-                else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                null,
-                Modifier.size(14.dp),
-                tint = RiverPilotPalette.subtle,
-            )
+        Spacer(Modifier.size(7.dp).background(dotColor, CircleShape))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (running) {
-                CircularProgressIndicator(Modifier.size(12.dp), color = muted, strokeWidth = 1.5.dp)
-            }
-            Column(Modifier.padding(vertical = 6.dp)) {
-                if (running) {
-                    Text(
-                        activity.current,
-                        Modifier.testTag("work-current-$id"),
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
                 Text(
-                    "$status · $events",
-                    Modifier.testTag("work-summary-$id"),
+                    activity.current,
+                    Modifier.testTag("work-current-$id"),
                     style = MaterialTheme.typography.bodySmall,
-                    color = muted,
+                    fontWeight = FontWeight.SemiBold,
+                    color = RiverPilotPalette.primaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        TextButton(
-            onClick = open,
-            modifier = Modifier.testTag("work-sheet-$id"),
-            contentPadding = PaddingValues(horizontal = 10.dp),
-        ) {
-            Icon(
-                Icons.AutoMirrored.Filled.List,
-                stringResource(R.string.conversation_open_work),
-                Modifier.size(18.dp),
-                tint = muted,
-            )
             Text(
-                stringResource(R.string.work_details_label),
-                Modifier.padding(start = 4.dp),
-                style = MaterialTheme.typography.labelMedium,
+                summary,
+                Modifier.testTag("work-summary-$id"),
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Medium,
+                color = muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
+        Icon(
+            if (expanded) Icons.Filled.KeyboardArrowDown
+            else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            null,
+            Modifier.size(16.dp),
+            tint = muted,
+        )
     }
 }
 

@@ -718,6 +718,7 @@ struct PullRequestNeedCard: View {
     var placement = RequestPlacement.transcript
     @Environment(\.openURL) private var openURL
     @State private var choosing = false
+    @State private var confirmation: NeedsCenter.MergeOffer?
     @State private var merging: MergeMethod?
     @State private var requested = false
     /// Why the computer refused the merge, in its words: a check still running, a conflict.
@@ -725,35 +726,37 @@ struct PullRequestNeedCard: View {
 
     private var pull: NeedPullRequest? { need.row?.pr }
     private var link: URL? { need.row?.pullRequestURL.flatMap(URL.init(string:)) }
-    private var live: Bool { store.hasCurrentSnapshot(need.hostId) }
-    private var merges: Bool { store.host(need.hostId)?.snapshot?.capabilities?.mergePr == true }
-    private var ready: Bool { pull?.readyToMerge == true && link != nil }
 
     private var heading: String {
         let number = pull?.number.map { " #\($0)" } ?? ""
         return "Pull request\(number)"
     }
 
-    /// Why Merge is not offered, or cannot be pressed now.
-    private var wait: String? {
-        if requested { return "Merge requested. It leaves this list once it is merged." }
-        if !ready { return need.blockedOn ?? "Not ready to merge yet." }
-        if !merges { return "This computer does not merge from the phone yet. Open the pull request to merge it." }
-        if !live { return "This computer is out of reach, so it cannot merge now." }
-        return nil
+    var body: some View {
+        let expiry = (try? NeedsCenter.of(store).offer(need, store: store))?.pull.pr.approvalExpiry
+        TimelineView(.explicit([Date()] + [expiry].compactMap { $0 })) { _ in
+            card
+        }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var card: some View {
+        let offer = Result { try NeedsCenter.of(store).offer(need, store: store) }
+        let candidate = try? offer.get()
+        let badges = candidate?.pull.pr.badges ?? pull?.badges.filter { $0.tone == .bad } ?? []
+        return VStack(alignment: .leading, spacing: 12) {
             NeedHeading(title: heading, need: need)
             Text(pull?.title.flatMap { $0.isEmpty ? nil : $0 } ?? need.title)
                 .font(.body.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
-            if let badges = pull?.badges, !badges.isEmpty {
+            if !badges.isEmpty {
                 FlowLayout { ForEach(badges, id: \.self) { Pill(badge: $0) } }
             }
             if let context = need.context { MarkdownView(text: context) }
-            if let wait { NeedNote(text: wait) }
+            if requested {
+                NeedNote(text: "Merge requested. It leaves this list once it is merged.")
+            } else if case .failure(let error) = offer, merging == nil {
+                NeedNote(text: error.localizedDescription)
+            }
             if let refusal { NeedNote(text: refusal, failed: true) }
             HStack(spacing: 10) {
                 Button {
@@ -764,34 +767,37 @@ struct PullRequestNeedCard: View {
                 .buttonStyle(OutlineButtonStyle())
                 .disabled(link == nil)
                 .accessibilityIdentifier("need-open-pr")
-                if ready, merges {
-                    Button { choosing = true } label: {
+                if candidate != nil || merging != nil {
+                    Button {
+                        confirmation = candidate
+                        choosing = true
+                    } label: {
                         Text(merging != nil ? "Merging…" : "Merge").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(InkButtonStyle(amber: placement == .docked))
-                    .disabled(!live || merging != nil || requested)
+                    .disabled(link == nil || merging != nil || requested)
                     .accessibilityIdentifier("need-merge")
                 }
             }
         }
         .requestGround(placement)
-        .confirmationDialog("Merge this pull request?", isPresented: $choosing, titleVisibility: .visible) {
+        .confirmationDialog("Merge this pull request?", isPresented: $choosing, titleVisibility: .visible, presenting: confirmation) { choice in
             ForEach(MergeMethod.allCases) { method in
-                Button(method.confirmTitle) { merge(method) }.accessibilityIdentifier("need-merge-\(method.rawValue)")
+                Button(method.confirmTitle) { merge(choice, method) }.accessibilityIdentifier("need-merge-\(method.rawValue)")
             }
             Button("Cancel", role: .cancel) {}.accessibilityIdentifier("need-merge-cancel")
-        } message: {
-            Text("It merges on \(need.hostName), as that computer's GitHub account.")
+        } message: { choice in
+            Text("It merges on \(choice.need.hostName), as that computer's GitHub account.")
         }
     }
 
-    private func merge(_ method: MergeMethod) {
+    private func merge(_ choice: NeedsCenter.MergeOffer, _ method: MergeMethod) {
         guard merging == nil else { return }
         merging = method
         refusal = nil
         Task {
             do {
-                let merged = try await NeedsCenter.of(store).merge(need, method: method, store: store)
+                let merged = try await NeedsCenter.of(store).merge(choice, method: method, store: store)
                 requested = true
                 if merged { RatingPrompt.succeeded(host: need.hostId) }
             } catch {

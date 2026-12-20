@@ -62,6 +62,23 @@ it('knows the disk-space card by the title the daemon gives it', () => {
   expect(daemon).toContain(`pub const NOTICE: &str = "${LOW_DISK_NOTICE}";`);
 });
 
+it('opens Hosts from a GitHub recovery card', async () => {
+  const openHosts = vi.fn();
+  const notice = {
+    id: 'github',
+    title: 'GitHub CLI',
+    text: 'Check this host',
+    openHosts: true,
+  };
+  await act(async () =>
+    root.render(<NoticeCards notices={[notice]} fail={vi.fn()} openHosts={openHosts} />),
+  );
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.notice-card button.primary')!.click(),
+  );
+  expect(openHosts).toHaveBeenCalledOnce();
+});
+
 it('offers Open Providers on a sign-in readiness notice', async () => {
   const openProviders = vi.fn();
   const signInNotice: NeedsYouNotice = {

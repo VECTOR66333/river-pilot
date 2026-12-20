@@ -69,6 +69,7 @@ import androidx.compose.ui.util.lerp
 internal object ConversationColors {
     private val dark: Boolean @Composable get() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val page: Color @Composable get() = RiverPilotPalette.colors.canvas
+    val panel: Color @Composable get() = RiverPilotPalette.panel
     val bubble: Color @Composable get() = RiverPilotPalette.colors.selected
     val card: Color @Composable get() = RiverPilotPalette.card
     val control: Color @Composable get() = RiverPilotPalette.colors.control
@@ -123,7 +124,7 @@ internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list
     Box(modifier) {
         LazyColumn(listModifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp), content = entries)
-        val page = ConversationColors.page
+        val page = RiverPilotPalette.tabBody
         Spacer(Modifier.fillMaxWidth().height(10.dp).background(Brush.verticalGradient(listOf(page, page.copy(alpha = 0f)))))
         scrubber()
         if (showJump) JumpToLatest(Modifier.align(Alignment.BottomEnd).padding(12.dp), jump)
@@ -141,6 +142,7 @@ private fun JumpToLatest(modifier: Modifier, onClick: () -> Unit) {
 }
 
 private enum class ComposerSlot {
+    Attachments,
     TextField,
     Attach,
     ModelPill,
@@ -161,6 +163,8 @@ internal fun ConversationComposer(
     sendOptionsOpen: Boolean = false,
     onQueueAfterTurn: (() -> Unit)? = null,
     composerFocus: FocusRequester = remember { FocusRequester() },
+    hasAttachments: Boolean = false,
+    attachments: @Composable () -> Unit = {},
 ) {
     LocalChatRecompositionObserver.current?.let { observer ->
         SideEffect { observer.onComposerComposed() }
@@ -195,10 +199,10 @@ internal fun ConversationComposer(
             }
         }
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
         val innerMaxHeight = (maxHeight - 8.dp).coerceAtLeast(0.dp)
         val canFitTwoRows = innerMaxHeight >= RiverPilotMetrics.touchTarget * 2
-        val expanded = canFitTwoRows && (session != null || showModelPill && (focused || text.isNotEmpty() || keepExpanded))
+        val expanded = canFitTwoRows && (session != null || hasAttachments || showModelPill && (focused || text.isNotEmpty() || keepExpanded))
         val progress by animateFloatAsState(
             targetValue = if (expanded) 1f else 0f,
             animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 550f),
@@ -207,15 +211,16 @@ internal fun ConversationComposer(
         val p = if (canFitTwoRows) progress.coerceIn(0f, 1f) else 0f
         val maxHeightPx = with(density) { (maxHeight / 2).roundToPx() }
         Surface(
-            shape = RoundedCornerShape(lerp(20.dp, 16.dp, p)),
+            shape = RoundedCornerShape(lerp(28.dp, 24.dp, p)),
             color = ConversationColors.card,
             contentColor = colors.onSurface,
-            border = BorderStroke(1.dp, RiverPilotPalette.subtle),
-            shadowElevation = 1.dp,
+            border = BorderStroke(0.5.dp, if (focused) RiverPilotPalette.subtle else controlBorder),
+            shadowElevation = 2.dp,
         ) {
             Layout(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                 content = {
+                    Column(Modifier.layoutId(ComposerSlot.Attachments)) { attachments() }
                     Box(Modifier.layoutId(ComposerSlot.TextField)) {
                         if (session != null) DictationPreview(session, compact = !canFitTwoRows)
                         else ComposerTextField(
@@ -253,7 +258,6 @@ internal fun ConversationComposer(
                                 enabled = expanded && canChooseModel,
                                 onClick = checkNotNull(onChooseModel),
                                 control = control,
-                                controlBorder = controlBorder,
                                 modifier = Modifier.graphicsLayer {
                                     val slide = minOf(size.width, 40.dp.toPx())
                                     translationX = (if (direction == LayoutDirection.Rtl) slide else -slide) * (1f - p)
@@ -284,8 +288,12 @@ internal fun ConversationComposer(
             ) { measurables, constraints ->
                 val width = constraints.maxWidth
                 val minTouch = RiverPilotMetrics.touchTarget.roundToPx()
-                val gap = 4.dp.roundToPx()
-                val incomingMaxH = if (constraints.hasBoundedHeight) constraints.maxHeight else Int.MAX_VALUE
+                val gap = 2.dp.roundToPx()
+                // Keep at least one interactive row available above a short keyboard viewport.
+                val fileBudget = if (constraints.hasBoundedHeight) (constraints.maxHeight - minTouch).coerceAtLeast(0) else Constraints.Infinity
+                val files = measurables.first { it.layoutId == ComposerSlot.Attachments }
+                    .measure(Constraints(maxWidth = width, maxHeight = fileBudget))
+                val incomingMaxH = if (constraints.hasBoundedHeight) constraints.maxHeight - files.height else Constraints.Infinity
                 val preferredMaxH = maxOf(lerp(minTouch, minTouch * 2, p), maxHeightPx)
                 val maxCardHeight = minOf(preferredMaxH, incomingMaxH).coerceAtLeast(0)
                 val loose = Constraints(maxWidth = width, maxHeight = maxCardHeight)
@@ -323,24 +331,25 @@ internal fun ConversationComposer(
                 val expandedTotalH = (textField.height + bottomRowExpandedH).coerceAtMost(expandedBudgetH)
                 val totalH =
                     lerp(collapsedTotalH, expandedTotalH, effectiveP)
-                        .coerceIn(constraints.minHeight.coerceAtMost(incomingMaxH), incomingMaxH)
+                        .coerceIn((constraints.minHeight - files.height).coerceAtLeast(0), incomingMaxH)
 
-                layout(width, totalH) {
+                layout(width, files.height + totalH) {
+                    files.placeRelative(0, 0)
                     val textX = lerp(attachW, 0, effectiveP)
                     val textY0 = (totalH - textField.height).coerceAtLeast(0)
                     val textY = lerp(textY0, 0, effectiveP)
-                    textField.placeRelative(textX, textY)
+                    textField.placeRelative(textX, files.height + textY)
 
                     if (modelPill != null && effectiveP > 0.01f) {
                         val pillY = (totalH - bottomRowH + (bottomRowH - modelPill.height) / 2).coerceIn(0, (totalH - modelPill.height).coerceAtLeast(0))
-                        modelPill.placeRelative(pillLeft, pillY, zIndex = 0f)
+                        modelPill.placeRelative(pillLeft, files.height + pillY, zIndex = 0f)
                     }
                     if (attach != null) {
                         val attachY = (totalH - bottomRowH + (bottomRowH - attachH) / 2).coerceIn(0, (totalH - attachH).coerceAtLeast(0))
-                        attach.placeRelative(0, attachY, zIndex = 1f)
+                        attach.placeRelative(0, files.height + attachY, zIndex = 1f)
                     }
                     val trailingY = (totalH - bottomRowH + (bottomRowH - trailing.height) / 2).coerceIn(0, (totalH - trailing.height).coerceAtLeast(0))
-                    trailing.placeRelative(width - trailing.width, trailingY, zIndex = 1f)
+                    trailing.placeRelative(width - trailing.width, files.height + trailingY, zIndex = 1f)
                 }
             }
         }
@@ -436,7 +445,7 @@ private fun ComposerAttachButton(
         Icon(
             Icons.Filled.Add,
             stringResource(R.string.conversation_attach_files),
-            Modifier.size(24.dp),
+            Modifier.size(38.dp).background(ConversationColors.control, CircleShape).padding(6.dp),
             tint = attachTint,
         )
     }
@@ -448,7 +457,6 @@ private fun ComposerModelPill(
     enabled: Boolean,
     onClick: () -> Unit,
     control: Color,
-    controlBorder: Color,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -469,11 +477,7 @@ private fun ComposerModelPill(
                 .testTag("composer-model"),
         contentAlignment = Alignment.CenterStart,
     ) {
-        Surface(
-            shape = CircleShape,
-            color = pillFill,
-            border = BorderStroke(0.5.dp, controlBorder),
-        ) {
+        Surface(shape = CircleShape, color = pillFill) {
             ModelPillText(label, pillContent)
         }
     }
@@ -484,7 +488,7 @@ private fun ComposerModelPill(
 private fun ModelPillText(label: ComposerModelLabel, color: Color) {
     Layout(
         modifier =
-            Modifier.heightIn(min = 34.dp)
+            Modifier.heightIn(min = 38.dp)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
                 .clearAndSetSemantics { text = AnnotatedString(label.full) },
         content = {
@@ -508,7 +512,7 @@ private fun ModelPillText(label: ComposerModelLabel, color: Color) {
             Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(16.dp), tint = color)
         },
     ) { children, constraints ->
-        val gap = 6.dp.roundToPx()
+        val gap = 4.dp.roundToPx()
         val loose = constraints.copy(minWidth = 0, minHeight = 0)
         var remaining = constraints.maxWidth
         val suffix =
@@ -606,26 +610,26 @@ private fun ComposerSendButton(
                 .testTag("send")
         Box(sendModifier, contentAlignment = Alignment.Center) {
             Box(
-                Modifier.size(36.dp).background(ConversationColors.send.copy(alpha = if (canSend) 1f else 0.48f), CircleShape),
+                Modifier.size(40.dp).background(ConversationColors.send.copy(alpha = if (canSend) 1f else 0.48f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     painterResource(R.drawable.ic_thread_arrow_up),
                     sendLabel,
-                    Modifier.size(18.dp),
+                    Modifier.size(20.dp),
                     tint = colors.onPrimary,
                 )
             }
         }
         if (onQueueAfterTurn != null && canSend) {
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.conversation_send_after_turn)) },
+            PilotMenu(menu, { menu = false }) {
+                PilotMenuItem(
+                    ThreadGlyph.Clock, stringResource(R.string.conversation_send_after_turn),
                     onClick = { menu = false; onQueueAfterTurn() },
                     modifier = Modifier.testTag("send-after-turn"),
                 )
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.conversation_steer_now)) },
+                PilotMenuItem(
+                    ThreadGlyph.Up, stringResource(R.string.conversation_steer_now),
                     onClick = { menu = false; onSend() },
                     modifier = Modifier.testTag("send-steer-now"),
                 )

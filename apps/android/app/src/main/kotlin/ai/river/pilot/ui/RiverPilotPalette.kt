@@ -6,6 +6,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 
 /** The same palette drives the swatch, Material surfaces, and the custom list and chat chrome. */
@@ -158,6 +159,12 @@ internal object RiverPilotPalette {
     val page: Color
         @Composable get() = colors.page
 
+    val tabHeader: Color
+        @Composable get() = if (page == colors.canvas) inset else page
+
+    val tabBody: Color
+        @Composable get() = if (dark) colors.canvas else lerp(page, colors.canvas, 0.72f)
+
     val card: Color
         @Composable get() = colors.card
 
@@ -196,4 +203,9 @@ internal object RiverPilotPalette {
 
     val needsYou = Color(0xFFEEB02E)
     val needsYouInk = Color(0xFF3A2600)
+    val warning: Color
+        @Composable get() = if (dark) Color(0xFFF2A63C) else Color(0xFF8A4B00)
+
+    val panel: Color
+        @Composable get() = if (dark) Color(0xFF16171B) else Color(0xFFF5F6F9)
 }

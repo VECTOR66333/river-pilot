@@ -2212,3 +2212,145 @@ async fn a_user_message_is_read_once_a_request_carrying_it_is_delivered() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn marking_a_message_read_walks_back_only_to_the_newest_read_message() -> Result<()> {
+    use rusqlite::StatementStatus;
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let (short, long) = (10, 2_000);
+    let mut steps = Vec::new();
+    for history in [short, long] {
+        let thread = crate::stop_all_tests::create(&mut store, "Read receipts")?;
+        let mut items: Vec<(String, Value)> = (0..history)
+            .map(|n| {
+                let body = if n % 50 == 0 {
+                    json!({"kind":"user","awaitsRead":true,"readAt":"2026-12-18T00:00:00Z"})
+                } else {
+                    json!({"kind":"tool","text":"x".repeat(1024)})
+                };
+                (format!("old-{n}"), body)
+            })
+            .collect();
+        items.extend([
+            (
+                "read".to_owned(),
+                json!({"kind":"user","awaitsRead":true,"readAt":"2026-12-18T00:00:00Z"}),
+            ),
+            ("work".to_owned(), json!({"kind":"tool"})),
+            ("steer".to_owned(), json!({"kind":"user","awaitsRead":true})),
+            ("older-daemon".to_owned(), json!({"kind":"user"})),
+            ("reply".to_owned(), json!({"kind":"assistant"})),
+            (
+                "target".to_owned(),
+                json!({"kind":"user","awaitsRead":true}),
+            ),
+            ("later".to_owned(), json!({"kind":"user","awaitsRead":true})),
+        ]);
+        for (seq, (id, mut body)) in items.into_iter().enumerate() {
+            body["id"] = json!(id);
+            body["threadId"] = json!(thread);
+            store.conn.execute(
+                "INSERT INTO items VALUES(?1,?2,?3,?4)",
+                rusqlite::params![thread, id, body.to_string(), i64::try_from(seq)? + 1],
+            )?;
+        }
+        let mut query = store.conn.prepare(crate::agent::UNREAD_THROUGH)?;
+        let unread: Vec<Value> = query
+            .query_map(rusqlite::params![thread, "target"], |row| row.get(0))?
+            .map(|body: rusqlite::Result<String>| -> Result<Value> {
+                Ok(serde_json::from_str::<Value>(&body?)?["id"].clone())
+            })
+            .collect::<Result<_>>()?;
+        assert_eq!(
+            unread,
+            [json!("steer"), json!("target")],
+            "{history} items before the newest read message"
+        );
+        assert_eq!(query.get_status(StatementStatus::FullscanStep), 0);
+        steps.push(query.get_status(StatementStatus::VmStep));
+    }
+    assert!(
+        steps[1] - steps[0] < long - short,
+        "VM steps {steps:?} grow with the items before the newest read message"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fork_at_a_read_message_marks_the_awaiting_messages_it_copied() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = crate::stop_all_tests::core(root.path())?;
+    let source = {
+        let mut store = core.state.store.lock();
+        let id = crate::stop_all_tests::create(&mut store, "Read receipts")?;
+        crate::stop_all_tests::running(&mut store, &id)?;
+        id
+    };
+    // A message the session took, marked as `Event::Accepted` marks it.
+    let take = |thread: &str, text: &str| -> Result<String> {
+        let mut store = core.state.store.lock();
+        let (message, _) = store.enqueue_request(
+            thread,
+            text.into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::User,
+            None,
+        )?;
+        store.claim_queued(thread, Some(&message.id))?;
+        store.event(&json!({"kind":"modelItem","threadId":thread,"item":{"type":"message","id":message.id,"role":"user","content":[{"type":"input_text","text":text}]}}))?;
+        let mut item = store.item(thread, &message.id)?.expect("stored");
+        item["awaitsRead"] = json!(true);
+        store.event(&json!({"kind":"item","threadId":thread,"item":item}))?;
+        Ok(message.id)
+    };
+    let read_at = |thread: &str, message: &str| -> Result<Value> {
+        let item = core.state.store.lock().item(thread, message)?;
+        Ok(item.expect("stored")["readAt"].clone())
+    };
+    let (first, second) = (take(&source, "first")?, take(&source, "second")?);
+    deliver(&core, &source, &second).await?;
+    let fork = {
+        let mut store = core.state.store.lock();
+        store.fork(&source, Some(second.as_str()))?.id
+    };
+    assert!(
+        read_at(&fork, &first)?.is_null() && read_at(&fork, &second)?.is_string(),
+        "the fork copies the first message unread and the second read"
+    );
+
+    {
+        let mut store = core.state.store.lock();
+        crate::stop_all_tests::running(&mut store, &fork)?;
+    }
+    let third = take(&fork, "third")?;
+    deliver(&core, &fork, &third).await?;
+    assert!(
+        read_at(&fork, &first)?.is_string(),
+        "the request that read the third message carried the first"
+    );
+    Ok(())
+}
+
+/// Runs a session that reports one answered request carrying `message`.
+async fn deliver(core: &Core, thread: &str, message: &str) -> Result<()> {
+    let (send, events) = tokio::sync::mpsc::channel(8);
+    let session = tokio::spawn(crate::agent::forward(
+        core.clone(),
+        thread.to_owned(),
+        1,
+        core.state.agent.kill_epoch(thread),
+        1_000,
+        900,
+        events,
+    ));
+    send.send(Event::Delivered {
+        input_id: Some(message.to_owned()),
+    })
+    .await?;
+    drop(send);
+    tokio::time::timeout(Duration::from_secs(10), session).await??;
+    Ok(())
+}

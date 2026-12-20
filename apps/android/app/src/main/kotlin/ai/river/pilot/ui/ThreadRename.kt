@@ -20,7 +20,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun RenameThreadMenuItem(onClick: () -> Unit) {
-    ThreadMenuItem(ThreadGlyph.Rename, stringResource(R.string.thread_rename), onClick = onClick)
+    PilotMenuItem(ThreadGlyph.Rename, stringResource(R.string.thread_rename), onClick = onClick)
 }
 
 @Composable

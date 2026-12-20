@@ -5,6 +5,8 @@ import ai.river.pilot.PaletteChoice
 import ai.river.pilot.R
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.Attention
+import ai.river.pilot.kit.CodeTokenKind
+import ai.river.pilot.kit.CodeTokenizer
 import ai.river.pilot.kit.Inline
 import ai.river.pilot.kit.MarkdownBlock
 import ai.river.pilot.kit.MarkdownParser
@@ -16,26 +18,28 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -44,6 +48,7 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,7 +59,6 @@ import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -79,6 +83,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -88,6 +93,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -384,7 +390,7 @@ fun MarkdownView(
     val parser = remember(links.repository) { StreamingMarkdownParser(links.repository) }
     val blocks = remember(parser, text) { parser.parse(text) }
     ProvideTextStyle(bodyStyle) {
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             WithFindMarks(blocks) {
                 if (attachments.isEmpty()) {
                     for (block in blocks) MarkdownBlockView(block)
@@ -459,16 +465,25 @@ private fun MarkdownBlockView(block: MarkdownBlock) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { for (inner in block.blocks) MarkdownBlockView(inner) }
             }
         is MarkdownBlock.Listing ->
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 block.items.forEachIndexed { index, item ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            if (block.ordered) "${index + 1}." else "•",
-                            Modifier.widthIn(min = 16.dp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.End,
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { for (inner in item) MarkdownBlockView(inner) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (block.ordered) {
+                            Text(
+                                "${index + 1}.",
+                                Modifier.widthIn(min = 16.dp),
+                                color = RiverPilotPalette.muted,
+                                textAlign = TextAlign.End,
+                            )
+                        } else {
+                            Box(
+                                Modifier.padding(top = 8.dp).widthIn(min = 12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Spacer(Modifier.size(5.dp).background(RiverPilotPalette.muted, CircleShape))
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { for (inner in item) MarkdownBlockView(inner) }
                     }
                 }
             }
@@ -524,14 +539,22 @@ private fun CodeBlock(block: MarkdownBlock.Code) {
     val display = LocalCodeDisplay.current
     var wrapped by remember { mutableStateOf(display.wrapped) }
     var expanded by remember { mutableStateOf(display.expanded) }
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        Modifier.fillMaxWidth()
+            .clip(shape)
+            .background(ConversationColors.panel)
+            .border(0.5.dp, RiverPilotPalette.border, shape)
+    ) {
         CodeHeader(block, wrapped, onWrap = { wrapped = !wrapped }, expanded = false) { expanded = true }
+        HorizontalDivider(thickness = 0.5.dp, color = RiverPilotPalette.border)
         CodeText(block, wrapped)
     }
     if (expanded) {
         Dialog(onDismissRequest = { expanded = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).testTag("expanded-code")) {
+            Column(Modifier.fillMaxSize().background(ConversationColors.panel).testTag("expanded-code")) {
                 CodeHeader(block, wrapped, onWrap = { wrapped = !wrapped }, expanded = true) { expanded = false }
+                HorizontalDivider(thickness = 0.5.dp, color = RiverPilotPalette.border)
                 SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                     CodeText(block, wrapped)
                 }
@@ -541,17 +564,55 @@ private fun CodeBlock(block: MarkdownBlock.Code) {
 }
 
 @Composable
+private fun highlightedCode(code: String, language: String?): AnnotatedString {
+    val keyword = RiverPilotPalette.unread
+    val string = RiverPilotPalette.success
+    val number = RiverPilotPalette.warning
+    val comment = RiverPilotPalette.muted
+    val type = lerp(keyword, string, 0.55f)
+    val property = lerp(number, RiverPilotPalette.error, 0.45f)
+    val inserted = RiverPilotPalette.success
+    val deleted = RiverPilotPalette.error
+    return remember(code, language, keyword, string, number, comment, type, property, inserted, deleted) {
+        val runs = CodeTokenizer.runs(code, language)
+        if (runs.size == 1 && runs[0].kind == CodeTokenKind.Plain) {
+            AnnotatedString(code)
+        } else {
+            buildAnnotatedString {
+                for (run in runs) {
+                    val color = when (run.kind) {
+                        CodeTokenKind.Plain -> Color.Unspecified
+                        CodeTokenKind.Keyword -> keyword
+                        CodeTokenKind.String -> string
+                        CodeTokenKind.Number -> number
+                        CodeTokenKind.Comment -> comment
+                        CodeTokenKind.Type -> type
+                        CodeTokenKind.Property -> property
+                        CodeTokenKind.Inserted -> inserted
+                        CodeTokenKind.Deleted -> deleted
+                    }
+                    if (color == Color.Unspecified) append(run.text)
+                    else withStyle(SpanStyle(color = color)) { append(run.text) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CodeText(block: MarkdownBlock.Code, wrapped: Boolean) {
     val horizontal = rememberScrollState()
+    val highlighted = highlightedCode(block.text, block.language)
     Box(if (wrapped) Modifier.fillMaxWidth().testTag("wrapped-code") else Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
         MarkableText(
-            block, AnnotatedString(block.text), MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+            block,
+            highlighted,
+            MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, lineHeight = 19.sp),
+            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
         )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CodeHeader(
     block: MarkdownBlock.Code,
@@ -569,33 +630,65 @@ private fun CodeHeader(
             copied = false
         }
     }
+    val wrapLabel = stringResource(if (wrapped) R.string.code_unwrap else R.string.code_wrap)
+    val expandLabel = stringResource(R.string.code_expand)
+    val copyLabel = stringResource(if (copied) R.string.message_code_copied else R.string.message_code_copy)
     DisableSelection {
-        FlowRow(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp), horizontalArrangement = Arrangement.End) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(start = 14.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
-                block.language.orEmpty(), Modifier.weight(1f).align(Alignment.CenterVertically), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                block.language?.takeIf { it.isNotBlank() } ?: "code",
+                Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Normal),
+                color = RiverPilotPalette.muted,
             )
-            val style = MaterialTheme.typography.labelMedium
-            val padding = PaddingValues(horizontal = 6.dp)
-            TextButton(onClick = onWrap, contentPadding = padding) {
-                Text(stringResource(if (wrapped) R.string.code_unwrap else R.string.code_wrap), style = style)
+            IconButton(
+                onClick = onWrap,
+                modifier = Modifier.size(width = 38.dp, height = 36.dp).testTag("code-wrap"),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_code_wrap),
+                    wrapLabel,
+                    Modifier.size(16.dp),
+                    tint = if (wrapped) RiverPilotPalette.primaryText else RiverPilotPalette.muted,
+                )
             }
-            if (!expanded) TextButton(onClick = onToggle, contentPadding = padding) {
-                Text(stringResource(R.string.code_expand), style = style)
+            if (!expanded) {
+                IconButton(
+                    onClick = onToggle,
+                    modifier = Modifier.size(width = 38.dp, height = 36.dp).testTag("code-expand"),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_code_expand),
+                        expandLabel,
+                        Modifier.size(15.dp),
+                        tint = RiverPilotPalette.muted,
+                    )
+                }
             }
-            TextButton(
+            IconButton(
                 onClick = {
                     runCatching {
                         copy(context, block.language ?: "code", block.text)
                         copied = true
                     }
                 },
-                contentPadding = padding,
+                modifier = Modifier.size(width = 38.dp, height = 36.dp).testTag("code-copy"),
             ) {
-                Text(stringResource(if (copied) R.string.message_code_copied else R.string.message_code_copy), style = style)
+                if (copied) {
+                    Icon(Icons.Filled.Check, copyLabel, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
+                } else {
+                    Icon(ThreadGlyph.Copy.image, copyLabel, Modifier.size(15.dp), tint = RiverPilotPalette.muted)
+                }
             }
-            if (expanded) IconButton(onClick = onToggle) {
-                Icon(Icons.Filled.Close, stringResource(R.string.code_close))
+            if (expanded) {
+                IconButton(onClick = onToggle, modifier = Modifier.size(width = 38.dp, height = 36.dp)) {
+                    Icon(Icons.Filled.Close, stringResource(R.string.code_close), Modifier.size(16.dp), tint = RiverPilotPalette.muted)
+                }
             }
         }
     }

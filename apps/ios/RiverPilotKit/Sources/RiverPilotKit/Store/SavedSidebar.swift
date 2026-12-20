@@ -8,18 +8,17 @@ public struct SavedSidebar: Codable, Sendable {
     var name: String
     var seen: Date
     var snapshot: Snapshot
+    enum Order: Codable, Sendable {
+        case desktop
+        case proxy([SidebarPosition], hubCopy: Bool)
+    }
+    var order: Order?
 
     private static let suffix = ".sidebar.json"
     private static let sqliteSuffix = ".sqlite"
     private static let sqliteCompanions = ["", "-wal", "-shm"]
     private static var protection: [FileAttributeKey: Any] {
         [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
-    }
-
-    init(name: String, seen: Date, snapshot: Snapshot) {
-        self.name = name
-        self.seen = seen
-        self.snapshot = snapshot
     }
 
     private static func defaultExcludeFromBackup(_ folder: URL) throws {
@@ -148,9 +147,23 @@ public struct SavedSidebar: Codable, Sendable {
             guard UUID(uuidString: id) != nil else { return nil }
             do {
                 let saved = try JSONCoding.decoder.decode(Self.self, from: Data(contentsOf: folder.appendingPathComponent(name)))
-                return HostState(
+                var host = HostState(
                     id: id, name: saved.name, online: false, lastSeen: saved.seen, snapshot: saved.snapshot,
-                    warps: saved.snapshot.warps ?? [], questionBatches: false, error: nil, syncGeneration: 0)
+                    warps: saved.snapshot.warps ?? [])
+                switch saved.order {
+                case .desktop: break
+                case .proxy(let positions, let hubCopy):
+                    host.savedOrder = positions
+                    host.hubCopy = hubCopy
+                case nil:
+                    // Older caches made sidebar rows from owner-only snapshots too. Only
+                    // a row from another computer proves this was a desktop's layout:
+                    // an away copy could have kept the desktop's capabilities.
+                    if saved.snapshot.sidebarThreads?.contains(where: { $0.host != id }) != true {
+                        host.savedOrder = []
+                    }
+                }
+                return host
             } catch {
                 TurnCache.log.error("reading the saved sidebar \(name, privacy: .public): \(String(describing: error), privacy: .public)")
                 return nil
@@ -166,33 +179,28 @@ public struct SavedSidebar: Codable, Sendable {
         await withCheckedContinuation { done in writer.async { done.resume() } }
     }
 
-    /// Writes `host`'s list to `folder` whenever its snapshot holds `sidebarThreads` or
-    /// non-retired `threads`, regardless of whether the host advertises `TurnCache`
-    /// capabilities (`sync`/`turns`), and removes any stale saved list otherwise.
+    /// A desktop may order other computers' threads even when it owns none.
+    /// Distinguish rows made from owner-only snapshots from a desktop's own sidebar.
     static func save(_ host: HostState, in folder: URL, at: Date) {
         guard UUID(uuidString: host.id) != nil, let snapshot = host.snapshot else { return }
-        let file = folder.appendingPathComponent(host.id + suffix)
-        let rows: [SidebarThread]?
+        let rows: [SidebarThread]
+        let order: Order
         if let sidebar = snapshot.sidebarThreads {
             rows = sidebar
+            order = host.savedOrder.map { .proxy($0, hubCopy: host.hubCopy) } ?? .desktop
         } else {
-            let nonRetired = snapshot.threads.filter { $0.placement != .retired }
-            rows = nonRetired.isEmpty ? nil : nonRetired.map { SidebarThread(thread: $0, host: host.id) }
-        }
-        guard let rows else {
-            writer.async {
-                do {
-                    try FileManager.default.removeItem(at: file)
-                } catch CocoaError.fileNoSuchFile {
-                } catch {
-                    TurnCache.log.error("removing \(file.path, privacy: .public): \(String(describing: error), privacy: .public)")
-                }
+            rows = snapshot.threads.filter { $0.placement != .retired }.map { SidebarThread(thread: $0, host: host.id) }
+            guard !rows.isEmpty || host.hasSidebarOrder else {
+                delete(hostId: host.id, in: folder)
+                return
             }
-            return
+            order = .proxy(host.savedOrder ?? [], hubCopy: host.hubCopy)
         }
+        let file = folder.appendingPathComponent(host.id + suffix)
         let saved = SavedSidebar(
             name: host.name, seen: at,
-            snapshot: Snapshot(warps: host.warps, capabilities: snapshot.capabilities, sidebarThreads: rows))
+            snapshot: Snapshot(warps: host.warps, capabilities: snapshot.capabilities, sidebarThreads: rows),
+            order: order)
         writer.async {
             do {
                 try JSONCoding.encoder.encode(saved).write(

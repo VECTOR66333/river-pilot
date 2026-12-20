@@ -5071,18 +5071,34 @@ fn await_read(core: &Core, thread_id: &str, id: &str) -> Result<()> {
     )
 }
 
+/// The user messages `mark_read` marks for message `?2` of thread `?1`: it
+/// and the earlier messages still awaiting their read mark. A read mark
+/// covers every message before it, so none awaits before the newest read
+/// message, and the walk back on `items_thread_seq` stops there instead of
+/// reading every item of the thread. A fork's copies (`originThreadId`) do
+/// not bound it: a fork copies the message it forks at as it is now, and the
+/// messages before it as they were when that message was taken.
+pub(crate) const UNREAD_THROUGH: &str =
+    "WITH target(seq) AS (SELECT seq FROM items WHERE thread_id=?1 AND id=?2)
+    SELECT body FROM items INDEXED BY items_thread_seq
+    WHERE thread_id=?1 AND seq<=(SELECT seq FROM target)
+        AND seq>coalesce((SELECT seq FROM items INDEXED BY items_thread_seq
+            WHERE thread_id=?1 AND seq<(SELECT seq FROM target)
+                AND json_extract(body,'$.kind')='user' AND json_extract(body,'$.readAt') IS NOT NULL
+                AND json_extract(body,'$.originThreadId') IS NULL
+            ORDER BY seq DESC LIMIT 1),-1)
+        AND json_extract(body,'$.kind')='user' AND (json_extract(body,'$.awaitsRead') OR id=?2)
+        AND json_extract(body,'$.readAt') IS NULL";
+
 /// Records when the endpoint answered the first model request carrying user
 /// message `id` (`Item::read_at`) on it and on every earlier message awaiting
 /// it, since that request carried them too.
 fn mark_read(core: &Core, thread_id: &str, id: &str) -> Result<()> {
-    let unread: Vec<Value> = {
-        let store = core.state.store.lock();
-        crate::store::rows(
-            &store.conn,
-            "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='user' AND (json_extract(body,'$.awaitsRead') OR id=?2) AND json_extract(body,'$.readAt') IS NULL AND seq<=(SELECT seq FROM items WHERE thread_id=?1 AND id=?2)",
-            rusqlite::params![thread_id, id],
-        )?
-    };
+    let unread = crate::store::rows(
+        &core.state.reader.lock().conn,
+        UNREAD_THROUGH,
+        rusqlite::params![thread_id, id],
+    )?;
     let now = crate::store::utc_now();
     for stored in unread {
         let mut item: Item = serde_json::from_value(stored).context("decoding a message")?;

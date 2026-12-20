@@ -7,6 +7,7 @@ import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.cleanHostDisplayName
 import android.app.Application
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -38,6 +40,7 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -132,11 +135,77 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun warpRowsCollapseAndExpandContinuouslyAndCanReverse() {
+        connect()
+        val warp = requireNotNull(model.store.host(host.id)?.thread(host.runningThread)?.warp)
+        val header = compose.onNodeWithTag("collapse-$warp")
+        val first = compose.onNodeWithTag("thread-${host.runningThread}")
+        val second = compose.onNodeWithTag("thread-${host.waitingThread}")
+        val firstBounds = first.fetchSemanticsNode().boundsInRoot
+        val secondBounds = second.fetchSemanticsNode().boundsInRoot
+        assertEquals(firstBounds.bottom, secondBounds.top, 1f)
+        val full = firstBounds.height + secondBounds.height
+        fun height(): Float {
+            val top = first.fetchSemanticsNode().boundsInRoot
+            val bottom = second.fetchSemanticsNode().boundsInRoot
+            // The leading edge of each visible row is fixed, and only one row can be clipped.
+            if (top.height > 0) assertEquals(firstBounds.top, top.top, 1f)
+            if (bottom.height > 0) {
+                assertEquals(firstBounds.height, top.height, 1f)
+                assertEquals(secondBounds.top, bottom.top, 1f)
+            }
+            return top.height + bottom.height
+        }
+        compose.mainClock.autoAdvance = false
+        fun toggle() {
+            header.performSemanticsAction(SemanticsActions.OnClick)
+            compose.runOnUiThread {
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+        }
+        fun bottomStroke(visible: Float) =
+            compose.onNodeWithTag("thread-list").let { list ->
+                val bounds = list.fetchSemanticsNode().boundsInRoot
+                val head = header.fetchSemanticsNode().boundsInRoot
+                val pixels = list.captureToImage().toPixelMap()
+                pixels[
+                    (head.center.x - bounds.left).toInt(),
+                    (head.bottom + visible - bounds.top).toInt() - 1]
+            }
+        toggle()
+        compose.mainClock.advanceTimeBy(96)
+        val shrinking = height()
+        assertTrue("row during collapse: $shrinking of $full", shrinking > 0 && shrinking < full)
+        compose.mainClock.advanceTimeBy(300)
+        first.assertDoesNotExist()
+        second.assertDoesNotExist()
+        val closedStroke = bottomStroke(0f)
+        assertNotEquals(bottomStroke(-2f), closedStroke)
+        toggle()
+        assertEquals(closedStroke, bottomStroke(height()))
+        compose.mainClock.advanceTimeBy(96)
+        val growing = height()
+        assertEquals(closedStroke, bottomStroke(growing))
+        assertTrue("row during expansion: $growing of $full", growing > 0 && growing < full)
+        toggle()
+        compose.mainClock.advanceTimeBy(96)
+        assertTrue(height() < growing)
+        compose.mainClock.advanceTimeBy(300)
+        first.assertDoesNotExist()
+        second.assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
+        header.performClick()
+        assertEquals(full, height(), 1f)
+    }
+
+    @Test
     fun warpMenuFocusesItsNameAndSavesToThatWarp() {
         connect()
         val warp = requireNotNull(model.store.host(host.id)?.thread(host.runningThread)?.warp)
         compose.onNodeWithTag("new-in-$warp").assertIsDisplayed()
-        compose.onNodeWithTag("arrange-$warp").performClick()
+        compose.onNodeWithTag("collapse-$warp").performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithText("Arrange warps…").assertIsDisplayed()
         compose.onNodeWithText("Rename warp…").performClick()
         val field = compose.onNodeWithTag("warp-name-$warp")
@@ -224,11 +293,13 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         val grouped = openThreadPRs(rows)
         assertEquals(listOf(newer), grouped[ThreadKey(host.secondHost, pr.threadId)])
         assertEquals(listOf(first, pr), grouped[ThreadKey(host.id, pr.threadId)])
-        val key = ThreadKey(host.secondHost, pr.threadId)
-        assertTrue(openThreadPRs(rows, setOf(host.id)).getValue(key).single().checkUnavailable)
-        assertFalse(
-            openThreadPRs(rows, setOf(host.secondHost)).getValue(key).single().checkUnavailable
+        val unavailable =
+            newer.copy(checkUnavailable = true, lastCheckedAt = "2026-10-02T10:00:00Z")
+        val failed = openThreadPRs(rows + HostedPR(host.id, unavailable))
+        assertTrue(
+            failed.getValue(ThreadKey(host.secondHost, pr.threadId)).single().checkUnavailable
         )
+        assertFalse(failed.getValue(ThreadKey(host.id, pr.threadId)).any { it.checkUnavailable })
     }
 
     @Test

@@ -65,6 +65,83 @@ struct ThreadStoreTests {
         return (store, socket)
     }
 
+    @Test func accountLimitsAreOnDemandAndDoNotSurviveAHostOrSignInChange() async throws {
+        let snapshot = try #require(try Fixtures.json("result_snapshot.json")["result"]?.objectValue)
+        let result: JSONValue = ["providers": [
+            ["provider": "Hosted", "windows": [
+                ["label": "5h", "pool": "Pool 1", "remainingPercent": 72, "resetsAt": "2026-12-04T01:00:00Z"],
+                ["label": "7d", "remainingPercent": 0],
+            ]],
+            ["provider": "ChatGPT", "windows": [["label": "5h", "remainingPercent": 100]],
+                "credits": ["hasCredits": true, "unlimited": false, "balance": "32.50"]],
+        ]]
+        let (store, socket, _) = try await connectedStore { frame in
+            guard let id = frame["id"], let host = frame["host"] else { return nil }
+            var value = snapshot
+            if host.stringValue == Fixtures.mac { value["capabilities"] = ["accountLimits": true] }
+            return ["type": "result", "host": host, "id": id, "result": frame["call"] == "snapshot" ? .object(value) : result]
+        }
+        defer { store.stop() }
+        try #require(await eventually { store.hosts.allSatisfy { $0.syncGeneration == 1 } })
+        let legacy = try #require(store.hosts.first { $0.id != Fixtures.mac })
+        #expect(await store.accountLimits(host: legacy.id) == nil)
+        #expect(!socket.sentFrames.contains { $0["call"] == "account_limits" })
+        let providers = try #require(await store.accountLimits(host: Fixtures.mac))
+        #expect(providers.map(\.provider) == ["Hosted", "ChatGPT"])
+        let rows = try #require(providers.first?.windows)
+        let reset = try #require(rows.first?.reset)
+        #expect(reset.ISO8601Format() == "2026-12-04T01:00:00Z")
+        #expect(rows.map { $0.remaining(at: reset.addingTimeInterval(-1)) } == [72, 0])
+        #expect(rows.first?.remaining(at: reset) == nil)
+        #expect(rows.last?.remaining(at: reset) == 0)
+        #expect(rows.first?.pool == "Pool 1")
+        #expect(rows.last?.reset == nil)
+        #expect(providers.last?.windows?.first?.remaining(at: reset) == 100)
+        #expect(providers.last?.credits?.balance == "32.50")
+        #expect(socket.sentFrames.filter { $0["call"] == "account_limits" }.count == 1)
+
+        func read(_ reply: JSONValue) async -> [ProviderLimits]? {
+            socket.responder = { frame in
+                ["type": "result", "host": frame["host"]!, "id": frame["id"]!, "result": reply]
+            }
+            return await store.accountLimits(host: Fixtures.mac)
+        }
+        let partial = try #require(await read(["providers": [
+            ["provider": "Hosted", "windows": .null, "credits": .null],
+            ["provider": "ChatGPT", "windows": [], "credits": ["hasCredits": true, "unlimited": true]],
+        ]]))
+        #expect(partial.first?.windows == nil)
+        #expect(partial.last?.windows?.isEmpty == true)
+        #expect(partial.last?.credits?.unlimited == true)
+        #expect(await read(["providers": []])?.isEmpty == true)
+        #expect(await read(["providers": .null]) == nil)
+        let invalid: [JSONValue] = [
+            ["provider": "Hosted", "windows": [["label": "5h", "remainingPercent": 110]]],
+            ["provider": "Hosted", "windows": [["label": "$12", "remainingPercent": 20]]],
+            ["provider": "Hosted", "windows": [["label": "5h", "remainingPercent": 20, "resetsAt": "invalid"]]],
+            ["provider": "ChatGPT", "windows": [], "credits": ["hasCredits": true, "unlimited": false, "balance": "$10"]],
+        ]
+        for provider in invalid {
+            #expect(await read(["providers": [provider]]) == nil)
+        }
+        socket.responder = { _ in nil }
+        for signOut in [true, false] {
+            let count = socket.sentFrames.count
+            let pending = Task { await store.accountLimits(host: Fixtures.mac) }
+            await socket.waitForSent(count + 1)
+            let frame = try #require(socket.sentFrames.last)
+            if signOut {
+                socket.deliver(["type": "event", "host": frame["host"]!, "event": "river-pilot-limits-changed", "payload": [:]])
+                try #require(await eventually { store.host(Fixtures.mac)?.limitsRevision == 1 })
+                #expect(store.host(legacy.id)?.limitsRevision == 0)
+            } else {
+                store.resync(host: Fixtures.mac)
+            }
+            socket.deliver(["type": "result", "host": frame["host"]!, "id": frame["id"]!, "result": result])
+            #expect(await pending.value == nil)
+        }
+    }
+
     @Test func placementRequiresAdvertisedSupport() async throws {
         let (store, _) = try await placementStore([RiverPilotThread(id: "a", title: "Active")], legacy: true)
         defer { store.stop() }

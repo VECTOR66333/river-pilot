@@ -7892,14 +7892,20 @@ async fn a_peers_phones_and_notices_events_are_dropped_without_reemitting_or_hol
         }
     }
 
-    struct SilentSession;
-    impl Session for SilentSession {
+    struct SignedOutSession;
+    impl Session for SignedOutSession {
         fn request(
             &self,
-            _request: Request,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
-        {
-            Box::pin(async { anyhow::bail!("unused") })
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                match request {
+                    Request::Backend { method, .. } if method == crate::github_cli::METHOD => {
+                        Ok(json!({"state":"signedOut"}))
+                    }
+                    _ => bail!("unexpected request"),
+                }
+            })
         }
 
         fn connected(&self) -> bool {
@@ -7907,7 +7913,7 @@ async fn a_peers_phones_and_notices_events_are_dropped_without_reemitting_or_hol
         }
 
         fn state(&self) -> Value {
-            json!({"state": "connected"})
+            json!({"state":"connected", "daemon":{"capabilities":[crate::github_cli::METHOD]}})
         }
     }
 
@@ -7935,7 +7941,7 @@ async fn a_peers_phones_and_notices_events_are_dropped_without_reemitting_or_hol
     let peer = Arc::new(Peer::new(
         HOST.into(),
         "remote".into(),
-        Arc::new(SilentSession),
+        Arc::new(SignedOutSession),
     ));
     core.state.peers.register(peer.clone())?;
     // Even while a catch-up is running (peer unsynced and holding events),
@@ -7981,6 +7987,46 @@ async fn a_peers_phones_and_notices_events_are_dropped_without_reemitting_or_hol
         "synced peer river-pilot-phones and river-pilot-notices must never re-emit: {:?}",
         *captured.0.lock()
     );
+    // Only the bounded health signal may request a locally worded card.
+    let event = crate::github_cli::EVENT;
+    let check = || {
+        crate::session::backend(
+            &core,
+            &Actor::User,
+            crate::github_cli::METHOD,
+            json!({"host":HOST}),
+        )
+    };
+    assert_eq!(check().await?["state"], "signedOut");
+    assert!(core.state.notices.lock().is_empty());
+    crate::peers::receive(&core, HOST, event, &json!({"text":"untrusted"}))?;
+    assert!(core.state.notices.lock().is_empty());
+    crate::peers::receive(&core, HOST, event, &json!("notFound"))?;
+    crate::peers::receive(&core, HOST, event, &json!("notFound"))?;
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert!(core.state.notices.lock()[0].text.contains("remote"));
+    let card = core.state.notices.lock()[0].clone();
+    check().await?;
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert_ne!(core.state.notices.lock()[0].title, card.title);
+    crate::errors::dismiss(&core, &card.id)?;
+    check().await?;
+    crate::peers::receive(&core, HOST, event, &json!("signedOut"))?;
+    assert!(core.state.notices.lock().is_empty());
+    crate::peers::receive(&core, HOST, event, &json!("notFound"))?;
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert!(
+        captured
+            .0
+            .lock()
+            .iter()
+            .all(|(_, name, _)| name == "river-pilot-notices")
+    );
+    crate::peers::receive(&core, HOST, event, &json!("connected"))?;
+    assert!(core.state.notices.lock().is_empty());
+    core.state.peers.set_shared(true);
+    crate::peers::receive(&core, HOST, event, &json!("signedOut"))?;
+    assert!(core.state.notices.lock().is_empty());
     Ok(())
 }
 

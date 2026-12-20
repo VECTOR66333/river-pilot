@@ -424,6 +424,111 @@ it('lists each provider as one row that says how it stands, and opens on its set
   );
 });
 
+it('opens a Models dialog for just this provider, including grouped and legacy endpoints', async () => {
+  const providers = own([
+    hosted(),
+    { ...hosted('messages'), api: 'messages' },
+    keyed('other', 'Other'),
+  ]);
+  native.statuses.hosted = { ...signedOut(), signedIn: true, ready: true };
+  host.models.models = [
+    { id: 'hosted/shared', model: 'shared', provider: 'hosted', group: 'hosted', api: 'responses' },
+    {
+      id: 'messages/shared',
+      model: 'shared',
+      endpoint: 'messages',
+      group: 'hosted',
+      api: 'messages',
+    },
+    { id: 'hosted/legacy', model: 'legacy', endpoint: 'hosted', api: 'responses' },
+    { id: 'messages/legacy', model: 'legacy', endpoint: 'messages', api: 'messages' },
+    { id: 'other/shared', provider: 'other', api: 'chat' },
+  ];
+  await show({ providers, signIns: { hosted: signIn } });
+  expect(status('hosted')).toContain('4 models');
+  expect(container.querySelector('.provider-models')).toBeNull();
+  vi.mocked(backend).mockClear();
+  await act(async () => {
+    row('hosted')
+      .querySelector('.provider-chevron')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  const listed = () =>
+    [...container.querySelectorAll('.provider-models dialog[open] li')].map(
+      (item) => item.textContent,
+    );
+  const models = () => container.querySelector<HTMLButtonElement>('.provider-models > button')!;
+  expect(listed()).toEqual([]);
+  await click(models());
+  expect(listed().sort()).toEqual([
+    'hosted/legacy',
+    'hosted/shared',
+    'messages/legacy',
+    'messages/shared',
+  ]);
+  const dialog = row('hosted').querySelector<HTMLDialogElement>('dialog[open]')!;
+  expect(dialog.querySelector('h2')!.textContent).toBe('Hosted models');
+  await press(dialog, 'Escape');
+  await new Promise(requestAnimationFrame);
+  expect(document.activeElement).toBe(models());
+  expect(close).not.toHaveBeenCalled();
+  await openRow('other');
+  expect(listed()).toEqual([]);
+  await click(models());
+  expect(listed()).toEqual(['other/shared']);
+  await click(row('other').querySelector<HTMLButtonElement>('dialog [aria-label="Close"]')!);
+  expect(labelled('other name')).not.toBeNull();
+  expect(listed()).toEqual([]);
+  expect(vi.mocked(backend).mock.calls.some(([method]) => method === 'models')).toBe(false);
+  expect(patches()).toEqual([]);
+});
+
+it('uses the current listing in the read-only dialog and flags results retained after a failure', async () => {
+  const providers = own([keyed('google', 'Google')]);
+  const model = (name: string) => ({
+    id: `google/${name}`,
+    model: name,
+    provider: 'google',
+    endpoint: 'google',
+    api: 'interactions' as const,
+  });
+  const original = Array.from({ length: 24 }, (_, i) => model(`model-${i}`));
+  host.models = { models: original, errors: [] };
+  await show({ providers });
+  await openRow('google');
+  const trigger = row('google').querySelector<HTMLButtonElement>('.provider-models > button')!;
+  const sheet = () => row('google').querySelector<HTMLDialogElement>('dialog[open]')!;
+  expect(trigger.querySelector('.muted')!.textContent).toBe('24');
+  expect(sheet()).toBeNull();
+  await click(trigger);
+  expect(
+    sheet().querySelector('.provider-sheet-body input, .provider-sheet-body button'),
+  ).toBeNull();
+  expect(sheet().querySelectorAll('li')).toHaveLength(24);
+  await press(sheet(), 'Escape');
+  host.models = { models: [...original, model('gemini-4-neon')], errors: [] };
+  await click(labelled('Refresh providers'));
+  expect(status('google')).toContain('25 models');
+  expect(trigger.querySelector('.muted')!.textContent).toBe('25');
+  await click(trigger);
+  expect(sheet().querySelectorAll('li')).toHaveLength(25);
+  expect(sheet().querySelector('[title="google/gemini-4-neon"]')!.textContent).toBe(
+    'gemini-4-neon',
+  );
+  await press(sheet(), 'Escape');
+  host.models = { models: [], errors: [{ endpoint: 'google', error: 'connection refused' }] };
+  await click(labelled('Refresh providers'));
+  await click(trigger);
+  expect(sheet().textContent).toContain('may be out of date');
+  expect(sheet().querySelectorAll('li')).toHaveLength(25);
+  await press(sheet(), 'Escape');
+  host.models = { models: [], errors: [] };
+  await click(labelled('Refresh providers'));
+  expect(status('google')).toBe('No models listed');
+  expect(row('google').querySelector('.provider-models')).toBeNull();
+  expect(patches()).toEqual([]);
+});
+
 it('shows the current plan once and lets the user refresh it without opening a second disclosure', async () => {
   native.statuses.hosted = { ...signedOut(), signedIn: true, ready: true };
   const fallback = vi.mocked(backend).getMockImplementation()!;

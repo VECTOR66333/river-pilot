@@ -239,6 +239,61 @@ struct MultiRelayTests {
 
     // MARK: - MultiRelay multiplexing, routing, isolation & proxy preservation
 
+    @Test func githubStatusAcceptsMissingDetailsAndRejectsUnknownStates() throws {
+        for state in [GitHubCLIStatus.State.notFound, .signedOut, .unavailable] {
+            let wire: JSONValue = ["state": .string(state.rawValue), "checkedAt": "2026-01-01T02:00:00Z"]
+            let status = try wire.decode(GitHubCLIStatus.self)
+            #expect(status.state == state && status.login == nil && status.lastSyncAt == nil)
+        }
+        let unknown: JSONValue = ["state": "future", "checkedAt": "2026-01-01T02:00:00Z"]
+        #expect(throws: DecodingError.self) { try unknown.decode(GitHubCLIStatus.self) }
+    }
+
+    @MainActor
+    @Test func githubStatusRequiresTheCurrentDirectSnapshotAndNeverUsesAProxy() async throws {
+        let socket = ScriptedSocket()
+        let opener = ScriptedOpener()
+        opener.enqueue(socket)
+        let allocator = SlotTokenAllocator()
+        let multi = MultiRelay(timing: storeTiming, allocator: allocator, initialSlots: [
+            InitialSlotSpec(token: allocator.allocate(hostId: "mac", endpointId: nil), hostId: "mac", endpointId: nil, connector: opener)
+        ])
+        let store = ThreadStore(relay: multi)
+        defer { store.stop() }
+        let caps = OSAllocatedBox<JSONValue>([:])
+        socket.responder = { frame in
+            guard frame["call"] == "snapshot" else { return nil }
+            let snapshot: JSONValue = ["threads": [], "items": [], "alerts": [:], "queued": [], "capabilities": caps.value]
+            return ["type": "result", "host": frame["host"]!, "id": frame["id"]!, "result": snapshot]
+        }
+        store.start()
+        socket.deliver(hostsFrame([("mac", "Mac"), ("vm", "VM")]))
+        try #require(await eventually { store.hasCurrentSnapshot("mac") && store.hasCurrentSnapshot("vm") })
+        await #expect(throws: StoreError.self) { try await store.gitHubCLIStatus(host: "mac") }
+        caps.value = ["githubCliStatus": true]
+        store.resync()
+        try #require(await eventually { store.hosts.allSatisfy { $0.syncGeneration == 2 } })
+        await #expect(throws: RelayError.self) { try await store.gitHubCLIStatus(host: "vm") }
+        #expect(!socket.sentFrames.contains { $0["call"] == "github_cli_status" })
+
+        let request = Task { try await store.gitHubCLIStatus(host: "mac") }
+        try #require(await eventually { socket.sentFrames.last?["call"] == "github_cli_status" })
+        let frame = try #require(socket.sentFrames.last)
+        #expect(frame["host"] == "mac" && frame["args"] == [:])
+        let status: JSONValue = ["state": "connected", "login": "octo", "version": "2.0", "path": "/bin/gh",
+            "checkedAt": "2026-01-01T02:00:00.123Z", "lastSyncAt": "2026-01-01T01:00:00Z"]
+        store.resync(host: "mac")
+        try #require(await eventually { store.host("mac")?.syncGeneration == 3 })
+        socket.deliver(["type": "result", "host": "mac", "id": frame["id"]!, "result": status])
+        await #expect(throws: StoreError.self) { try await request.value }
+
+        socket.responder = { frame in ["type": "result", "host": frame["host"]!, "id": frame["id"]!, "result": status] }
+        let checked = try await store.gitHubCLIStatus(host: "mac")
+        #expect(checked.state == .connected && checked.login == "octo")
+        #expect(checked.path == "/bin/gh" && checked.version == "2.0")
+        #expect(ISODate.parse(checked.checkedAt) != nil && ISODate.parse(checked.lastSyncAt) != nil)
+    }
+
     @Test func multiRelayConnectsSimultaneouslyIsolatesDisconnectsAndPrefersDirectOverProxy() async throws {
         let openerA = ScriptedOpener()
         let openerB = ScriptedOpener()
@@ -290,6 +345,7 @@ struct MultiRelayTests {
         let resB = try await multi.call(host: "hB", "ping")
         #expect(resA["via"]?.stringValue == "A")
         #expect(resB["via"]?.stringValue == "B")
+        #expect(try await multi.call(host: "hB", "account_limits")["via"] == "B")
 
         // Event deduplication: an event for hB arriving from A's proxy is dropped while B is direct.
         socketA.deliver(textEvent(host: "hB", threadId: "t-proxy-dup", label: "fromA"))
@@ -318,6 +374,11 @@ struct MultiRelayTests {
         // Calls for hB now fail over to A's proxy.
         let failoverB = try await multi.call(host: "hB", "ping")
         #expect(failoverB["via"]?.stringValue == "A")
+        await #expect(throws: RelayError.self) { try await multi.call(host: "hB", "account_limits") }
+        #expect(!socketA.sentFrames.contains { $0["call"] == "account_limits" })
+        #expect(statusBox.value.slotStates["hB"]?.isDirectRoute == false)
+        await #expect(throws: RelayError.self) { try await multi.gitHubCLIStatus(host: "hB") }
+        #expect(!socketA.sentFrames.contains { $0["call"] == "github_cli_status" })
 
         await multi.close()
     }

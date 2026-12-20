@@ -40,11 +40,24 @@ public struct DashboardPR: Codable, Hashable, Sendable, Identifiable {
     public var mergeQueue: String?
     public var autoMerge: Bool
     public var lastCheckedAt: String?
+    /// A dashboard refresh can return an older GitHub observation. Match the daemon's approval lifetime.
+    public var approvalExpiry: Date? {
+        guard let lastCheckedAt else { return nil }
+        return ISODate.parse(lastCheckedAt)?.addingTimeInterval(600) ?? .distantPast
+    }
     /// Each check by name, where the host lists them.
     public var checkDetails: [PullRequestCheck]? = nil
     public var checkUnavailable: Bool?
+    public var mergeable: String?
+
+    var statusProblem: String? {
+        if checkUnavailable == true { return "Status unavailable" }
+        if mergeable == "CONFLICTING" { return "Conflicts" }
+        return nil
+    }
 
     public var statusLabel: String {
+        if let statusProblem { return statusProblem }
         if mergeQueue == "queued" { return "Queued to merge" }
         if autoMerge { return "Auto-merge on" }
         if isDraft == true { return "Draft" }
@@ -80,9 +93,18 @@ public struct SettledPR: Codable, Hashable, Sendable {
     }
 }
 
-public struct HostedPR: Identifiable, Sendable {
+public struct HostedPR: Identifiable, Sendable, Equatable {
     public let hostId: String
     public let pr: DashboardPR
+    let sourceGeneration: Int?
+    let ownerGeneration: Int?
+
+    init(hostId: String, pr: DashboardPR, sourceGeneration: Int? = nil, ownerGeneration: Int? = nil) {
+        self.hostId = hostId
+        self.pr = pr
+        self.sourceGeneration = sourceGeneration
+        self.ownerGeneration = ownerGeneration
+    }
 
     public var id: String { pr.url }
     public var threadKey: ThreadKey { ThreadKey(host: pr.threadHost ?? hostId, thread: pr.threadId) }
@@ -173,6 +195,7 @@ extension DashboardPR {
     /// Why the pull request itself takes no merge now, whatever its computer can do.
     public var mergeObstacle: String? {
         if !isOpen { return stateBadge.text == "Merged" ? "Already merged." : "This pull request is closed." }
+        if let statusProblem { return statusProblem }
         if isDraft == true { return "A draft cannot be merged." }
         if mergeQueue == "queued" { return "Already in the merge queue." }
         if autoMerge { return "Auto-merge is already on." }

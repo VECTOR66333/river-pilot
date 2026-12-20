@@ -3,6 +3,13 @@ import Foundation
 import Observation
 import os
 
+struct SidebarPosition: Codable, Hashable, Sendable {
+    let key: ThreadKey
+    let placement: Placement
+    var warp: String?
+    var dormant: Bool?
+}
+
 /// One River Pilot host as the phone sees it.
 public struct HostState: Identifiable, Hashable, Sendable {
     public var id: String
@@ -18,9 +25,128 @@ public struct HostState: Identifiable, Hashable, Sendable {
     /// Counts successful snapshots; a transcript loaded under an older
     /// generation is reloaded.
     public var syncGeneration: Int
+    /// Local invalidation counter. Readings live only in the open Usage sheet.
+    public var limitsRevision = 0
+    var syncing = false
+    /// A refresh keeps the last live metadata. On a new connection it is stale until the first reply.
+    var reconnecting = false
+    var hasLiveSnapshot: Bool {
+        online && !reconnecting && !hubCopy && syncGeneration > 0 && snapshot != nil
+    }
+    var hasCurrentSnapshot: Bool { hasLiveSnapshot && !syncing && error == nil }
     /// The snapshot is the copy another computer keeps of this one, read
     /// while this one is away. It may be behind, and nothing can be sent to it.
     public var hubCopy = false
+    /// Only the desktop's order survives an owner-only snapshot. An empty list means
+    /// no order was known; nil means the snapshot supplies its own sidebar.
+    var savedOrder: [SidebarPosition]?
+
+    public var hasSidebarOrder: Bool {
+        if let savedOrder { return !savedOrder.isEmpty }
+        return snapshot?.sidebarThreads?.isEmpty == false
+    }
+
+    mutating func replaceSnapshot(_ next: Snapshot) {
+        if next.sidebarThreads != nil {
+            savedOrder = nil
+        } else if savedOrder == nil {
+            savedOrder = (snapshot?.sidebarThreads ?? []).sorted {
+                ($0.position ?? .max, $0.id, $0.host) < ($1.position ?? .max, $1.id, $1.host)
+            }.map {
+                SidebarPosition(key: ThreadKey(host: $0.host, thread: $0.id), placement: $0.placement, warp: $0.warp)
+            }
+        }
+        // An away copy has the hub's positions, not the owner's.
+        if online { placeRows(in: next) }
+        reconnecting = false
+        snapshot = next
+    }
+
+    private var ownedRows: [String: RiverPilotThread] {
+        var rows: [String: RiverPilotThread] = [:]
+        for row in snapshot?.sidebarThreads ?? [] where row.host == id { rows[row.id] = row.thread }
+        for row in snapshot?.threads ?? [] { rows[row.id] = row }
+        return rows
+    }
+
+    /// The owner numbers each list separately. Undo can restore a previous slot instead of appending.
+    private mutating func placeRows(in next: Snapshot) {
+        guard let savedOrder, !savedOrder.isEmpty else { return }
+        let previous = ownedRows
+        let known = Set(savedOrder.map(\.key))
+        let current = Dictionary(next.threads.map { (ThreadKey(host: id, thread: $0.id), $0) }, uniquingKeysWith: { first, _ in first })
+        func position(_ slot: SidebarPosition) -> Int? { slot.dormant == true ? nil : current[slot.key]?.position }
+        func omitted(_ slot: SidebarPosition) -> Bool {
+            slot.key.host == id && current[slot.key] == nil && next.retiredTitles?[slot.key.thread] == nil
+        }
+        var gaps = Set<Placement>(), placed = Set<String>()
+        let retained = savedOrder.compactMap { slot -> SidebarPosition? in
+            let key = slot.key
+            guard key.host == id, slot.dormant != true else { return slot }
+            if omitted(slot) {
+                gaps.insert(slot.placement)
+                return slot
+            }
+            let row = current[key]
+            if let row, row.placement == slot.placement {
+                placed.insert(row.id)
+                return SidebarPosition(key: key, placement: slot.placement, warp: row.warp)
+            }
+            if let row, row.placement != .retired, row.position == nil { return slot }
+            // A proxy omission can mean a hidden row or a missed deletion. Keep
+            // the slot after a gap for Undo, but never use it to display a row.
+            if gaps.contains(slot.placement) {
+                return SidebarPosition(key: key, placement: slot.placement, warp: slot.warp, dormant: true)
+            }
+            return row == nil || row?.placement == .retired ? SidebarPosition(key: key, placement: .retired, warp: slot.warp) : nil
+        }
+        var groups = Dictionary(grouping: retained, by: \.placement)
+        // A live owner can reorder its own rows, never another computer's slots.
+        // Leave rows without comparable positions in their saved slots too.
+        for place in groups.keys {
+            guard var group = groups[place] else { continue }
+            let slots = group.indices.filter { position(group[$0]) != nil }
+            let local = slots.map { group[$0] }
+            let ranked = local.sorted {
+                (current[$0.key]?.position ?? .max, $0.key.thread) < (current[$1.key]?.position ?? .max, $1.key.thread)
+            }
+            if !hubCopy, snapshot?.sidebarThreads == nil, local.allSatisfy({ previous[$0.key.thread]?.position != nil }),
+               ranked == local.sorted(by: {
+                   (previous[$0.key.thread]?.position ?? .max, $0.key.thread) < (previous[$1.key.thread]?.position ?? .max, $1.key.thread)
+               }) { continue }
+            for (i, row) in zip(slots, ranked) { group[i] = row }
+            groups[place] = group
+        }
+        let changes = next.threads.filter { row in
+            row.placement != .retired && row.position != nil && !placed.contains(row.id)
+        }.sorted { ($0.position ?? .max, $0.id) < ($1.position ?? .max, $1.id) }
+        var arrivals: [SidebarPosition] = []
+        // Only positions from this owner snapshot are comparable. A peer's old
+        // position can be stale after the desktop renumbers the list on Undo.
+        for row in changes {
+            guard let slot = row.position else { continue }
+            let item = SidebarPosition(key: ThreadKey(host: id, thread: row.id), placement: row.placement, warp: row.warp)
+            if !known.contains(item.key) {
+                arrivals.append(item)
+                continue
+            }
+            var group = groups[row.placement] ?? []
+            let prior = group.firstIndex { $0.key == item.key && $0.dormant == true }
+            if let prior { group.remove(at: prior) }
+            let lower = group.lastIndex { (position($0) ?? .max) < slot }.map { $0 + 1 } ?? 0
+            let upper = group.firstIndex { (position($0) ?? .min) > slot } ?? group.endIndex
+            var index = lower <= upper ? min(max(lower, slot), upper) : min(max(0, slot), group.count)
+            // Trust a previous slot only if it fits the current owner neighbors
+            // and the requested rank with or without the omitted rows.
+            if let prior, lower <= prior, prior <= upper {
+                let visible = group[..<prior].count { $0.dormant != true && !omitted($0) }
+                if (visible...prior).contains(slot) { index = prior }
+            }
+            group.insert(item, at: index)
+            groups[row.placement] = group
+        }
+        self.savedOrder = [Placement.active, .backlog, .retired].flatMap { groups[$0] ?? [] } + arrivals
+    }
 
     public init(
         id: String, name: String, online: Bool, lastSeen: Date, snapshot: Snapshot? = nil,
@@ -179,7 +305,7 @@ public struct TranscriptState: Hashable, Sendable {
     public func hash(into hasher: inout Hasher) { hasher.combine(revision) }
 }
 
-public struct ThreadKey: Hashable, Sendable {
+public struct ThreadKey: Codable, Hashable, Sendable {
     public var host: String
     public var thread: String
 
@@ -201,7 +327,7 @@ public final class ThreadStore {
     /// about whether a computer is responding to its peers.
     public private(set) var silentAt: [String: Date] = [:]
     /// Hosts whose initial or refreshed snapshot call is currently in flight.
-    public private(set) var syncingHosts: Set<String> = []
+    public var syncingHosts: Set<String> { Set(hosts.lazy.filter(\.syncing).map(\.id)) }
     public private(set) var transcripts: [ThreadKey: TranscriptState] = [:]
     public private(set) var pending: [ThreadKey: [PendingSend]] = [:]
     /// What the phone is doing with each thread's queued messages (`QueueControl`).
@@ -230,6 +356,8 @@ public final class ThreadStore {
     public internal(set) var moving: Set<ThreadKey> = []
     public let placementUndo = PlacementHistory()
     public var error: String?
+    /// The PR list and Needs you must consult the same refresh results.
+    public let dashboard = DashboardStore()
     public private(set) var dashboardRevision = 0
     /// Raised each time a computer says what it needs of the user changed
     /// (`river-pilot-needs-changed`, `phone_feed.rs`): one request can take
@@ -316,6 +444,9 @@ public final class ThreadStore {
 
     private final class Sync {
         var ready = false
+        var readingPositions = false
+        var positionsChanged = false
+        var forwardedPositions: [String: Int] = [:]
         var buffered: [RuntimeEvent] = []
         var warps: [Warp]?
     }
@@ -491,7 +622,6 @@ public final class ThreadStore {
         for id in ids {
             syncs.removeValue(forKey: id)
             hubCopies.removeValue(forKey: id)
-            syncingHosts.remove(id)
             hostConnections.removeValue(forKey: id)
             silentAt[id] = nil
             let nextGen = cacheGenerations[id, default: 0] + 1
@@ -623,11 +753,11 @@ public final class ThreadStore {
                 let at = now()
                 for index in hosts.indices where hosts[index].online {
                     hosts[index].online = false
+                    hosts[index].syncing = false
                     hosts[index].lastSeen = at
                 }
                 syncs.removeAll()
                 hubCopies.removeAll()
-                syncingHosts.removeAll()
                 for key in Array(loads.keys) { cancelTranscriptLoad(key) }
             }
             connection = state
@@ -648,14 +778,15 @@ public final class ThreadStore {
             for index in hosts.indices {
                 if let info = onlineIds[hosts[index].id] {
                     hosts[index].name = info.name
+                    if !hosts[index].online { hosts[index].reconnecting = true }
                     hosts[index].online = true
                 } else {
                     if let info = away[hosts[index].id] { hosts[index].name = info.name }
                     guard hosts[index].online else { continue }
                     hosts[index].online = false
+                    hosts[index].syncing = false
                     hosts[index].lastSeen = at
                     syncs[hosts[index].id] = nil
-                    syncingHosts.remove(hosts[index].id)
                     for key in Array(loads.keys) where key.host == hosts[index].id { cancelTranscriptLoad(key) }
                 }
             }
@@ -682,6 +813,31 @@ public final class ThreadStore {
         }
     }
 
+    // A forwarded event has the hub's position, not the owner's. Use its metadata,
+    // but ask the owner for a slot when a row arrives or switches lists.
+    private static func applying(
+        _ event: RuntimeEvent, to snapshot: Snapshot, ordered: Bool, sync: Sync, refresh: inout Bool
+    ) -> Snapshot {
+        var event = event
+        if ordered, snapshot.sidebarThreads == nil, let row = event.thread {
+            let old = snapshot.threads.first { $0.id == row.id }
+            event.thread?.position = old?.placement == row.placement ? old?.position : nil
+            let placement = old?.placement ?? (snapshot.retiredTitles?[row.id] == nil ? nil : .retired)
+            // Older direct connections also omit the sidebar. Confirm changed
+            // positions with the owner rather than accepting a hub's slot.
+            let previous = row.position.flatMap { sync.forwardedPositions.updateValue($0, forKey: row.id) }
+            if placement != row.placement {
+                refresh = true
+            } else if let position = row.position {
+                // The first metadata update establishes the hub's coordinates.
+                // A position-only event can be the first move from a legacy host.
+                if let previous { refresh = refresh || position != previous }
+                else if position != old?.position && event.thread == old { refresh = true }
+            }
+        }
+        return SnapshotReducer.apply(snapshot, metadataEvent: event)
+    }
+
     private func receive(host id: String, event: String, payload: JSONValue) {
         guard suppressedHosts[id] == nil else { return }
         if event == "river-pilot-changed" { dashboardRevision += 1 }
@@ -698,6 +854,10 @@ public final class ThreadStore {
             return
         }
         guard let sync = syncs[id] else { return }
+        if event == "river-pilot-limits-changed" {
+            update(host: id) { $0.limitsRevision += 1 }
+            return
+        }
         if event == "river-pilot-warps" {
             guard let warps = try? payload.decode([Warp].self) else { return }
             if sync.ready { update(host: id) { $0.warps = warps } } else { sync.warps = warps }
@@ -724,15 +884,14 @@ public final class ThreadStore {
             return
         }
         let setupCleared = runtime.thread.map { $0.setup == nil && host(id)?.thread($0.id)?.setup != nil } ?? false
-        if runtime.thread != nil {
-            let key = ThreadKey(host: id, thread: runtime.threadId)
-            threadEventEpochs[key, default: 0] += 1
-        }
+        let key = ThreadKey(host: id, thread: runtime.threadId)
+        if runtime.thread != nil { threadEventEpochs[key, default: 0] += 1 }
+        var refresh = false
         update(host: id) { host in
             guard let snapshot = host.snapshot else { return }
-            host.snapshot = SnapshotReducer.apply(snapshot, metadataEvent: runtime)
+            host.snapshot = Self.applying(runtime, to: snapshot, ordered: host.hasSidebarOrder, sync: sync, refresh: &refresh)
         }
-        let key = ThreadKey(host: id, thread: runtime.threadId)
+        if refresh { refreshPositions(id, sync: sync) }
         if setupCleared { reloadTranscript(key) }
         if runtime.item?.kind == .question || runtime.item?.kind == .approval
             || runtime.items != nil || runtime.discarded != nil || runtime.status?.endsTurn == true,
@@ -760,7 +919,9 @@ public final class ThreadStore {
             for index in hosts.indices {
                 guard let snapshot = hosts[index].snapshot else { continue }
                 let next = SnapshotReducer.apply(snapshot, metadataEvent: deletion)
-                if next.sidebarThreads != snapshot.sidebarThreads || next.threads != snapshot.threads {
+                let oldCount = hosts[index].savedOrder?.count
+                hosts[index].savedOrder?.removeAll { $0.key.thread == id }
+                if next.sidebarThreads != snapshot.sidebarThreads || next.threads != snapshot.threads || hosts[index].savedOrder?.count != oldCount {
                     changed.insert(hosts[index].id)
                 }
                 hosts[index].snapshot = next
@@ -827,7 +988,7 @@ public final class ThreadStore {
                 guard host(id)?.online == false else { return }
                 entry.ready = true
                 update(host: id) { host in
-                    host.snapshot = snapshot
+                    host.replaceSnapshot(snapshot)
                     host.questionBatches = snapshot.capabilities?.questionBatches == true
                     host.questionDismiss = snapshot.capabilities?.questionDismiss == true
                     host.warps = snapshot.warps ?? []
@@ -849,26 +1010,63 @@ public final class ThreadStore {
         }
     }
 
+    // A full sync would reload transcripts and invalidate edits. Take only the owner's
+    // positions, and only while the same route and placement are still current.
+    private func refreshPositions(_ id: String, sync: Sync) {
+        if sync.readingPositions {
+            sync.positionsChanged = true
+            return
+        }
+        sync.readingPositions = true
+        Task {
+            let result = try? await relay.call(host: id, "snapshot", args: ["retired": false])
+            sync.readingPositions = false
+            guard syncs[id] === sync else { return }
+            if sync.positionsChanged {
+                sync.positionsChanged = false
+                refreshPositions(id, sync: sync)
+                return
+            }
+            guard let result, let owner = try? result.decode(Snapshot.self), owner.capabilities?.commands != false,
+                  var next = host(id)?.snapshot else { return }
+            let rows = Dictionary(owner.threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for i in next.threads.indices {
+                let row = next.threads[i]
+                if let confirmed = rows[row.id], confirmed.placement == row.placement, let position = confirmed.position {
+                    next.threads[i].position = position
+                }
+            }
+            update(host: id) { $0.replaceSnapshot(next) }
+            if let cacheDirectory, let host = host(id) { SavedSidebar.save(host, in: cacheDirectory, at: now()) }
+        }
+    }
+
     private func sync(_ id: String) {
         let entry = Sync()
         syncs[id] = entry
-        syncingHosts.insert(id)
-        update(host: id) { $0.error = nil }
+        update(host: id) { host in
+            host.syncing = true
+            host.error = nil
+        }
         Task {
             defer { drainPlacementUndos() }
             do {
                 let result = try await relay.call(host: id, "snapshot", args: ["retired": false])
                 guard syncs[id] === entry else { return }
                 let decoded = try result.decode(Snapshot.self)
-                var snapshot = entry.buffered.reduce(decoded) { SnapshotReducer.apply($0, metadataEvent: $1) }
+                let ordered = host(id)?.hasSidebarOrder == true
+                var refresh = false
+                var snapshot = entry.buffered.reduce(decoded) {
+                    Self.applying($1, to: $0, ordered: ordered, sync: entry, refresh: &refresh)
+                }
                 for thread in deletedThreads {
                     snapshot = SnapshotReducer.apply(snapshot, metadataEvent: RuntimeEvent(kind: "threadDeleted", threadId: thread, deleted: true))
                 }
                 entry.ready = true
                 entry.buffered = []
-                syncingHosts.remove(id)
                 update(host: id) { host in
-                    host.snapshot = snapshot
+                    host.syncing = false
+                    host.replaceSnapshot(snapshot)
                     host.questionBatches = snapshot.capabilities?.questionBatches == true
                     host.questionDismiss = snapshot.capabilities?.questionDismiss == true
                     host.warps = entry.warps ?? snapshot.warps ?? []
@@ -881,6 +1079,7 @@ public final class ThreadStore {
                 }
                 reconcileUnconfirmedModelChanges(host: id, snapshot: snapshot)
                 if let cacheDirectory, let host = host(id) { SavedSidebar.save(host, in: cacheDirectory, at: now()) }
+                if refresh { refreshPositions(id, sync: entry) }
                 onHostSynced?(id)
                 for key in composers.keys where key.host == id {
                     pruneAnswers(key, snapshot, reconcileUnknown: true)
@@ -904,10 +1103,33 @@ public final class ThreadStore {
             } catch {
                 guard syncs[id] === entry else { return }
                 syncs[id] = nil
-                syncingHosts.remove(id)
-                update(host: id) { $0.error = "Could not load threads: \(error.localizedDescription)" }
+                update(host: id) { host in
+                    host.syncing = false
+                    host.error = "Could not load threads: \(error.localizedDescription)"
+                }
             }
         }
+    }
+
+    /// Drop replies that crossed a reconnect, resync or account change.
+    public func accountLimits(host id: String) async -> [ProviderLimits]? {
+        guard let owner = host(id), !owner.hubCopy, owner.snapshot?.capabilities?.accountLimits == true,
+            hasCurrentSnapshot(id), let sync = syncs[id],
+            let reply = try? await call(host: id, "account_limits"), !Task.isCancelled,
+            syncs[id] === sync, hasCurrentSnapshot(id), host(id)?.limitsRevision == owner.limitsRevision,
+            let providers = try? reply["providers"]?.decode([ProviderLimits].self), providers.allSatisfy(\.valid)
+        else { return nil }
+        return providers
+    }
+
+    public func gitHubCLIStatus(host id: String) async throws -> GitHubCLIStatus {
+        guard let relay = relay as? MultiRelay, let sync = syncs[id], hasCurrentSnapshot(id),
+            let host = host(id), !host.hubCopy, host.snapshot?.capabilities?.githubCliStatus == true
+        else { throw StoreError.hostNotReady }
+        guard let status = try await withRouteTimeout(.seconds(20), { try await relay.gitHubCLIStatus(host: id) }),
+            syncs[id] === sync, hasCurrentSnapshot(id)
+        else { throw StoreError.hostNotReady }
+        return status
     }
 
     public func dashboard(host id: String, open: [String] = []) async throws -> MobileDashboard {
@@ -1078,7 +1300,7 @@ public final class ThreadStore {
             "read_image",
             args: ["path": .string(path), "cwd": .string(cwd)]
         )
-        return try result.decode(ImageDocument.self).image()
+        return try await HostImage.decode(result)
     }
 
     /// Reads a bounded preview of a non-image attachment on `host`'s disk (`read_attachment_preview`).
@@ -1095,6 +1317,16 @@ public final class ThreadStore {
         if let known { args["known"] = .string(known) }
         let result = try await relay.call(host: host, "read_attachment_preview", args: .object(args))
         return try result.decode(AttachmentPreviewReply.self).toPreview()
+    }
+
+    public func canDownloadAttachments(host id: String) -> Bool {
+        hasCurrentSnapshot(id) && host(id)?.snapshot?.capabilities?.attachmentSlices == true
+    }
+
+    /// Never export a bounded `read_attachment_preview` response as the original.
+    public func downloadAttachment(host: String, attachment: Attachment, cwd: String) async throws -> AttachmentFile? {
+        guard canDownloadAttachments(host: host) else { return nil }
+        return try await AttachmentFile.download(attachment, host: host, cwd: cwd, relay: relay)
     }
 
     /// Reads one bounded byte slice (`<= 2 MiB`) of a verified video file (`read_media_slice`).
@@ -1177,7 +1409,7 @@ public final class ThreadStore {
 
     /// Whether a snapshot request is actively in flight for `id`.
     public func isSyncing(host id: String) -> Bool {
-        syncingHosts.contains(id)
+        host(id)?.syncing == true
     }
 
     /// Events the host's sync cache is behind the announced head, or 0.
@@ -1200,7 +1432,42 @@ public final class ThreadStore {
             self.error = error.localizedDescription
             throw error
         }
+        if case .moveWarp(let warp, let placement, let before) = action {
+            moveSavedWarp(host: host, warp: warp, placement: placement, before: before)
+        }
         if let event = action.usageEvent { onUsage?(event) }
+    }
+
+    /// A proxy acknowledges the move but returns only changed rows it owns. Move the
+    /// displayed block without handing the rest of the sidebar to another computer.
+    private func moveSavedWarp(host id: String, warp: String, placement: Placement, before: String?) {
+        guard let saved = host(id)?.savedOrder, !saved.isEmpty else { return }
+        let rows = ThreadGrouping.byWarp(hosts: hosts, preferredOrderingHost: id).flatMap(\.rows)
+        let live = Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0.thread) })
+        // The desktop moves absent members too. Use the last known warp only for missing rows.
+        var slots = saved.map { slot in
+            var slot = slot
+            if let row = live[slot.key] { slot.warp = row.warp }
+            return slot
+        }
+        // A new row can already be visible while its owner position is still pending.
+        let known = Set(saved.filter { $0.dormant != true }.map(\.key))
+        for row in rows where row.hostId == id && row.thread.placement == placement && !known.contains(row.key) {
+            slots.append(SidebarPosition(key: row.key, placement: placement, warp: row.thread.warp))
+        }
+        func eligible(_ slot: SidebarPosition) -> Bool {
+            slot.dormant != true && slot.placement == placement && (live[slot.key]?.placement ?? slot.placement) == placement
+        }
+        let block = slots.filter { eligible($0) && $0.warp == warp }
+        var order = slots.filter { !eligible($0) || $0.warp != warp }
+        let anchor = before.map { ThreadKey(host: id, thread: $0) }
+        let target = order.first { eligible($0) && $0.key == anchor }?.warp
+        let index = order.firstIndex { eligible($0) && ($0.key == anchor || (target != nil && $0.warp == target)) }
+        order.insert(contentsOf: block, at: index ?? order.endIndex)
+        update(host: id) { $0.savedOrder = order }
+        if let cacheDirectory, let host = host(id) {
+            SavedSidebar.save(host, in: cacheDirectory, at: host.online ? now() : host.lastSeen)
+        }
     }
 
     @discardableResult
@@ -1864,7 +2131,7 @@ public final class ThreadStore {
     /// before an answer can reach the computer that asked.
     public func hasCurrentSnapshot(_ id: String) -> Bool {
         guard !stopped, connectionState(for: id) == .open, let host = host(id) else { return false }
-        return host.online && host.error == nil && host.syncGeneration > 0 && host.snapshot != nil && syncs[id]?.ready == true
+        return host.hasCurrentSnapshot && syncs[id]?.ready == true
     }
 
     /// Retains the visible transcript and refreshes stale data without clearing it.
@@ -1973,6 +2240,7 @@ public final class ThreadStore {
         guard let cacheDirectory else { return }
         for index in hosts.indices where hosts[index].syncGeneration == 0 {
             hosts[index].snapshot = nil
+            hosts[index].savedOrder = nil
         }
         let live = openedCaches.compactMap { entry in entry.cache.cache.map { (host: entry.host, cache: $0) } }
         let open = Set(live.flatMap { entry in ["", "-wal", "-shm"].map { "\(entry.host).sqlite\($0)" } })

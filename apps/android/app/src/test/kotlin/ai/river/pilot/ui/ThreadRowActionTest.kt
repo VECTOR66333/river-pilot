@@ -32,8 +32,6 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeLeft
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -81,45 +79,63 @@ class ThreadRowActionTest {
     }
 
     @Test
-    fun projectStatusCountsStayAtTheTrailingEdgeWithOrWithoutAnArrangeButton() {
+    fun projectStatusCountsStayInlineAndHideUnreadUntilCollapsed() {
         val working = RiverPilotThread("chief", "Chief of Staff", "", "", Placement.Active, 0, status = ThreadStatus.Running, unread = false)
+        val unread = RiverPilotThread("notes", "Notes", "", "", Placement.Active, 1, status = ThreadStatus.Idle, unread = true)
         val row = ThreadRow("mac", "Mac", true, working, Attention.Running, null)
-        val staff = WarpSection("staff", "mac", "staff", Placement.Active, "Staff", 1, listOf(row))
+        val unreadRow = ThreadRow("mac", "Mac", true, unread, Attention.Unread, null)
+        val staff = WarpSection("staff", "mac", "staff", Placement.Active, "Staff", 1, listOf(row, unreadRow))
         val section = mutableStateOf(staff)
-        val editable = mutableStateOf(false)
-        compose.setContent { RiverPilotTheme { ProjectHeader(section.value, editable.value, setOf(row.hostId), onToggle = {}) {} } }
+        val collapsed = mutableStateOf(false)
+        val startable = mutableStateOf(false)
+        compose.setContent {
+            RiverPilotTheme {
+                ProjectHeader(
+                    section.value,
+                    canArrange = true,
+                    liveHosts = setOf(row.hostId),
+                    collapsed = collapsed.value,
+                    onToggle = {},
+                    onStart = if (startable.value) ({}) else null,
+                ) {}
+            }
+        }
         val count = compose.onNodeWithContentDescription("1 Working", useUnmergedTree = true)
         val end = compose.onRoot().getBoundsInRoot().right.value
-        assertEquals(16f, end - count.getBoundsInRoot().right.value, 1f)
+        assertEquals(14f, end - count.getBoundsInRoot().right.value, 1f)
+        compose.onNodeWithContentDescription("1 Unread", useUnmergedTree = true).assertDoesNotExist()
 
         compose.runOnIdle {
             val waiting = row.copy(thread = working.copy(id = "review", status = ThreadStatus.Waiting), attention = Attention.Waiting)
-            section.value = staff.copy(title = "Website Development", rows = listOf(waiting, row))
-            editable.value = true
+            section.value = staff.copy(title = "Website Development", rows = listOf(waiting, row, unreadRow))
+            startable.value = true
+            collapsed.value = true
         }
-        val menu = compose.onNodeWithTag("arrange-staff").getBoundsInRoot()
-        assertTrue((menu.right - menu.left).value >= 48f)
-        assertEquals(8f, menu.left.value - count.getBoundsInRoot().right.value, 1f)
+        val add = compose.onNodeWithTag("new-in-staff").getBoundsInRoot()
+        assertTrue((add.right - add.left).value >= 44f)
+        val unreadCount = compose.onNodeWithContentDescription("1 Unread", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(8f, add.left.value - unreadCount.getBoundsInRoot().right.value, 1f)
+        val workingBounds = count.getBoundsInRoot()
+        val waitingBounds = compose.onNodeWithContentDescription("1 Needs you", useUnmergedTree = true).getBoundsInRoot()
+        assertTrue(workingBounds.right.value < waitingBounds.left.value)
     }
 
     @Test
-    fun swipeOnlyRevealsActionsAndMenuAndTalkBackUseTheSameCommands() {
+    fun rowsHaveNoSwipeActionsAndMenuAndTalkBackUseTheSameCommands() {
         val running = RiverPilotThread("review", "Review", "", "", Placement.Active, 0, status = ThreadStatus.Running, unread = true)
         val row = mutableStateOf(ThreadRow("mac", "Mac", true, running, Attention.Running, null))
         val actions = mutableListOf<Action>()
-        var opened = false
         compose.setContent {
             RiverPilotTheme {
                 ThreadRowView(row.value, depth = 0, showHost = false, online = true,
-                    onOpen = { opened = true }, onAction = { actions.add(it) })
+                    onOpen = {}, onAction = { actions.add(it) })
             }
         }
         val target = compose.onNodeWithTag("thread-review")
-        target.performTouchInput { swipeLeft() }
-        compose.waitForIdle()
-        assertTrue(actions.isEmpty())
-        assertTrue(!opened)
-        compose.onNodeWithTag("row-stop").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("row-read").assertDoesNotExist()
+        compose.onNodeWithTag("row-stop").assertDoesNotExist()
+        target.performSemanticsAction(SemanticsActions.OnLongClick)
+        compose.onNodeWithText("Stop").assertIsDisplayed().performClick()
         assertEquals(listOf(Action.Stop("review")), actions)
         target.performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithText("Mark as read").performClick()

@@ -203,6 +203,19 @@ struct SettingsView: View {
                     .accessibilityIdentifier("computer-menu-\(host.id)")
                 }
             }
+            if host.id == shownHostId, direct, !model.isSample, !host.hubCopy,
+                model.directHostIds?.contains(host.id) == true, model.store.hasCurrentSnapshot(host.id),
+                host.snapshot?.capabilities?.accountLimits == true
+            {
+                AccountLimitsRow(store: model.store, host: host.id, name: host.name)
+                    .id([host.syncGeneration, host.limitsRevision])
+                    .id(ObjectIdentifier(model.store))
+            }
+            if direct, !model.isSample, !host.hubCopy, model.pairingStatuses[host.id]?.isDirectRoute == true,
+                model.store.hasCurrentSnapshot(host.id), host.snapshot?.capabilities?.githubCliStatus == true {
+                GitHubStatusRow(store: model.store, host: host)
+                    .id(host.syncGeneration)
+            }
             if connecting {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
@@ -272,6 +285,233 @@ struct SettingsView: View {
         }
         .listRowBackground(Theme.Palette.card)
         .labelStyle(SettingsLabelStyle())
+    }
+}
+
+private struct AccountLimitsRow: View {
+    let store: ThreadStore
+    let host: String
+    let name: String
+    @State private var showing = false
+
+    var body: some View {
+        Button { showing = true } label: {
+            HStack {
+                Text("Usage").font(.subheadline.weight(.medium))
+                Spacer()
+                Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Usage for \(name)")
+        .accessibilityIdentifier("account-limits-\(host)")
+        .sheet(isPresented: $showing) {
+            AccountLimitsSheet(store: store, host: host, name: name)
+        }
+    }
+}
+
+private struct AccountLimitsSheet: View {
+    let store: ThreadStore
+    let host: String
+    let name: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var request: UUID? = UUID()
+    @State private var providers: [ProviderLimits]?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    Text(verbatim: name).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if request != nil {
+                        ProgressView("Loading usage")
+                    } else if let providers {
+                        if providers.isEmpty { Text("No accounts reporting usage").foregroundStyle(.secondary) }
+                        ForEach(providers.indices, id: \.self) { index in
+                            ProviderUsage(reading: providers[index])
+                        }
+                    } else {
+                        Text("Usage unavailable").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, Theme.Metrics.margin)
+                .padding(.bottom, 16)
+            }
+            .background(Theme.Palette.page)
+            .navigationTitle("Usage")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly)
+                        .accessibilityIdentifier("account-limits-close")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Refresh usage", systemImage: "arrow.clockwise") {
+                        providers = nil
+                        request = UUID()
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(request != nil)
+                    .accessibilityIdentifier("account-limits-refresh")
+                }
+            }
+        }
+        .tint(.primary)
+        .presentationDetents([.fraction(0.72), .large])
+        .presentationDragIndicator(.visible)
+        .task(id: request) {
+            guard let pending = request else { return }
+            let result = await store.accountLimits(host: host)
+            guard !Task.isCancelled, pending == request else { return }
+            providers = result
+            request = nil
+        }
+    }
+}
+
+struct ProviderUsage: View {
+    let reading: ProviderLimits
+    @State private var lastReset = Date.distantPast
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(verbatim: reading.provider).font(.headline).accessibilityAddTraits(.isHeader)
+            if let windows = reading.windows, !windows.isEmpty {
+                ForEach(windows.indices, id: \.self) { index in
+                    meter(windows[index])
+                }
+            } else if reading.credits == nil {
+                Text(reading.windows == nil ? "Usage unavailable" : "No usage limits").foregroundStyle(.secondary)
+            }
+            if let credits = reading.credits {
+                let value: Text = if credits.unlimited { Text("Unlimited") }
+                    else if let balance = credits.balance { Text(verbatim: balance) }
+                    else { Text(credits.hasCredits ? "Available" : "None") }
+                line(Text("Credits remaining"), value: value)
+                    .accessibilityElement(children: .combine)
+            }
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Theme.Palette.card, in: Theme.shape(Theme.Radius.card))
+    }
+
+    private func meter(_ window: ProviderLimits.Window) -> some View {
+        let remaining = window.remaining(at: max(lastReset, .now))
+        let title = Text(verbatim: [window.pool, window.label].compactMap { $0 }.joined(separator: " · "))
+        return VStack(alignment: .leading, spacing: 5) {
+            if let remaining {
+                line(title, value: Text("\(remaining)% left"))
+                ProgressView(value: Double(remaining), total: 100)
+                    .progressViewStyle(.linear)
+                    .tint(Theme.Palette.accent)
+                    .accessibilityHidden(true)
+                if let reset = window.reset {
+                    Text("Resets \(reset.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                line(title, value: Text("Refresh to update").foregroundStyle(.secondary))
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .task(id: window.reset) {
+            guard let reset = window.reset, remaining != nil else { return }
+            // Invalidate just this reading at its deadline, without polling the host.
+            do {
+                while reset > .now {
+                    try await Task.sleep(for: .seconds(max(0, reset.timeIntervalSinceNow)))
+                }
+                lastReset = .now
+            } catch { return }
+        }
+    }
+
+    private func line(_ title: Text, value: Text) -> some View {
+        let amount = value.fontWeight(.semibold).monospacedDigit()
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline) {
+                title
+                Spacer()
+                amount
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                title
+                amount
+            }
+        }
+    }
+}
+
+private struct GitHubStatusRow: View {
+    let store: ThreadStore
+    let host: HostState
+    @State private var attempt = 0
+    @State private var checking = true
+    @State private var status: GitHubCLIStatus?
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                if !checking {
+                    if let guidance { Text(guidance).fixedSize(horizontal: false, vertical: true) }
+                    if let version = status?.version { LabeledContent("Version", value: version) }
+                    if let path = status?.path { LabeledContent("Path", value: path).textSelection(.enabled) }
+                    if let checked = ISODate.parse(status?.checkedAt) {
+                        LabeledContent("Checked", value: checked.formatted())
+                    }
+                    LabeledContent("Last successful PR sync", value: ISODate.parse(status?.lastSyncAt)?.formatted() ?? "Unknown")
+                }
+                Button("Check again") {
+                    checking = true
+                    attempt += 1
+                }
+                .buttonStyle(.borderless)
+                .disabled(checking)
+                .accessibilityIdentifier("github-check-\(host.id)")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            HStack(spacing: 6) {
+                Image(.threadGitHub).resizable().frame(width: 14, height: 14)
+                Text("GitHub CLI")
+                Spacer(minLength: 4)
+                Text(verbatim: checking ? "Checking…" : summary).foregroundStyle(.secondary)
+            }
+        }
+        .font(.footnote)
+        .accessibilityIdentifier("github-status-\(host.id)")
+        .task(id: attempt) {
+            checking = true
+            let result = try? await store.gitHubCLIStatus(host: host.id)
+            guard !Task.isCancelled, store.host(host.id)?.syncGeneration == host.syncGeneration else { return }
+            status = result
+            checking = false
+        }
+    }
+
+    private var summary: String {
+        switch status?.state ?? .unavailable {
+        case .connected: status?.login.map { "Connected · @\($0)" } ?? "Connected"
+        case .notFound: "Not found"
+        case .signedOut: "Signed out"
+        case .unavailable: "Status unavailable"
+        }
+    }
+
+    private var guidance: String? {
+        switch status?.state ?? .unavailable {
+        case .connected: nil
+        case .notFound: "Install GitHub CLI on \(host.name) or add gh to its PATH."
+        case .signedOut: "Run gh auth login in a terminal on \(host.name), then check again."
+        case .unavailable: "Check that \(host.name) can reach GitHub, then try again."
+        }
     }
 }
 

@@ -11,6 +11,8 @@
 //! for that same sign-in without flickering while still clearing immediately
 //! on sign-out or sign-in change.
 
+pub(crate) mod phone;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, SecondsFormat};

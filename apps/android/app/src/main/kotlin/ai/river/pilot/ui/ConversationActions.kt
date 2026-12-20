@@ -8,11 +8,6 @@ import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.placementActions
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LocalContentColor
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -55,19 +50,14 @@ internal fun ConversationActions(
                 .filterNot { it.placement == Placement.Active }
         } else emptyList()
     if (actions.isEmpty() && !thread.isRunning) return
-    HorizontalDivider()
+    PilotMenuDivider()
     for (action in actions) {
         val target = action.placement
         val enabled = action.enabled && !transientInput
-        DropdownMenuItem(
-            text = {
-                Text(
-                    placementLabel(target),
-                    color =
-                        if (enabled && target == Placement.Retired) MaterialTheme.colorScheme.error
-                        else LocalContentColor.current,
-                )
-            },
+        PilotMenuItem(
+            target.menuGlyph,
+            placementLabel(target),
+            destructive = target == Placement.Retired,
             enabled = enabled,
             onClick = {
                 dismiss()
@@ -87,13 +77,10 @@ internal fun ConversationActions(
 
 @Composable
 internal fun ForceStopMenuItem(online: Boolean, onForceStop: () -> Unit) {
-    DropdownMenuItem(
-        text = {
-            Text(
-                stringResource(R.string.conversation_force_stop),
-                color = if (online) MaterialTheme.colorScheme.error else LocalContentColor.current,
-            )
-        },
+    PilotMenuItem(
+        ThreadGlyph.Stop,
+        stringResource(R.string.conversation_force_stop),
+        destructive = true,
         onClick = onForceStop,
         enabled = online,
         modifier = Modifier.testTag("force-stop"),

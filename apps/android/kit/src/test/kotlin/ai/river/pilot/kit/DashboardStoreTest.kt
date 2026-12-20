@@ -321,6 +321,143 @@ class DashboardStoreTest {
     }
 
     @Test
+    fun failedReporterInvalidatesOnlyItsRowsAndPreventsMergingUntilRecovery() = runTest {
+        val linked = pr("https://github.com/acme/repo/pull/9", threadHost = Fixtures.MINI)
+        val local = pr("https://github.com/acme/repo/pull/10")
+        var failMac = false
+        val harness =
+            Harness(
+                this,
+                responder = { frame ->
+                    val mac = frame.getValue("host").jsonPrimitive.content == Fixtures.MAC
+                    when (frame.getValue("call").jsonPrimitive.content) {
+                        "snapshot" -> FakeHost.result(frame, dashboardCapableSnapshot())
+                        "dashboard" ->
+                            when {
+                                mac && failMac -> FakeHost.error(frame, "offline")
+                                mac -> FakeHost.result(frame, dashboard(listOf(linked)))
+                                else -> FakeHost.result(frame, dashboard(listOf(local)))
+                            }
+                        else -> FakeHost.responder()(frame)
+                    }
+                },
+            )
+        harness.connect(this)
+        val board = DashboardStore()
+        val store = harness.store
+        fun row(pr: DashboardPR) = board.pullRequests(store).single { it.pr.url == pr.url }
+        board.refresh(store)
+        val target = checkNotNull(board.target(row(linked), store))
+        failMac = true
+        board.refresh(store)
+        assertEquals(PullRequestStage.Blocked, row(linked).pr.stage)
+        assertEquals(listOf(PullRequestBadge.Unavailable), row(linked).pr.badges)
+        assertEquals(PullRequestStage.Ready, row(local).pr.stage)
+        board.merge(target, MergeMethod.Squash, store)
+        assertTrue(harness.socket.calls("merge_pr").isEmpty())
+        failMac = false
+        board.refresh(store)
+        assertEquals(PullRequestStage.Ready, row(linked).pr.stage)
+        assertEquals(target, board.target(row(linked), store))
+    }
+
+    @Test
+    fun newerReplicaNeedsCurrentOwnerAndReporterEvenWhenTheirRowsDoNotChange() = runTest {
+        val linked = pr("https://github.com/acme/repo/pull/9", threadHost = Fixtures.MINI)
+        val owner = linked.copy(threadHost = null, lastCheckedAt = "2026-04-01T09:00:00Z")
+        var failOwner = false
+        val harness =
+            Harness(
+                this,
+                responder = { frame ->
+                    val mini = frame.getValue("host").jsonPrimitive.content == Fixtures.MINI
+                    when (frame.getValue("call").jsonPrimitive.content) {
+                        "snapshot" -> FakeHost.result(frame, dashboardCapableSnapshot())
+                        "dashboard" ->
+                            when {
+                                mini && failOwner -> FakeHost.error(frame, "offline")
+                                mini -> FakeHost.result(frame, dashboard(listOf(owner)))
+                                else -> FakeHost.result(frame, dashboard(listOf(linked)))
+                            }
+                        else -> FakeHost.responder()(frame)
+                    }
+                },
+            )
+        harness.connect(this)
+        val board = DashboardStore()
+        val store = harness.store
+        fun row() = board.pullRequests(store).single()
+        board.refresh(store)
+        assertEquals(linked, row().pr)
+        val target = checkNotNull(board.target(row(), store))
+        failOwner = true
+        board.refresh(store)
+        assertEquals(Fixtures.MAC, row().hostId)
+        assertEquals(PullRequestBadge.Unavailable, row().pr.statusProblem)
+        board.merge(target, MergeMethod.Squash, store)
+        assertTrue(harness.socket.calls("merge_pr").isEmpty())
+        failOwner = false
+        board.refresh(store)
+        assertEquals(linked, row().pr)
+
+        for (computer in listOf(Fixtures.MINI, Fixtures.MAC)) {
+            store.resync(computer)
+            runCurrent()
+            assertEquals(PullRequestStage.Blocked, row().pr.stage)
+            assertEquals(null, board.target(HostedPR(Fixtures.MAC, linked), store))
+            board.refresh(store)
+            assertEquals(linked, row().pr)
+        }
+    }
+
+    @Test
+    fun tiedReplicasPreferConflictOrUnavailableRegardlessOfHostOrdering() = runTest {
+        val ready = pr("https://github.com/acme/repo/pull/9", threadHost = Fixtures.MINI)
+        val conflict = ready.copy(mergeable = "CONFLICTING")
+        val unavailable = ready.copy(checkUnavailable = true)
+        var mac: DashboardPR? = ready
+        var mini = conflict
+        val harness =
+            Harness(
+                this,
+                responder = { frame ->
+                    val row =
+                        if (frame.getValue("host").jsonPrimitive.content == Fixtures.MAC) mac
+                        else mini
+                    when (frame.getValue("call").jsonPrimitive.content) {
+                        "snapshot" -> FakeHost.result(frame, dashboardCapableSnapshot())
+                        "dashboard" -> if (row == null) FakeHost.error(frame, "offline") else FakeHost.result(frame, dashboard(listOf(row)))
+                        else -> FakeHost.responder()(frame)
+                    }
+                },
+            )
+        harness.connect(this)
+        val board = DashboardStore()
+        for (blocked in listOf(conflict, unavailable)) {
+            for (first in listOf(false, true)) {
+                mac = if (first) blocked else ready
+                mini = if (first) ready else blocked
+                board.refresh(harness.store)
+                assertEquals(blocked, board.pullRequests(harness.store).single().pr)
+            }
+        }
+        mac = ready
+        mini = ready
+        board.refresh(harness.store)
+        mac = null
+        board.refresh(harness.store)
+        val owner = board.pullRequests(harness.store).single()
+        assertEquals(Fixtures.MINI, owner.hostId)
+        assertEquals(ready, owner.pr)
+        assertTrue(board.target(owner, harness.store) != null)
+
+        mac = ready.copy(lastCheckedAt = "2026-04-01T11:00:00Z")
+        mini = conflict
+        board.refresh(harness.store)
+        assertEquals(mac, board.pullRequests(harness.store).single().pr)
+    }
+
+    @Test
     fun delayedDashboardCannotUndoAConfirmedMergeQueueOrAutoMerge() = runTest {
         for ((wire, expected) in
             listOf("queued" to MergeOutcome.Queued, "armed" to MergeOutcome.Armed)) {

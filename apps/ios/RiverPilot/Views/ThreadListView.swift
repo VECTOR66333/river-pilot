@@ -572,9 +572,10 @@ struct ThreadListView: View {
             }
             Divider()
         }
-        // The sheet starts on the computer whose order the list follows, and lets the user pick another.
+        // Start on the selected computer, not the sleeping desktop that may order the list.
         let arrangeable = arrangeableHosts
-        if let first = arrangeable.first(where: { $0.id == (model.isUnifiedSidebar ? model.unifiedOrderingHost : model.orderingHost) }) ?? arrangeable.first {
+        let selected = model.selectedHost?.id
+        if let first = arrangeable.first(where: { $0.id == selected }) ?? arrangeable.first {
             Button("Arrange warps…", systemImage: "arrow.up.arrow.down") {
                 arranging = WarpArrangement(store: model.store, hostId: first.id, placement: placement)
             }

@@ -18,6 +18,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /**
@@ -252,6 +253,40 @@ class MoveTest {
                 next.cancel()
             }
         }
+
+    @Test
+    fun theFinalUploadAckSucceedsEvenWhenItImmediatelyTriggersTheSwap() = runTest {
+        val onWss = ScriptedSocket()
+        onWss.responder = { frame ->
+            when (frame.getValue("call").jsonPrimitive.content) {
+                "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
+                "save_attachment" -> null
+                else -> FakeHost.responder()(frame)
+            }
+        }
+        wssRoute.scripts += wssWelcome(IrohOffer.Offered(iroh), onWss)
+        val allowed = CompletableDeferred<Unit>()
+        val onIroh = ScriptedSocket()
+        irohRoute.scripts += listOf(FakeIrohRoute.Step.Await(allowed), irohWelcome(onIroh))
+        running(linked(v1)) { relay ->
+            val store = ThreadStore(relay, backgroundScope, StandardTestDispatcher(testScheduler), prefetchLimit = 0)
+            store.start()
+            onWss.deliver(FakeHost.hostsFrame)
+            runCurrent()
+            val file = Attachment("/data/file", "file", "text/plain")
+            val saved = async { store.saveAttachment(Fixtures.MAC, "file", "text/plain", byteArrayOf(1)) }
+            runCurrent()
+            val upload = onWss.calls("save_attachment").single()
+            allowed.complete(Unit)
+            runCurrent()
+            assertFalse(onWss.closed)
+            onWss.deliver(FakeHost.result(upload, file.toJson()))
+            runCurrent()
+            assertTrue(onWss.closed)
+            assertEquals(file, saved.await())
+            assertTrue(onIroh.calls("save_attachment").isEmpty())
+        }
+    }
 
     @Test
     fun aCallMadeWhileThePhoneSwapsWaitsForIrohAndIsNeverTurnedAway() = runTest {

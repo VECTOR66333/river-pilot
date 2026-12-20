@@ -19,6 +19,31 @@ data class AnswerLinks(
     val questions: Map<String, AnswerLink>,
 )
 
+/** What a finished turn took, for the footer line under its last reply (matching iOS TurnTotals). */
+data class TurnTotals(
+    val startedAt: String?,
+    val endedAt: String?,
+    val tools: Int,
+) {
+    val durationMillis: Long?
+        get() {
+            val start = startedAt?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: return null
+            val end = endedAt?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: return null
+            return (end - start).takeIf { it >= 0 }
+        }
+
+    /** "19 min. · 2 tool calls"; null when neither duration nor tools are known. */
+    val label: String?
+        get() {
+            val parts =
+                listOfNotNull(
+                    durationMillis?.let { TurnReading.formatWorkLength(it) },
+                    tools.takeIf { it > 0 }?.let { if (it == 1) "1 tool call" else "$it tool calls" },
+                )
+            return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        }
+}
+
 /**
  * How a turn reads in the conversation, as the desktop draws it: which reply concludes a turn's
  * work (`src/transcriptView.ts`), which message answers which (`src/answers.ts`), and one line
@@ -157,6 +182,87 @@ object TurnReading {
             }
             return (listOfNotNull(lead) + outcomes).joinToString(" · ")
         }
+
+        /** Compact iOS-style work pill label: "Worked 11 min. · ran 2 commands" or "2 min. so far · …". */
+        fun summaryLabel(running: Boolean, nowMillis: Long): String {
+            val lead =
+                if (running) {
+                    start?.let { "${formatWorkLength(maxOf(end ?: nowMillis, nowMillis) - it)} so far" }
+                        ?: "Working"
+                } else {
+                    if (start != null && end != null) "Worked ${formatWorkLength((end - start).coerceAtLeast(1000))}"
+                    else "Worked"
+                }
+            return (listOf(lead) + outcomes).joinToString(" · ")
+        }
+    }
+
+    /** Totals for each finished turn that ran tools, keyed by the turn's last entry ID. */
+    fun turnTotals(
+        entries: List<TranscriptEntry>,
+        workActivities: Map<String, WorkActivity>,
+        running: Boolean,
+    ): Map<String, TurnTotals> {
+        val footers = HashMap<String, TurnTotals>()
+        var open = false
+        var start: String? = null
+        var end: String? = null
+        var tools = 0
+        var summarized = false
+        var last: String? = null
+        var lastIsReply = false
+
+        fun close() {
+            val id = last
+            if (open && (tools > 0 || summarized) && lastIsReply && id != null) {
+                footers[id] = TurnTotals(start, end, if (summarized) 0 else tools)
+            }
+        }
+
+        for (entry in entries) {
+            when (entry) {
+                is TranscriptEntry.Message -> {
+                    val item = entry.item
+                    if (item.kind == ItemKind.User && item.from == null && item.notice != true) {
+                        close()
+                        open = true
+                        start = item.at
+                        end = null
+                        tools = 0
+                        summarized = false
+                        last = null
+                        lastIsReply = false
+                    } else {
+                        end = item.doneAt ?: item.at ?: end
+                        last = entry.id
+                        lastIsReply = item.kind == ItemKind.Assistant && item.state == ItemState.Complete
+                    }
+                }
+                is TranscriptEntry.Work -> {
+                    val items = workActivities[entry.id]?.items.orEmpty()
+                    for (item in items) {
+                        // Compact history mixes tool calls and reasoning in one event count.
+                        if (item.work != null) summarized = true
+                        else if (item.kind == ItemKind.Tool) tools++
+                        end = item.doneAt ?: item.at ?: end
+                    }
+                    last = entry.id
+                    lastIsReply = false
+                }
+            }
+        }
+        if (!running) close()
+        return footers
+    }
+
+    /** Largest-unit duration matching iOS WorkSummary.length: "40 sec.", "11 min.", "2 hr.". */
+    fun formatWorkLength(milliseconds: Long): String {
+        val seconds = (milliseconds.coerceAtLeast(1000) + 500) / 1000
+        if (seconds < 60) return "$seconds sec."
+        val minutes = (seconds + 30) / 60
+        if (minutes < 60) return "$minutes min."
+        val hours = (minutes + 30) / 60
+        return "$hours hr."
     }
 
     /** A duration as the desktop writes it: "37s", "4m12s", "2h5m", "3d4h"; nothing under a second. */

@@ -54,6 +54,18 @@ struct PullRequestDetailTests {
         #expect(try pull(row(["isDraft": true])).stateBadge.text == "Draft")
     }
 
+    @Test func unavailableOrConflictingPRsCannotBeReadyEvenWithPassingChecks() throws {
+        let legacy = try pull(row(["checks": "passed"]))
+        #expect(legacy.stage == .ready && legacy.mergeObstacle == nil)
+        let unavailable = try pull(row(["checks": "passed", "checkUnavailable": true]))
+        let conflicting = try pull(row(["checks": "passed", "mergeable": "CONFLICTING"]))
+        for (pr, reason) in [(unavailable, "Status unavailable"), (conflicting, "Conflicts")] {
+            #expect(pr.stage == .blocked)
+            #expect(pr.statusLabel == reason && pr.mergeObstacle == reason)
+            #expect(pr.badges.map(\.text) == [reason])
+        }
+    }
+
     @Test func aPullRequestSaysWhyItTakesNoMerge() throws {
         #expect(try pull(row()).mergeObstacle == nil)
         #expect(try pull(row(["isDraft": true])).mergeObstacle == "A draft cannot be merged.")

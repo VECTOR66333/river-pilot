@@ -11,13 +11,13 @@ import ai.river.pilot.ui.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 internal fun chatReady(id: String): String =
@@ -216,6 +216,8 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
     }
 }
 
+internal val samplePastedImage = Attachment("/attachments/curve.png", "Loss curve.png", "image/png")
+
 @Composable
 internal fun ChatScene(id: String) {
     val long = LocalLongText.current
@@ -255,6 +257,17 @@ internal fun ChatScene(id: String) {
         onBack = { open("threads") },
         title = { ThreadHeading(heading, host, null) },
         actions = {
+            if (!chat.online)
+                ConnectionStatusButton(
+                    host.name,
+                    connected = false,
+                    offline = true,
+                    syncing = false,
+                    showHost = false,
+                    compact = true,
+                    onSettings = { open("settings-offline") },
+                    onOffline = { chat.overlay = Overlay.Offline },
+                )
             ConversationMenu(
                 sample.key,
                 host,
@@ -280,24 +293,13 @@ internal fun ChatScene(id: String) {
                     },
             ) { dismiss ->
                 if (chat.thread.isRunning) {
-                    HorizontalDivider()
+                    PilotMenuDivider()
                     ForceStopMenuItem(chat.online) {
                         dismiss()
                         chat.overlay = Overlay.ForceStop
                     }
                 }
             }
-            if (!chat.online)
-                ConnectionStatusButton(
-                    host.name,
-                    connected = false,
-                    offline = true,
-                    syncing = false,
-                    showHost = false,
-                    compact = false,
-                    onSettings = { open("settings-offline") },
-                    onOffline = { chat.overlay = Overlay.Offline },
-                )
         },
     ) {
         Column(Modifier.weight(1f).fillMaxWidth()) {
@@ -345,6 +347,16 @@ private fun ColumnScope.ChatTranscript(
     val conclusions =
         remember(chat.items, chat.thread.status) {
             TurnReading.conclusions(chat.items, chat.thread.status.turnUnfinished)
+        }
+    val workActivities =
+        remember(entries, chat.items) {
+            entries.filterIsInstance<TranscriptEntry.Work>().associate { work ->
+                work.id to TurnReading.WorkActivity(chat.items.filter { work.contains(it.id) })
+            }
+        }
+    val turnTotals =
+        remember(entries, workActivities, chat.thread.isRunning) {
+            TurnReading.turnTotals(entries, workActivities, running = chat.thread.isRunning)
         }
     val list =
         rememberLazyListState(
@@ -419,7 +431,10 @@ private fun ColumnScope.ChatTranscript(
                                 TextMessage(
                                     message,
                                     null,
-                                    TurnPlace(conclusion = entry.id in conclusions),
+                                    TurnPlace(
+                                        conclusion = entry.id in conclusions,
+                                        footer = turnTotals[entry.id]?.label,
+                                    ),
                                     chat.showTimes,
                                     onQuote = { text, header ->
                                         chat.draft = appendQuote(chat.draft, text, header)
@@ -441,21 +456,22 @@ private fun ColumnScope.ChatTranscript(
                     }
                 }
                 is TranscriptEntry.Work -> {
-                    val members = chat.items.filter { entry.contains(it.id) }
+                    val activity = workActivities[entry.id] ?: TurnReading.WorkActivity(emptyList())
+                    val members = activity.items
                     val expanded = chat.expanded == entry.id
                     val details = { chat.details = entry.id }
                     val toggle = { chat.expanded = if (expanded) null else entry.id }
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         WorkLine(
                             entry.id,
-                            TurnReading.WorkActivity(members),
+                            activity,
                             entry.running && chat.thread.isRunning,
                             expanded,
                             toggle,
-                            details,
                         )
                         if (expanded)
                             InlineWorkContent(
+                                entry.id,
                                 members.map { WorkRow.Step(it) },
                                 members.size,
                                 details,
@@ -573,8 +589,6 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
         ) {
             chat.overlay = Overlay.Attach
         }
-    if (question == null)
-        ComposerAttachments(chat.attachments, attacher) { chat.attachments = chat.attachments - it }
     fun send(queue: Boolean) {
         if (question != null) chat.answer(answer) else chat.send(queue)
         manager.clearFocus()
@@ -620,6 +634,13 @@ private fun ChatComposer(chat: SampleChat, focus: FocusRequester) {
             onQueueAfterTurn = if (thread.isRunning) ({ send(true) }) else null,
             sendOptionsOpen = chat.id == "send-options",
             composerFocus = focus,
+            hasAttachments = question == null && chat.attachments.isNotEmpty(),
+            attachments = {
+                if (question == null)
+                    ComposerAttachments(chat.attachments, attacher) {
+                        chat.attachments = chat.attachments - it
+                    }
+            },
         )
     }
     if (chat.id == "composer") LaunchedEffect(focus) { focus.requestFocus() }
@@ -658,13 +679,7 @@ private fun ChatOverlay(chat: SampleChat, computer: String) {
                 paste = {
                     if (chat.pasteFailed) {
                         chat.attachments =
-                            (chat.attachments +
-                                    Attachment(
-                                        "/attachments/curve.png",
-                                        "Loss curve.png",
-                                        "image/png",
-                                    ))
-                                .distinctBy { it.path }
+                            (chat.attachments + samplePastedImage).distinctBy { it.path }
                     }
                     chat.pasteFailed = !chat.pasteFailed
                     dismiss()

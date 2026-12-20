@@ -74,6 +74,7 @@ pub struct State {
     pub memory: Arc<crate::memory::Memory>,
     pub catalog: crate::providers::Catalog,
     pub api_keys: Arc<crate::api_keys::ApiKeys>,
+    pub(crate) github_cli: crate::github_cli::Checks,
     /// Tab suggestions in flight and recent ones, in memory only
     /// (`crate::next_message`).
     pub(crate) previews: crate::next_message::Previews,
@@ -226,6 +227,7 @@ impl State {
             catalog: crate::providers::Catalog::new(accounts)
                 .keeping_listing(install.root.join(crate::saved_listing::FILE)),
             api_keys,
+            github_cli: Default::default(),
             previews: Default::default(),
             store: crate::store_lock::StoreLock::new(store)?,
             wait_reader: Arc::new(tokio::sync::Semaphore::new(crate::warps::READER_PERMITS)),
@@ -464,10 +466,16 @@ impl Core {
             );
             let notifier = core.events.clone();
             let weak = core.downgrade();
+            let usage_epoch = Mutex::new(core.state.chatgpt.usage_epoch());
             core.state.chatgpt.set_notify(Arc::new(move || {
                 let _ = notifier.emit("river-pilot-chatgpt", Value::Null);
                 if let Some(core) = weak.upgrade() {
                     let status = core.state.chatgpt.status();
+                    let epoch = core.state.chatgpt.usage_epoch();
+                    if std::mem::replace(&mut *usage_epoch.lock(), epoch) != epoch || !status.ready
+                    {
+                        crate::provider_limits::phone::invalidate(&core);
+                    }
                     if status.ready || status.pending || !status.signed_in {
                         crate::errors::withdraw_account(&core, crate::oauth::CHATGPT);
                     }
@@ -484,6 +492,7 @@ impl Core {
         }
         let notifier = core.events.clone();
         let linked = core.state.linked_sign_ins.clone();
+        let invalidate_limits = crate::provider_limits::phone::invalidator(&core);
         let weak = core.downgrade();
         core.state
             .sign_ins
@@ -493,6 +502,7 @@ impl Core {
                     serde_json::json!({"account": account, "signIn": sign_in, "ready": ready}),
                 );
                 if let Some(core) = weak.upgrade() {
+                    invalidate_limits(&core, account, sign_in, ready);
                     let signed_out = match core.state.sign_ins.get(account) {
                         Ok(session) => !session.status().signed_in,
                         Err(_) => true,

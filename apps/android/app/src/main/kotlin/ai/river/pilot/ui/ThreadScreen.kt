@@ -38,7 +38,11 @@ import androidx.core.text.BidiFormatter
 import ai.river.pilot.kit.ThreadSyncStatus
 import ai.river.pilot.kit.TranscriptEntry
 import ai.river.pilot.kit.TurnReading
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -70,11 +74,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.ui.draw.rotate
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -107,6 +108,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -246,10 +248,9 @@ fun ThreadScreen(
     val pendingCountState = rememberSaveable(key.host, key.thread) { mutableIntStateOf(0) }
     val scroll = remember(key, followState, pendingCountState) { ScrollFollow(followState, pendingCountState) }
     val uris = LocalUriHandler.current
-    val snapshots by model.dashboard.snapshots.collectAsStateWithLifecycle()
-    val errors by model.dashboard.errors.collectAsStateWithLifecycle()
-    val openPrs = remember(host, snapshots, errors, key) {
-        openThreadPRs(model.dashboard.pullRequests(model.store).filter { it.threadKey == key }, errors.keys)[key].orEmpty()
+    val dashboardRows = model.dashboardRows()
+    val openPrs = remember(dashboardRows, key) {
+        openThreadPRs(dashboardRows.filter { it.threadKey == key })[key].orEmpty()
     }
     val openPrUrl = openPrs.firstOrNull()?.url?.takeIf { it.startsWith("https://github.com/") }
 
@@ -329,8 +330,11 @@ fun ThreadScreen(
                     }
                 },
         actions = {
+                    if (thread == null || changingReadState || !host.online || host.error != null || connection != ConnectionState.Open) {
+                        ConnectionStatus(model, hostId = key.host, onSettings = onSettings, compact = true)
+                    }
                     if (host?.error != null) {
-                        IconButton(onClick = { store.resync(key.host) }, enabled = host.online, modifier = Modifier.testTag("retry-thread")) {
+                        IconButton(onClick = { store.resync(key.host) }, enabled = host.online, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("retry-thread")) {
                             Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.inbox_retry))
                         }
                     }
@@ -349,9 +353,6 @@ fun ThreadScreen(
                                 onPlacementMove = onPlacementMove, onForceStop = { forceStopping = true },
                             )
                         }
-                    }
-                    if (thread == null || changingReadState || !host.online || host.error != null || connection != ConnectionState.Open) {
-                        ConnectionStatus(model, hostId = key.host, onSettings = onSettings)
                     }
         },
     ) {
@@ -428,21 +429,23 @@ internal fun ConversationScaffold(
 ) {
     Scaffold(
         modifier = Modifier.imePadding(),
-        containerColor = ConversationColors.page, contentColor = MaterialTheme.colorScheme.onSurface,
+        containerColor = RiverPilotPalette.tabHeader, contentColor = MaterialTheme.colorScheme.onSurface,
         topBar = {
-            CenterAlignedTopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = ConversationColors.page),
-                expandedHeight = RiverPilotMetrics.topBarHeight,
-                title = title,
-                navigationIcon = {
-                    IconButton(onClick = onBack, modifier = Modifier.testTag("back")) {
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = stringResource(R.string.inbox_back), modifier = Modifier.size(28.dp))
-                    }
-                },
-                actions = { actions() },
-            )
+            Row(
+                Modifier.fillMaxWidth().windowInsetsPadding(TopAppBarDefaults.windowInsets)
+                    .heightIn(min = 64.dp).padding(start = 4.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("back")) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back))
+                }
+                Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) { title() }
+                actions()
+            }
         },
-    ) { padding -> Column(Modifier.padding(padding).fillMaxSize(), content = content) }
+    ) { padding ->
+        Column(Modifier.padding(padding).consumeWindowInsets(padding).pilotBody(), content = content)
+    }
 }
 
 @Composable
@@ -465,40 +468,61 @@ internal fun ConversationMenu(
     initialMenu: ThreadMenuPage? = null,
     extraActions: @Composable (dismiss: () -> Unit) -> Unit,
 ) {
-    IconButton(onClick = onFind, modifier = Modifier.testTag("find-in-thread")) {
+    val segment = Modifier.size(RiverPilotMetrics.touchTarget)
+    val outer = RiverPilotMetrics.touchTarget / 2
+    val inner = 8.dp
+    val header = RiverPilotPalette.tabHeader
+    val fill = when {
+        header == RiverPilotPalette.inset -> ConversationColors.page
+        header.luminance() < 0.5f -> RiverPilotPalette.inset
+        else -> RiverPilotPalette.card
+    }
+    IconButton(
+        onClick = onFind,
+        modifier = segment.background(fill, RoundedCornerShape(outer, inner, inner, outer)).testTag("find-in-thread"),
+    ) {
         Icon(Icons.Filled.Search, stringResource(R.string.find_in_thread))
     }
+    Spacer(Modifier.size(2.dp))
     var menu by rememberSaveable(key.host, key.thread) { mutableStateOf(initialMenu) }
     Box {
-        IconButton(onClick = { menu = ThreadMenuPage.Actions }, enabled = !changingReadState, modifier = Modifier.testTag("thread-menu")) {
+        IconButton(
+            onClick = { menu = ThreadMenuPage.Actions },
+            enabled = !changingReadState,
+            modifier = segment.background(fill, RoundedCornerShape(inner, outer, outer, inner)).testTag("thread-menu"),
+        ) {
             if (changingReadState) {
                 val label = stringResource(R.string.conversation_updating_read_status)
                 CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
-            } else Icon(Icons.Filled.MoreVert, stringResource(R.string.conversation_options), Modifier.rotate(90f))
+            } else Icon(Icons.Filled.MoreVert, stringResource(R.string.conversation_options))
         }
         ThreadPopup(menu, notifications, { menu = it }) { choice ->
             HistoryMenu(navigation, host.snapshot?.capabilities?.documents == true) { menu = null }
-            DropdownMenuItem(text = { Text(stringResource(if (thread.unread) R.string.conversation_mark_read else R.string.conversation_mark_unread)) }, onClick = {
+            PilotMenuItem(if (thread.unread) ThreadGlyph.Read else ThreadGlyph.Unread,
+                stringResource(if (thread.unread) R.string.conversation_mark_read else R.string.conversation_mark_unread), onClick = {
                 menu = null
                 setUnread(!thread.unread)
             }, enabled = host.online && connected && !changingReadState)
-            DropdownMenuItem(text = { Text(stringResource(if (showTimes) R.string.conversation_hide_times else R.string.conversation_show_times)) }, onClick = { menu = null; onToggleTimes() })
-            if (openPr != null) DropdownMenuItem(
-                text = { Text(stringResource(R.string.conversation_open_pr)) },
+            PilotMenuItem(ThreadGlyph.Clock, stringResource(if (showTimes) R.string.conversation_hide_times else R.string.conversation_show_times)) {
+                menu = null
+                onToggleTimes()
+            }
+            if (openPr != null) PilotMenuItem(
+                ThreadGlyph.PullRequest, stringResource(R.string.conversation_open_pr),
                 onClick = { menu = null; openPr() },
                 modifier = Modifier.testTag("menu-open-pr"),
             )
             val canRename = host.id == key.host && host.canRenameThread(key.thread) && connected
             if (choice != null || canRename) {
-                ThreadMenuDivider()
+                PilotMenuDivider()
                 if (choice != null) ThreadNotificationMenuItem(choice, "menu-thread-alerts") { menu = ThreadMenuPage.Notifications }
                 if (canRename) RenameThreadMenuItem { menu = null; onRename() }
-                ThreadMenuDivider()
+                PilotMenuDivider()
             }
-            DropdownMenuItem(text = { Text(stringResource(R.string.nav_settings)) }, onClick = { menu = null; onSettings() })
+            PilotMenuItem(ThreadGlyph.Settings, stringResource(R.string.nav_settings)) { menu = null; onSettings() }
             // Only where the computer sent the thread's settings: the picker sends all three back.
-            if (host.snapshot?.capabilities?.modelSettings == true && host.hasRow(key.thread)) DropdownMenuItem(
-                text = { Text(stringResource(R.string.conversation_model)) },
+            if (host.snapshot?.capabilities?.modelSettings == true && host.hasRow(key.thread)) PilotMenuItem(
+                ThreadGlyph.Model, stringResource(R.string.conversation_model),
                 onClick = { menu = null; onChooseModel() },
                 enabled = host.online && connected, modifier = Modifier.testTag("thread-model"),
             )
@@ -532,7 +556,7 @@ internal fun ThreadHeading(
     Column(Modifier.semantics(mergeDescendants = true) {
         heading()
         if (badges.isNotEmpty()) stateDescription = badges
-    }.testTag("thread-heading"), horizontalAlignment = Alignment.CenterHorizontally) {
+    }.testTag("thread-heading"), horizontalAlignment = Alignment.Start) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             ThreadFlags(thread)
             Text(thread.title.ifEmpty { stringResource(R.string.search_untitled) }, Modifier.weight(1f, fill = false),
@@ -767,6 +791,8 @@ internal class TranscriptDerivedCache {
         private set
     var workActivities: Map<String, TurnReading.WorkActivity> = emptyMap()
         private set
+    var turnTotals: Map<String, ai.river.pilot.kit.TurnTotals> = emptyMap()
+        private set
 
     private val workCache = WorkActivityCache()
 
@@ -814,6 +840,9 @@ internal class TranscriptDerivedCache {
         val workInvariant = (sameItems || tailOnly) && sameWindow
         if (!initialized || (!workInvariant && (entries !== lastEntries || !sameItems))) {
             workActivities = workCache.resolve(entries, transcriptItems)
+        }
+        if (!initialized || !workInvariant || turnUnfinished != lastTurnUnfinished) {
+            turnTotals = TurnReading.turnTotals(entries, workActivities, running = turnUnfinished)
         }
         lastItems = transcriptItems
         lastEntries = entries
@@ -1186,6 +1215,7 @@ private fun ColumnScope.Conversation(
                                 seek = seek,
                                 seeking = seeking != null && seeking == entry.item.answers,
                                 unfound = entry.item.answers in unfound,
+                                footer = derived.turnTotals[entry.id]?.label,
                             )
                         val fromTitle = entry.item.from?.let { id -> titles[id] ?: remoteFromTitles[id] }
                         val mark = highlight?.takeIf { it.target.row.id == entry.id && pendingRow == null }
@@ -1436,9 +1466,7 @@ private fun ConversationComposerBar(
     if (single == null && queueFailed) Text(stringResource(R.string.send_storage_failed), Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
     if (single == null) MessageDraftProblem(draftState)
     val canAttach = single == null && snapshot.capabilities?.attachments == true
-    val attacher = rememberAttacher(store, key.host, enabled = canAttach && draftState.ready && online) {
-        draftState.attachments = draftState.attachments + it
-    }
+    val attacher = rememberAttacher(store, key.host, draftState, enabled = canAttach && draftState.ready && online)
     // A move closes the composer. Uploads and unaccepted dictation aren't in the saved draft yet.
     if (attacher.busy || dictation?.session != null) {
         DisposableEffect(transientInput) {
@@ -1449,6 +1477,7 @@ private fun ConversationComposerBar(
     val sendable = draftState.canSubmit && (draft.isNotBlank() || attached.isNotEmpty()) && !attacher.busy && (online || store.queuesSends(key))
 
     fun sendMessage(delivery: Delivery) {
+        if (!draftState.canSubmit || attached != draftState.attachments) return
         val finish = draftState.submit()
         store.send(key.host, key.thread, draft.trim(), draftState.requestId, delivery = delivery, attachments = attached) { receipt ->
             val accepted = receipt != SendReceipt.StorageUnavailable
@@ -1460,9 +1489,6 @@ private fun ConversationComposerBar(
         // The message is on its way: the keyboard gives the screen back to the conversation.
         focus.clearFocus()
         keyboard?.hide()
-    }
-    if (single == null) {
-        ComposerAttachments(attached, attacher) { draftState.attachments = draftState.attachments - it }
     }
     val canShowModel = single == null && snapshot.capabilities?.modelSettings == true && host.hasRow(key.thread)
     val defaultModelLabel = stringResource(R.string.conversation_model_default)
@@ -1499,7 +1525,7 @@ private fun ConversationComposerBar(
                 { sendMessage(Delivery.QueueAfterTurn) }
             } else null,
             // The file goes to the computer when it is picked, so there must be one to take it.
-            onAttach = attacher.attach.takeIf { canAttach }, canAttach = draftState.ready && online && !attacher.busy,
+            onAttach = attacher.attach.takeIf { canAttach }, canAttach = draftState.ready && online,
             modelLabel = modelLabel.takeIf { canShowModel },
             canChooseModel = online,
             onChooseModel = {
@@ -1508,20 +1534,24 @@ private fun ConversationComposerBar(
             }.takeIf { canShowModel },
             keepExpanded = choosingModel,
             composerFocus = composerFocus,
+            hasAttachments = single == null && (attached.isNotEmpty() || attacher.busy),
+            attachments = {
+                if (single == null) ComposerAttachments(attached, attacher) { draftState.attachments = draftState.attachments - it }
+            },
         )
     }
 }
 
 @Composable
 internal fun ComposerAttachments(attached: List<Attachment>, attacher: Attacher, onRemove: (Attachment) -> Unit) {
-    AttachmentsRow(attached, Modifier.padding(horizontal = 12.dp).padding(top = 6.dp), onRemove = onRemove)
-    val attaching = attacher.error ?: stringResource(R.string.conversation_attaching).takeIf { attacher.busy }
+    AttachmentsRow(attached, Modifier.padding(start = 2.dp, end = 2.dp, top = 4.dp), insideComposer = true, pending = attacher.pending, onRemove = onRemove)
+    val attaching = attacher.error
     if (attaching != null) {
         Text(
             attaching,
             Modifier.padding(horizontal = 12.dp).testTag("attach-status").semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.bodySmall,
-            color = if (attacher.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = MaterialTheme.colorScheme.error,
         )
     }
 }
@@ -1571,9 +1601,9 @@ private fun TranscriptWorkRow(
         expanded = !expanded
         if (expanded) scroll.follow.value = false
     }
-    Column {
-        WorkLine(id, activity, running, expanded, toggle = toggle, open = open)
-        if (expanded) InlineWork(store, key, activity.items, open, toggle)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        WorkLine(id, activity, running, expanded, toggle = toggle)
+        if (expanded) InlineWork(id, store, key, activity.items, open, toggle)
     }
 }
 
@@ -1640,9 +1670,9 @@ private fun PendingSendRow(
 @Composable
 private fun ThreadPullRequest(model: AppModel, key: ThreadKey) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
-    val snapshots by model.dashboard.snapshots.collectAsStateWithLifecycle()
-    val row = remember(hosts, snapshots, key) {
-        model.dashboard.pullRequests(model.store).filter { it.threadKey == key }.maxByOrNull { it.pr.lastCheckedAt.orEmpty() }
+    val rows = model.dashboardRows()
+    val row = remember(rows, key) {
+        rows.filter { it.threadKey == key }.maxByOrNull { it.pr.lastCheckedAt.orEmpty() }
     }
     val host = hosts.firstOrNull { it.id == key.host }
     val supported = host?.snapshot?.capabilities?.documents == true

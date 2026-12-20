@@ -1,36 +1,49 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.AppRoute
+import ai.river.pilot.AppTab
 import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.ThreadIndicator
+import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.ThreadWait
 import ai.river.pilot.kit.WarpSection
 import android.app.Application
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -81,12 +94,12 @@ class ThreadSidebarLayoutTest {
                 )
             }
         }
-        compose.onNodeWithTag("arrange-warp").performClick()
+        compose.onNodeWithTag("collapse-warp").performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithText("Rename warp…").assertIsDisplayed()
         compose.runOnIdle { section.value = section.value.copy(hostId = "other") }
         compose.onNodeWithText("Rename warp…").assertDoesNotExist()
         compose.onNodeWithText("Arrange warps…").assertDoesNotExist()
-        compose.onNodeWithTag("arrange-warp").assertIsDisplayed()
+        compose.onNodeWithTag("collapse-warp").assertIsDisplayed()
     }
 
     private fun layout(text: String): TextLayoutResult {
@@ -208,6 +221,133 @@ class ThreadSidebarLayoutTest {
         compose.onNodeWithTag("thread-review").performSemanticsAction(SemanticsActions.OnLongClick)
         assertEquals(destructive, layout("Retire").layoutInput.style.color)
         assertFalse(destructive == layout("Move to Backlog").layoutInput.style.color)
+    }
+
+    @Test
+    fun topScreenSlidesAndFadesOverAStationaryScreenOnPushAndBack() {
+        val next = mutableStateOf(false)
+        compose.setContent {
+            val route = if (next.value) AppRoute.Thread(ThreadKey("mac", "t")) else null
+            val motion = Modifier.screenMotion(AppTab.Threads, route) { false }
+            Box(Modifier.size(200.dp).background(Color.Black).testTag("viewport")) {
+                key(route) {
+                    Box(
+                        Modifier.fillMaxSize()
+                            .then(motion)
+                            .background(if (next.value) Color.Blue else Color.Red)
+                            .testTag(if (next.value) "incoming" else "outgoing")
+                    )
+                }
+            }
+        }
+        fun pixels() = compose.onNodeWithTag("viewport").captureToImage().toPixelMap()
+        assertEquals(Color.Red, pixels()[0, 1])
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread {
+            next.value = true
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeBy(112)
+        compose.onNodeWithTag("outgoing").assertDoesNotExist()
+        compose.onNodeWithTag("incoming").assertIsDisplayed()
+        fun assertOverlay() {
+            val frame = pixels()
+            assertEquals(Color.Red, frame[1, frame.height / 2])
+            val middle = frame[frame.width / 2, frame.height / 2]
+            assertTrue(
+                "Expected the overlay to blend with the original screen: $middle",
+                middle.blue > 0f && middle.red > 0f && middle.red + middle.blue > 0.98f,
+            )
+        }
+        assertOverlay()
+        compose.mainClock.advanceTimeBy(300)
+        assertEquals(Color.Blue, pixels()[0, 1])
+        compose.runOnUiThread {
+            next.value = false
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeBy(112)
+        assertOverlay()
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals(Color.Red, pixels()[0, 1])
+    }
+
+    @Test
+    fun backBetweenThreadsDoesNotStopTheParentThroughTheChildDrawing() {
+        val parent = AppRoute.Thread(ThreadKey("mac", "parent"))
+        val child = AppRoute.Thread(ThreadKey("mac", "child"))
+        val route = mutableStateOf(child)
+        val stops = mutableListOf<AppRoute.Thread>()
+        compose.setContent {
+            val current = route.value
+            val motion = Modifier.screenMotion(null, current) { false }
+            key(current) {
+                Box(Modifier.size(200.dp).then(motion)) {
+                    Box(Modifier.size(48.dp).testTag("stop").clickable { stops.add(current) })
+                }
+            }
+        }
+        val stop = compose.onNodeWithTag("stop")
+        stop.performTouchInput { click() }
+        compose.waitForIdle()
+        assertEquals(listOf(child), stops)
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread {
+            route.value = parent
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeBy(64)
+        stop.performTouchInput { click() }
+        stop.performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(300)
+        stop.performTouchInput { up() }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        assertEquals(listOf(child), stops)
+        stop.performTouchInput { click() }
+        compose.waitForIdle()
+        assertEquals(listOf(child, parent), stops)
+    }
+
+    @Test
+    fun tabDirectionFollowsTabOrderAndBackUncoversThePageInPlace() {
+        val tab = mutableStateOf(AppTab.Threads)
+        val route = mutableStateOf<AppRoute?>(null)
+        val stack = mutableListOf<AppRoute>()
+        compose.setContent {
+            val motion = Modifier.screenMotion(tab.value, route.value, stack::contains)
+            Box(Modifier.size(240.dp), contentAlignment = Alignment.Center) {
+                Box(motion.size(80.dp).testTag("page"))
+            }
+        }
+        fun left() = compose.onNodeWithTag("page").fetchSemanticsNode().boundsInRoot.left
+        val resting = left()
+        compose.mainClock.autoAdvance = false
+        fun move(direction: Int, change: () -> Unit) {
+            compose.runOnUiThread {
+                change()
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            }
+            compose.mainClock.advanceTimeBy(64)
+            val delta = left() - resting
+            assertEquals("delta=$delta, resting=$resting", direction, delta.compareTo(0f))
+            compose.mainClock.advanceTimeBy(300)
+            assertEquals(resting, left(), 0.01f)
+        }
+        move(1) { tab.value = AppTab.Docs }
+        move(-1) { tab.value = AppTab.Threads }
+        val thread = AppRoute.Thread(ThreadKey("host", "chat"))
+        move(1) { route.value = thread.also(stack::add) }
+        move(1) { route.value = AppRoute.Plan("host", "plan").also(stack::add) }
+        move(0) {
+            stack.removeAt(1)
+            route.value = thread
+        }
+        move(0) {
+            stack.clear()
+            route.value = null
+        }
     }
 
     @Test
@@ -338,10 +478,9 @@ class ThreadSidebarLayoutTest {
     }
 
     @Test
-    fun compactRowsKeepActivityAndMoveBothBadgesBelowLargeText() {
+    fun singleLineRowsKeepActivityAccessibleAndMoveBadgesBelowLargeText() {
         val title = "A long review title that wraps across several lines of the sidebar"
         val activity = "Reviewing the change"
-        val compact = mutableStateOf(false)
         val scale = mutableFloatStateOf(1f)
         val pr =
             DashboardPR(
@@ -359,7 +498,7 @@ class ThreadSidebarLayoutTest {
                 LocalDensity provides Density(LocalDensity.current.density, scale.floatValue)
             ) {
                 RiverPilotTheme {
-                    Box(Modifier.width(300.dp)) {
+                    Box(Modifier.width(340.dp)) {
                         ThreadRowView(
                             row.copy(
                                 thread = thread.copy(title = title, delegate = true, unread = true),
@@ -372,7 +511,6 @@ class ThreadSidebarLayoutTest {
                             onAction = {},
                             pullRequests = listOf(pr),
                             waiting = 12,
-                            compact = compact.value,
                         )
                     }
                 }
@@ -380,17 +518,13 @@ class ThreadSidebarLayoutTest {
         }
         val button = compose.onNodeWithTag("thread-review")
         val state = button.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        assertTrue(state.contains(activity))
         assertTrue(state.contains("Chief of Staff"))
         assertTrue(state.contains("Unread"))
         assertTrue(state.contains("12 waiting"))
         assertTrue(state.contains("Pull request 12"))
-        val normal = button.fetchSemanticsNode().boundsInRoot
-        compose.runOnIdle { compact.value = true }
-        val dense = button.fetchSemanticsNode().boundsInRoot
-        assertTrue(dense.height < normal.height)
-        assertTrue(dense.height >= 48 * compose.density.density)
         assertEquals(1, layout(title).lineCount)
-        compose.onNodeWithText(activity, useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText(activity, useUnmergedTree = true).assertDoesNotExist()
         val icon = compose.onNodeWithTag("thread-pr", useUnmergedTree = true)
         val count = compose.onNodeWithText("12", useUnmergedTree = true)
         val label = compose.onNodeWithText(title, useUnmergedTree = true)
@@ -398,12 +532,16 @@ class ThreadSidebarLayoutTest {
             label.fetchSemanticsNode().boundsInRoot.right <=
                 icon.fetchSemanticsNode().boundsInRoot.left
         )
+        assertTrue(
+            icon.fetchSemanticsNode().boundsInRoot.right <
+                count.fetchSemanticsNode().boundsInRoot.left
+        )
         compose.runOnIdle { scale.floatValue = 1.8f }
-        assertEquals(2, layout(title).lineCount)
-        val detail = compose.onNodeWithText(activity, substring = true, useUnmergedTree = true)
+        assertTrue(layout(title).lineCount > 1)
         val prBounds = icon.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         val countBounds = count.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        assertTrue(detail.fetchSemanticsNode().boundsInRoot.bottom <= prBounds.top)
+        val largeTitle = label.fetchSemanticsNode().boundsInRoot
+        assertTrue(largeTitle.bottom <= prBounds.top)
         assertTrue(prBounds.right < countBounds.left)
         assertTrue(countBounds.right <= button.fetchSemanticsNode().boundsInRoot.right)
     }
@@ -440,13 +578,13 @@ class ThreadSidebarLayoutTest {
                 .boundsInRoot
         assertEquals(
             "Title inset in dp",
-            42f,
+            38f,
             (title.left - bounds.left) / compose.density.density,
             1f,
         )
         assertEquals(
             "Time inset in dp",
-            16f,
+            14f,
             (bounds.right - stamp.right) / compose.density.density,
             1f,
         )

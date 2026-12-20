@@ -204,6 +204,9 @@ impl Session {
         inner.reset_epoch += 1;
         inner.usage = None;
         *last = None;
+        drop(inner);
+        drop(last);
+        self.changed();
         Ok(())
     }
 }

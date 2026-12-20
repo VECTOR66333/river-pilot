@@ -18,6 +18,8 @@ public struct PairingConnectionStatus: Sendable, Equatable {
     public var suspended: Bool
     /// Set after an offline failure; cleared on open, pause, or explicit user/foreground reconnect.
     public var retrying: Bool
+    /// An open slot may not yet advertise itself, leaving a proxy as the active route.
+    public internal(set) var isDirectRoute = false
 
     public init(
         state: ConnectionState = .connecting,
@@ -694,10 +696,28 @@ public actor MultiRelay: RelayTransport {
     public func call(host: String, _ name: String, args: JSONValue = [:]) async throws -> JSONValue {
         guard !stopped else { throw RelayError.notConnected(call: name, host: host) }
         let target: Slot? = hostRoute[host] ?? slots[host].flatMap { $0.state == .open ? $0 : nil }
-        guard let target, target.state == .open else {
+        // A direct connection can fail over to a proxy after Settings checks it.
+        guard let target, target.state == .open, name != "account_limits" || target === slots[host] else {
             throw RelayError.notConnected(call: name, host: host)
         }
         return try await target.client.call(host: host, name, args: args)
+    }
+
+    /// Unlike ordinary calls, never fail over to a linked computer.
+    func gitHubCLIStatus(host: String) async throws -> GitHubCLIStatus {
+        let call = "github_cli_status"
+        func directSlot() -> Slot? {
+            guard !stopped, let slot = slots[host], slot.state == .open,
+                slot.token == currentSlotToken(for: host), hostRoute[host] === slot,
+                slot.hosts.contains(where: { $0.id == host && !$0.isAway })
+            else { return nil }
+            return slot
+        }
+        guard let slot = directSlot() else { throw RelayError.notConnected(call: call, host: host) }
+        let generation = slot.openGeneration
+        let reply = try await slot.client.call(host: host, call)
+        guard directSlot() === slot, slot.openGeneration == generation else { throw CancellationError() }
+        return try reply.decode(GitHubCLIStatus.self)
     }
 
     private func openProxyHub(for host: String) -> Slot? {
@@ -947,6 +967,7 @@ public actor MultiRelay: RelayTransport {
             guard let slot = slots[id] else { continue }
             slotStates[id] = PairingConnectionStatus(
                 state: slot.state, lastFailure: slot.lastFailure, suspended: slot.suspended, retrying: slot.retrying)
+            slotStates[id]?.isDirectRoute = slot.state == .open && hostRoute[id] === slot
         }
         // Populate active routes first so a host whose direct slot is offline still reports `.open`
         // while reachable through another paired computer's open proxy.

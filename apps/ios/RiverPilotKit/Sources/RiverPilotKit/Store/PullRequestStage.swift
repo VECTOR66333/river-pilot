@@ -34,6 +34,7 @@ extension DashboardPR {
 
     /// From the checks' result, GitHub's review decision and the merge-queue state.
     public var stage: PullRequestStage {
+        if statusProblem != nil { return .blocked }
         if mergeQueue == "queued" || autoMerge { return .inFlight }
         if checksResult == "failed" || checksResult == "cancelled" || reviewDecision == "CHANGES_REQUESTED" || mergeQueue == "ejected" {
             return .blocked
@@ -43,6 +44,7 @@ extension DashboardPR {
     }
 
     public var badges: [PullRequestBadge] {
+        if let statusProblem { return [PullRequestBadge(tone: .bad, text: statusProblem)] }
         var badges: [PullRequestBadge] = []
         if isDraft == true { badges.append(PullRequestBadge(tone: .plain, text: "Draft")) }
         switch checksResult {

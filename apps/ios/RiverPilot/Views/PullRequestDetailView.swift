@@ -11,7 +11,7 @@ struct PullRequestDetailSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var choosingMerge = false
+    @State private var confirmation: HostedPR?
     @State private var copied = false
     @State private var log: String?
 
@@ -52,8 +52,8 @@ struct PullRequestDetailSheet: View {
                 PullRequestCheckLogView(model: model, hosted: hosted, check: check)
             }
         }
-        .sheet(isPresented: $choosingMerge) {
-            PullRequestMergeSheet(model: model, hosted: hosted)
+        .sheet(item: $confirmation) { confirmed in
+            PullRequestMergeSheet(model: model, hosted: confirmed)
                 .presentationDetents([.medium, .large])
         }
         .task(id: copied) {
@@ -97,8 +97,12 @@ struct PullRequestDetailSheet: View {
     private func checks(_ hosted: HostedPR) -> some View {
         let checks = hosted.pr.checkDetails ?? []
         let readable = model.dashboard.canReadLogs(for: hosted, store: model.store)
-        SectionLabel(title: "Checks", detail: hosted.pr.checkSummary)
-        if checks.isEmpty {
+        SectionLabel(title: "Checks", detail: hosted.pr.checkUnavailable == true ? nil : hosted.pr.checkSummary)
+        if hosted.pr.checkUnavailable == true {
+            Text("Return to Pull requests and pull down to refresh.")
+                .font(Theme.Typeface.detail).foregroundStyle(Theme.Palette.muted)
+                .padding(.bottom, 26)
+        } else if checks.isEmpty {
             Text(Self.noChecksNote(hosted.pr))
                 .font(Theme.Typeface.detail)
                 .foregroundStyle(Theme.Palette.muted)
@@ -148,7 +152,7 @@ struct PullRequestDetailSheet: View {
                     .foregroundStyle(Theme.Palette.success)
                     .accessibilityIdentifier("pr-merge-result")
             } else {
-                Button { choosingMerge = true } label: {
+                Button { confirmation = hosted } label: {
                     HStack(spacing: 8) {
                         if merge == .merging { ProgressView().controlSize(.small).tint(Theme.Palette.page) }
                         Text(merge == .merging ? "Merging…" : "Merge…")

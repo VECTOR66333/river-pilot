@@ -45,6 +45,41 @@ struct ShellRenderTests {
         }
     }
 
+    @Test func usageGroupsReflowForLargeTypeAndIncludeCreditsAndLiveResets() throws {
+        func reading(reset: String, credits: Bool) throws -> ProviderLimits {
+            let provider: JSONValue = [
+                "provider": credits ? "ChatGPT" : "Hosted",
+                "windows": [
+                    ["label": "5h", "pool": "Shared pool", "remainingPercent": 72, "resetsAt": .string(reset)],
+                    ["label": "7d", "remainingPercent": 0],
+                ],
+                "credits": credits ? ["hasCredits": true, "unlimited": false, "balance": "42.50"] : .null,
+            ]
+            return try provider.decode()
+        }
+        let future = "2099-12-20T16:45:00Z"
+        let current = try reading(reset: future, credits: false)
+        let expired = try reading(reset: "2000-12-20T16:45:00Z", credits: false)
+        let withCredits = try reading(reset: future, credits: true)
+        func size(_ reading: ProviderLimits, text: DynamicTypeSize = .large) -> CGSize {
+            let controller = UIHostingController(rootView: ProviderUsage(reading: reading).dynamicTypeSize(text))
+            controller.safeAreaRegions = []
+            return controller.sizeThatFits(in: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+        }
+        let standard = size(current)
+        #expect(size(expired).height < standard.height, "A stale window loses its meter and reset time")
+        let credited = size(withCredits)
+        #expect(credited.height > standard.height, "Credits have a separate row below the meters")
+        let large = size(withCredits, text: .accessibility3)
+        #expect(large.width <= 320.5 && large.height > credited.height)
+        try RenderPreview.write("usage-groups") {
+            VStack(spacing: 16) {
+                ProviderUsage(reading: current)
+                ProviderUsage(reading: withCredits)
+            }
+        }
+    }
+
     @Test func rendersTheTabBarWithNewMessage() throws {
         try RenderPreview.write("tab-bar") {
             TabDock(model: model).frame(maxWidth: .infinity).padding(.vertical, 8)

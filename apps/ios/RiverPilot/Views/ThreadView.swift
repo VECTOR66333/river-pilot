@@ -1499,7 +1499,7 @@ struct UserBubble: View {
                     .padding(.vertical, 9)
                     .background(Theme.Palette.userBubble, in: Theme.bubble)
             }
-            MessageAttachmentsView(attachments: attachments)
+            MessageAttachmentsView(attachments: attachments, text: text)
             if let note {
                 Text(note).font(.caption.monospacedDigit()).foregroundStyle(Theme.Palette.subtle)
             }
@@ -1575,6 +1575,7 @@ struct MessageView: View {
                         .contentShape(Rectangle())
                         .modifier(MessageQuoteMenu(text: item.text, source: "Assistant", id: item.id))
                         .accessibilityIdentifier("assistant-\(item.id)")
+                    MessageAttachmentsView(attachments: item.attachments ?? [], text: item.text, received: true)
                 } else if let answers = item.answers {
                     AnswerBubble(answers: answers)
                         .accessibilityIdentifier("answer-\(item.id)")
@@ -1595,6 +1596,7 @@ struct MessageView: View {
                         .modifier(MessageQuoteMenu(text: item.text, source: "Your message", id: item.id))
                 }
             }
+            .environment(\.pictureStreaming, item.state == .running)
             .padding(.top, item.kind == .user ? Theme.Metrics.turnGap : 0)
         case .question:
             QuestionCard(item: item, hostId: hostId, store: store)

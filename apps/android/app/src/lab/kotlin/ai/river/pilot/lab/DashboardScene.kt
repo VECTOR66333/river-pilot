@@ -49,7 +49,7 @@ import java.time.ZoneOffset
 
 internal fun dashboardReady(id: String): String =
     when (id) {
-        "search-recent" -> "search-recent"
+        "search-recent" -> "search-field"
         "search-loss" -> "search-thread-spike"
         "search-docs" -> "search-thread-restart"
         "search" -> "search-document-brief-spike"

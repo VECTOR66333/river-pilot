@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
@@ -189,7 +190,7 @@ internal sealed interface DecodedPayload {
 
 /** What River Pilot tells the app, in order, on one stream. */
 sealed interface RelayUpdate {
-    data class State(val state: ConnectionState) : RelayUpdate
+    data class State(val state: ConnectionState, internal val directHost: String? = null) : RelayUpdate
 
     data class Hosts(
         val hosts: List<HostInfo>,
@@ -311,10 +312,8 @@ interface RelayTransport {
 /**
  * The phone's end of `/client`, on a River Pilot daemon (through `DirectLink`).
  * Keeps one socket open with exponential backoff, matches `result`/`error`
- * frames to calls by id, and publishes everything else on `updates`. A call
- * waits for its answer however long the host takes; it fails only when its
- * socket drops, which a socket that stops answering pings does within
- * `pingEvery` and `pongTimeout`.
+ * frames to calls by id, and publishes everything else on `updates`. Except
+ * for attachment uploads, calls wait for their answer until the socket drops.
  *
  * Every field is read and written on `dispatcher`, which must run one task at
  * a time.
@@ -342,6 +341,7 @@ class RelayClient(
     private var awayRequest: Long? = null
     private var listed: List<HostInfo>? = null
     private val pending = mutableMapOf<Long, Pending>()
+    private val attachmentUploads = Mutex()
     private var retry: Job? = null
     private var session: Job? = null
     private var probe: Job? = null
@@ -371,7 +371,11 @@ class RelayClient(
         val host: String,
         val call: String,
         val result: CompletableDeferred<JsonElement>,
-    )
+        val uploadRoute: (() -> Boolean)?,
+    ) {
+        var uploadStale = false
+        fun lostUploadRoute() = uploadStale || uploadRoute?.invoke() == false
+    }
 
     private class Retirement(val socket: WebSocketConnection, val reason: String?) {
         var reconnectWhenDrained = reason == null
@@ -553,7 +557,9 @@ class RelayClient(
         name: String,
         args: JsonElement,
         on: RelayUpdate.State?,
+        routeCurrent: () -> Boolean = { true },
     ): JsonElement {
+        if (name == SAVE_ATTACHMENT) return upload(host, args, on, routeCurrent)
         while (true) {
             var swap: CompletableDeferred<RelayUpdate.State?>? = null
             var sentId = 0L
@@ -584,21 +590,65 @@ class RelayClient(
         }
     }
 
+    /**
+     * All hosts proxied by this client share one 16 MiB socket queue. Two base64 files can
+     * overflow it. The caller owns its place in line, but after admission the pending call
+     * owns the lock, even if the caller stops waiting. Only a reply or a retired socket makes
+     * it safe to send the next file.
+     */
+    private suspend fun upload(
+        host: String,
+        args: JsonElement,
+        on: RelayUpdate.State?,
+        routeCurrent: () -> Boolean,
+    ): JsonElement = withContext(dispatcher) {
+        attachmentUploads.lock()
+        val open = socket
+        val (id, result) = try {
+            currentCoroutineContext().ensureActive()
+            if (open == null || state != ConnectionState.Open || (on != null && on !== openUpdate) || !routeCurrent()) {
+                throw RelayError.NotConnected(SAVE_ATTACHMENT, host)
+            }
+            send(open, host, SAVE_ATTACHMENT, args, uploadRoute = routeCurrent)
+        } catch (failure: Throwable) {
+            attachmentUploads.unlock()
+            throw failure
+        }
+        val deadline = scope.launch {
+            delay(ATTACHMENT_TIMEOUT_MS)
+            if (socket === open && pending.remove(id) != null) {
+                // Pongs do not prove the file has drained. Seal only the socket that accepted it.
+                retire(open, reason = null)
+                result.completeExceptionally(StoreError.TimedOut())
+            }
+        }
+        result.invokeOnCompletion {
+            deadline.cancel()
+            attachmentUploads.unlock()
+        }
+        result.await()
+    }
+
     /** Sends a call on `open`; its answer completes the result. */
-    private fun send(
+    private suspend fun send(
         open: WebSocketConnection,
         host: String,
         name: String,
         args: JsonElement,
+        uploadRoute: (() -> Boolean)? = null,
     ): Pair<Long, CompletableDeferred<JsonElement>> {
         val id = nextId++
         val text = ClientCall(host, id, name, args).encodeToJsonString()
         val result = CompletableDeferred<JsonElement>()
-        pending[id] = Pending(host, name, result)
-        scope.launch {
-            if (pending[id]?.result !== result) return@launch
+        val entry = Pending(host, name, result, uploadRoute)
+        pending[id] = entry
+        val caller = currentCoroutineContext()
+        val writer = scope.launch {
+            if (pending[id] !== entry) return@launch
             // Recheck at dispatch: a newer list can arrive while a call waits on this dispatcher.
-            if (!readsHubCopy(name) && listed?.any { it.id == host && it.isAway } == true) {
+            val withdrawn = uploadRoute != null &&
+                (!caller.isActive || entry.lostUploadRoute() || listed?.none { it.id == host } == true)
+            if (withdrawn || (!readsHubCopy(name) && listed?.any { it.id == host && it.isAway } == true)) {
                 expire(id, RelayError.NotConnected(name, host))
                 return@launch
             }
@@ -607,9 +657,15 @@ class RelayClient(
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                expire(id, RelayError.ConnectionLost(name, host))
+                if (uploadRoute != null && socket === open && id in pending) {
+                    // A partial upload is as unsafe to follow as an unanswered one.
+                    retire(open, reason = null)
+                } else {
+                    expire(id, RelayError.ConnectionLost(name, host))
+                }
             }
         }
+        if (uploadRoute != null) result.invokeOnCompletion { writer.cancel() }
         return id to result
     }
 
@@ -930,6 +986,13 @@ class RelayClient(
         when (frame) {
             is RelayToClient.Hosts -> {
                 listed = frame.hosts
+                // A host can disappear and return before MultiRelay collects either list. Keep
+                // the socket slot until the ACK, but never accept a path from that old route.
+                for (entry in pending.values) {
+                    if (entry.uploadRoute != null && frame.hosts.none { it.id == entry.host && !it.isAway }) {
+                        entry.uploadStale = true
+                    }
+                }
                 publishData(RelayUpdate.Hosts(frame.hosts, settled = awayRequest == null))
             }
             is RelayToClient.Event -> {
@@ -947,7 +1010,12 @@ class RelayClient(
             }
             is RelayToClient.Result -> {
                 val entry = pending.remove(frame.id) ?: return
-                entry.result.complete(frame.result)
+                // Decide here: this very reply may let swapIfIdle retire a still-valid route.
+                if (entry.lostUploadRoute()) {
+                    entry.result.completeExceptionally(RelayError.ConnectionLost(entry.call, entry.host))
+                } else {
+                    entry.result.complete(frame.result)
+                }
                 // A legacy hub may ignore the subscription instead of refusing it. Only its
                 // own snapshot can establish that there is no second list to wait for.
                 val subscription = awayRequest
@@ -985,10 +1053,13 @@ class RelayClient(
             else -> error.message
         } ?: error.toString()
 
-    private companion object {
+    companion object {
+        internal const val SAVE_ATTACHMENT = "save_attachment"
+        internal const val ATTACHMENT_TIMEOUT_MS = 60_000L
+
         // Decoded updates waiting for the store. While it is full the client stops reading the
         // socket until the store takes one, so no update is dropped or refused.
-        const val UPDATE_CAPACITY = 8
-        val EMPTY_HOST_CONNECTIONS: StateFlow<Map<String, ConnectionState>> = MutableStateFlow(emptyMap())
+        private const val UPDATE_CAPACITY = 8
+        private val EMPTY_HOST_CONNECTIONS: StateFlow<Map<String, ConnectionState>> = MutableStateFlow(emptyMap())
     }
 }

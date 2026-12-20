@@ -3,8 +3,6 @@ package ai.river.pilot.ui
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
 import ai.river.pilot.kit.DocSegment
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -40,15 +38,11 @@ internal fun HistoryMenu(navigation: ThreadHistory, supportsDocs: Boolean, close
     val earlier = navigation.earlier
     if (earlier != EarlierHistory.None) {
         val loading = earlier == EarlierHistory.Loading
-        DropdownMenuItem(
-            text = {
-                Text(
-                    stringResource(
-                        if (loading) R.string.thread_loading_history
-                        else R.string.thread_load_history
-                    )
-                )
-            },
+        PilotMenuItem(
+            ThreadGlyph.History,
+            stringResource(
+                if (loading) R.string.thread_loading_history else R.string.thread_load_history
+            ),
             enabled = !loading,
             modifier = Modifier.testTag("menu-load-earlier"),
             onClick = {
@@ -58,8 +52,9 @@ internal fun HistoryMenu(navigation: ThreadHistory, supportsDocs: Boolean, close
         )
     }
     if (supportsDocs) {
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.thread_documents)) },
+        PilotMenuItem(
+            ThreadGlyph.Docs,
+            stringResource(R.string.thread_documents),
             modifier = Modifier.testTag("menu-documents"),
             onClick = {
                 close()

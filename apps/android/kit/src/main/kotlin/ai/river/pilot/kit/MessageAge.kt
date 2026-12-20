@@ -11,6 +11,7 @@ object MessageAge {
     private const val SECOND = 1_000L
     private const val MINUTE = 60 * SECOND
     private const val HOUR = 60 * MINUTE
+    private const val DAY = 24 * HOUR
 
     /** Platforms supply translated copy while sharing the same age and refresh boundaries. */
     class Labels(
@@ -18,6 +19,8 @@ object MessageAge {
         val secondsAgo: (Int) -> String = { "${it}s ago" },
         val minutesAgo: (Int) -> String = { "${it}m ago" },
         val shortMinutes: (Int) -> String = { "${it}m" },
+        val shortHours: (Int) -> String = { "${it}h" },
+        val shortDays: (Int) -> String = { "${it}d" },
         val yesterday: (String) -> String = { "Yesterday, $it" },
         val dateAndTime: (String, String) -> String = { date, time -> "$date, $time" },
     )
@@ -73,8 +76,35 @@ object MessageAge {
         val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
         return when {
             date.toLocalDate() == today -> date.format(clock)
-            age < 6 * 24 * HOUR -> date.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, monthDay.locale)
+            age < 6 * DAY -> date.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, monthDay.locale)
             else -> date.format(monthDay)
+        }
+    }
+
+    /** Relative age in one step: "now", "4m", "2h", "3d", then the month and day (matching iOS Theme.age). */
+    fun compactAge(
+        at: String?, nowMillis: Long, zone: ZoneId, monthDay: DateTimeFormatter,
+        labels: Labels = defaultLabels,
+    ): String? {
+        val sent = sent(at) ?: return null
+        val age = age(sent, nowMillis)
+        if (age < MINUTE) return labels.now
+        if (age < HOUR) return labels.shortMinutes((age / MINUTE).toInt())
+        if (age < DAY) return labels.shortHours((age / HOUR).toInt())
+        if (age < 30 * DAY) return labels.shortDays((age / DAY).toInt())
+        return Instant.ofEpochMilli(sent).atZone(zone).format(monthDay)
+    }
+
+    /** How long `compactAge` keeps its value before stepping to the next minute, hour, or day. */
+    fun compactAgeChangesIn(at: String?, nowMillis: Long): Long? {
+        val sent = sent(at) ?: return null
+        val age = age(sent, nowMillis)
+        val ahead = (sent - nowMillis).coerceAtLeast(0)
+        return when {
+            age < HOUR -> ahead + MINUTE - age % MINUTE
+            age < DAY -> ahead + HOUR - age % HOUR
+            age < 30 * DAY -> ahead + DAY - age % DAY
+            else -> null
         }
     }
 

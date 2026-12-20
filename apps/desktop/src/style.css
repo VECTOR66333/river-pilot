@@ -2647,9 +2647,34 @@ code.markdown-math-block {
   padding-left: 0;
 }
 /* A line between hosts; a host's sign-in lines stay with it. */
-.hosts-settings-table tr + tr:not(.linked-sign-in) td {
+.hosts-settings-table tr + tr:not(.linked-sign-in, .github-status) td {
   border-top: 1px solid var(--border);
 }
+.github-status-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+.github-status-line details {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.github-status-line summary {
+  cursor: pointer;
+}
+.github-status-line summary span {
+  margin-left: 4px;
+}
+.github-status-details {
+  margin: 5px 0 0 14px;
+  line-height: 1.55;
+}
+.github-status-details p {
+  margin: 0;
+}
+.hosts-settings-table tr.github-status td,
 .hosts-settings-table tr.linked-sign-in td {
   grid-column: 1 / -1;
   padding: 0 0 8px 20px;

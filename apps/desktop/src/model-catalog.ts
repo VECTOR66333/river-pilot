@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { backend } from './api';
 import { DaemonCapabilities } from './hooks';
-import { rememberEfforts } from './models';
+import { beginEffortListing } from './models';
 import { report } from './report';
 import type { Config, ModelList, ProviderConfig } from './types';
 
@@ -318,6 +318,7 @@ function createCatalog(providers: readonly ProviderConfig[], host?: string) {
       return loading.done;
     const after = loading?.done;
     const ticket = ++loads;
+    const remember = beginEffortListing(host);
     const entry = { fresh, started: false, asked: changes, done: Promise.resolve() };
     entry.done = (async () => {
       await after;
@@ -329,7 +330,7 @@ function createCatalog(providers: readonly ProviderConfig[], host?: string) {
           ...(fresh ? { refresh: true } : {}),
           ...(host ? { host } : {}),
         });
-        rememberEfforts(list.models, host);
+        remember(list.models);
         loadedAt = Date.now();
         loadedAfter = entry.asked;
         publish({ ...state, list: keepFailed(state.list, list), refreshing: false, error: '' });

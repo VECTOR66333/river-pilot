@@ -1,7 +1,6 @@
 package ai.river.pilot.kit
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -55,6 +54,8 @@ data class HostState(
     val error: String? = null,
     /** Counts successful snapshots; a transcript loaded under an older generation is reloaded. */
     val syncGeneration: Int = 0,
+    /** Local invalidation counter. Readings live only in the open Usage sheet. */
+    val limitsRevision: Int = 0,
     /** A snapshot is on its way: what the phone shows for this host may be behind. */
     val syncing: Boolean = false,
     /** The snapshot came from a hub while this computer was away. It may be behind. */
@@ -602,7 +603,6 @@ class ThreadStore(
 
     private val queuedChangesFlow = MutableStateFlow<Map<String, QueuedChange>>(emptyMap())
     private val queuedJobs = HashMap<String, Job>()
-    private val attachmentUploads = Mutex()
 
     /** A queued message this phone opened for editing on `host`. `closed`: its editor is gone and the release is owed. */
     private class EditorHold(val host: String, val thread: String, var closed: Boolean = false)
@@ -1141,6 +1141,7 @@ class ThreadStore(
                     if (sync.ready) update(id) { it.copy(warps = warps) } else sync.warps = warps
                 }
                 "river-pilot-needs-changed" -> loadNeeds(id)
+                "river-pilot-limits-changed" -> update(id) { it.copy(limitsRevision = it.limitsRevision + 1) }
                 "river-pilot-repo-urls" -> {
                     val urls = (decoded as? DecodedPayload.RepoUrls)?.urls ?: runCatching { update.payload.decode<Map<String, String>>() }.getOrNull() ?: return
                     if (sync.ready) update(id) { it.copy(repoUrls = urls) } else sync.repoUrls = urls
@@ -1593,6 +1594,35 @@ class ThreadStore(
         return relay.callOn(host, name, args, on = syncs[host]?.connection)
     }
 
+    /** Read on demand, never into the snapshot or persistent cache. */
+    suspend fun accountLimits(id: String): List<ProviderLimits>? {
+        val owner = host(id) ?: return null
+        if (!owner.hasCurrentSnapshot || owner.snapshot?.capabilities?.accountLimits != true) return null
+        val sync = readySync(id) ?: return null
+        return try {
+            val reply = relay.callOn(id, "account_limits", on = sync.connection)
+            val providers = withContext(work) { reply.decode<AccountLimits>().providers }
+            providers.takeIf { readySync(id) === sync && host(id)?.limitsRevision == owner.limitsRevision }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** A computer's CLI is private to its direct pairing, even during fallback to a live proxy. */
+    fun githubCliCheck(id: String): (suspend () -> GitHubCliStatus)? {
+        val sync = readySync(id) ?: return null
+        val host = host(id) ?: return null
+        if (sync.connection.directHost != id || !host.hasCurrentSnapshot || host.snapshot?.capabilities?.githubCliStatus != true) return null
+        return {
+            if (readySync(id) !== sync) throw StoreError.HostNotReady()
+            val reply = relay.callOn(id, "github_cli_status", on = sync.connection)
+            if (readySync(id) !== sync) throw StoreError.HostNotReady()
+            reply.decode<GitHubCliStatus>()
+        }
+    }
+
     suspend fun dashboard(
         host: String,
         open: List<String> = emptyList(),
@@ -2033,8 +2063,7 @@ class ThreadStore(
 
     /**
      * Puts a file on `host` for the next message to carry; the host keeps it under its hash, so
-     * the same file sent twice is stored once. The whole file travels in one call, and one call
-     * at a time.
+     * the same file sent twice is stored once. Each socket admits one file at a time.
      */
     suspend fun saveAttachment(
         host: String,
@@ -2051,48 +2080,27 @@ class ThreadStore(
                     put("bytesBase64", java.util.Base64.getEncoder().encodeToString(bytes))
                 }
             }
-        // One file on the wire at a time: the next goes when the host has answered this one, or
-        // the socket that carried it is gone. Two of the largest are more than a socket queues
-        // to send, and one over that limit is closed, which fails every other call with it. The
-        // call runs in the store's scope: a caller that goes away, as when its screen closes,
-        // stops waiting for the answer, but the socket still holds the file's bytes, and the
-        // next file waits for this one all the same.
-        val saved = CompletableDeferred<JsonElement>()
-        scope.launch {
-            try {
-                saved.complete(
-                    attachmentUploads.withLock {
-                        // A call waits for its answer as long as its socket lives, so the next
-                        // file never joins this one's bytes there: it goes when the host has
-                        // answered, or on a new socket once this one has dropped, as one whose
-                        // pings stop does.
-                        uploadWhenReady(host, args)
-                    },
-                )
-            } catch (failure: Throwable) {
-                saved.completeExceptionally(failure)
-                if (failure is CancellationException) throw failure
-            }
-        }
-        val result = saved.await()
+        // Stay in the caller's job so cancellation withdraws a file still waiting for admission.
+        val result = withContext(scope.coroutineContext.minusKey(Job)) { uploadWhenReady(host, args) }
         return withContext(work) { result.decode<Attachment>() }
     }
 
     /** A file picked while the connection is replaced waits for the computer on the new socket. */
     private suspend fun uploadWhenReady(host: String, args: JsonObject): JsonElement {
-        suspend fun send(): JsonElement {
+        suspend fun ready(excluding: RelayUpdate.State? = null): RelayUpdate.State {
             val sync = withTimeoutOrNull(READY_WAIT) {
-                hostsFlow.mapNotNull { readySync(host) }.first()
+                hostsFlow.mapNotNull { readySync(host)?.takeUnless { it.connection === excluding } }.first()
             } ?: throw StoreError.HostNotReady()
             check(host(host)?.snapshot?.capabilities?.attachments == true) { "Update River Pilot on this computer to attach files." }
-            return relay.callOn(host, "save_attachment", args, on = sync.connection)
+            return sync.connection
         }
+        val route = ready()
         return try {
-            send()
+            relay.callOn(host, RelayClient.SAVE_ATTACHMENT, args, on = route)
         } catch (_: RelayError.NotConnected) {
-            // The connection retired between the readiness check and admission. No bytes were
-            // sent, so wait for the replacement's snapshot once.
-            send()
+            // No bytes were sent. MultiRelay can still advertise the retired route while it
+            // drains. Wait for a different ready route once; never replay an admitted file.
+            relay.callOn(host, RelayClient.SAVE_ATTACHMENT, args, on = ready(excluding = route))
         }
     }
 

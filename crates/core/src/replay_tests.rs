@@ -42,6 +42,7 @@ fn replay_safe_before(request: &Request) -> bool {
         | Request::ReadDocument { .. }
         | Request::ReadImage { .. }
         | Request::ReadAttachmentPreview { .. }
+        | Request::ReadAttachmentSlice { .. }
         | Request::ReadMediaSlice { .. }
         | Request::ReadPdfSlice { .. }
         | Request::Focus { .. }
@@ -93,6 +94,7 @@ fn replay_safe_before(request: &Request) -> bool {
                 | "model_route"
                 | "model_availability"
                 | "check_provider"
+                | "github_cli_status"
                 | "search_threads"
                 | "context"
                 | "welcome_connectivity"
@@ -311,6 +313,11 @@ fn requests() -> Vec<Request> {
             path: p.clone(),
             cwd: cwd.clone(),
             host: host.clone(),
+        },
+        Request::ReadAttachmentSlice {
+            path: p.clone(),
+            offset: 0,
+            length: 4096,
         },
         Request::ReadMediaSlice {
             path: p.clone(),
@@ -923,7 +930,8 @@ async fn every_declared_method_is_answered() -> Result<()> {
     let params = |method: &str| match method {
         // Asked of a linked host that is not there: answered by the arm,
         // which asks no provider here.
-        "models" | "model_route" | "model_availability" | "process_memory" => {
+        "models" | "model_route" | "model_availability" | "process_memory"
+        | "github_cli_status" => {
             json!({"host": "no-such-host"})
         }
         // Refused by the arm's own check of the hosts file, which it then

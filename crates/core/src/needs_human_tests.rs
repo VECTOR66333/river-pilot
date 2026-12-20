@@ -3273,6 +3273,40 @@ fn a_declared_approval_of_an_unattached_pr_is_refreshed_and_shows_its_state() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn cached_pr_status_with_a_note_invalidates_an_unattached_approval() -> Result<()> {
+    let (root, core) = crate::session_tests::core()?;
+    let id = create(&mut core.state.store.lock(), root.path())?;
+    let url = "https://github.com/Acme/App/pull/108";
+    core.state
+        .store
+        .lock()
+        .declare_needs(&id, Some("n"), &[approval(url, "Merge it")])?;
+    let mut view = pr(108);
+    view["statusCheckRollup"] = json!([{"name":"CI","status":"COMPLETED","conclusion":"SUCCESS"}]);
+    let mut current = crate::pr_poller::Current {
+        snapshot: Arc::new(crate::pr::from_responses(url, 108, &view, &[], &[])),
+        note: None,
+    };
+    let card = || -> Result<Value> {
+        Ok(core.state.store.lock().needs_human(Some(&id))?[0]
+            .pr
+            .clone()
+            .unwrap())
+    };
+    crate::workflow::record_pr_status(&core, &id, url, &current)?;
+    assert_eq!(card()?["readyToMerge"], true);
+    current.note = Some("Polling paused".into());
+    crate::workflow::record_pr_status(&core, &id, url, &current)?;
+    let stale = card()?;
+    assert_eq!(stale["error"], "Polling paused");
+    assert_eq!(stale["readyToMerge"], false);
+    current.note = None;
+    crate::workflow::record_pr_status(&core, &id, url, &current)?;
+    assert_eq!(card()?["readyToMerge"], true);
+    Ok(())
+}
+
 #[test]
 fn behind_is_ready_to_merge_only_under_a_merge_queue_and_blocked_stays_blocked() {
     let label = |edit: fn(&mut Value)| {

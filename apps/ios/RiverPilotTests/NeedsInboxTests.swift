@@ -16,7 +16,8 @@ nonisolated final class ToldRelay: RelayTransport {
     func start() async {}
     func close() async {}
     func reconnectNow() async {}
-    func call(host: String, _ name: String, args: JSONValue) async throws -> JSONValue { throw CancellationError() }
+    @MainActor var reply: (String) throws -> JSONValue = { _ in throw CancellationError() }
+    @MainActor func call(host: String, _ name: String, args: JSONValue) async throws -> JSONValue { try reply(name) }
 }
 
 /// The Needs-you inbox against the sample computer, through the app's own store.
@@ -94,9 +95,65 @@ struct NeedsInboxTests {
         await center.refresh(store: store)
         let pull = try #require(center.rows(store: store).first { $0.filter == .pullRequests })
         #expect(pull.row?.pr?.readyToMerge == true && store.host(pull.hostId)?.snapshot?.capabilities?.mergePr == true)
-        try await center.merge(pull, method: .squash, store: store)
+        await store.dashboard.refresh(store: store)
+        let confirmation = try center.offer(pull, store: store)
+        try await center.merge(confirmation, method: .squash, store: store)
         #expect(!center.rows(store: store).contains { $0.id == pull.id })
         #expect(await eventually { center.needs[SampleComputer.hostId]?.contains { $0.pr != nil } == false })
+    }
+
+    @Test(arguments: ["needs", "dashboard"])
+    func cachedApprovalCannotOfferOrConfirmMergeAfterFailure(_ failure: String) async throws {
+        let relay = ToldRelay()
+        let url = "https://example.com/app/pull/7"
+        let snapshot = Snapshot(threads: [RiverPilotThread(id: "t", title: "Fix")], capabilities: Capabilities(dashboard: true, mergePr: true))
+        let row = NeedRow(id: "need", kind: "pr_approval", title: "Merge", threadId: "t", pr: NeedPullRequest(url: url, readyToMerge: true))
+        let checked = Date().ISO8601Format()
+        var fail = false
+        var merges = 0
+        relay.reply = { name in
+            if fail && name == failure { throw CancellationError() }
+            switch name {
+            case "snapshot": return try JSONValue(encoding: snapshot)
+            case "needs": return try JSONValue(encoding: NeedsReply(needs: [row]))
+            case "dashboard": return [
+                "prs": [["id": "pr", "url": .string(url), "threadId": "t", "threadTitle": "Fix", "title": "Fix", "state": "OPEN", "autoMerge": false, "lastCheckedAt": .string(checked)]],
+                "history": [], "totalPRs": 1, "moreHistory": false, "truncated": false,
+            ]
+            case "merge_pr": merges += 1; return ["merged": true]
+            default: throw CancellationError()
+            }
+        }
+        let store = ThreadStore(relay: relay)
+        store.start()
+        defer { store.stop() }
+        relay.tell.yield(.state(.open))
+        relay.tell.yield(.hosts([HostInfo(id: "mac", name: "Mac", version: "test")]))
+        try #require(await eventually { store.hasCurrentSnapshot("mac") })
+        let center = NeedsCenter.of(store)
+        await center.refresh(store: store)
+        let need = try #require(center.rows(store: store).first)
+        #expect(throws: DashboardError.self) { try center.offer(need, store: store) }
+        await store.dashboard.refresh(store: store)
+        let confirmation = try center.offer(need, store: store)
+        fail = true
+        await center.refresh(store: store)
+        await store.dashboard.refresh(store: store)
+        #expect(center.rows(store: store).first == need)
+        #expect(throws: DashboardError.self) { try center.offer(need, store: store) }
+        await #expect(throws: DashboardError.self) { try await center.merge(confirmation, method: .squash, store: store) }
+        #expect(merges == 0)
+
+        fail = false
+        store.resync(host: "mac")
+        try #require(await eventually { store.host("mac")?.syncGeneration == 2 })
+        await center.refresh(store: store)
+        await store.dashboard.refresh(store: store)
+        await #expect(throws: DashboardError.self) { try await center.merge(confirmation, method: .squash, store: store) }
+        #expect(merges == 0, "a reconnect needs a new confirmation")
+        let fresh = try center.offer(need, store: store)
+        #expect(try await center.merge(fresh, method: .squash, store: store))
+        #expect(merges == 1)
     }
 
     @Test func rendersTheInboxAndItsCards() async throws {

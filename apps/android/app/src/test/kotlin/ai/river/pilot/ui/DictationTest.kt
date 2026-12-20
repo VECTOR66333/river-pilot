@@ -518,7 +518,7 @@ class DictationTest : RiverPilotJourneyBase() {
         checkCover(
             photo,
             open = { compose.onNodeWithTag("picture").performClick() },
-            dismiss = { compose.onNodeWithTag("picture-whole").performClick() },
+            dismiss = { compose.onNodeWithContentDescription("Close image preview").performClick() },
         )
     }
 

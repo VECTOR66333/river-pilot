@@ -88,6 +88,7 @@ url = "https://services.river.ai/river-pilot/v1/account/sharing"
 # Current rolling usage limit percentages and reset times for signed-in
 # accounts subject to usage limits (empty for accounts with none).
 [limits]
+phone = true
 url = "https://services.river.ai/river-pilot/v1/account/limits"
 
 # Current subscription plan, credit balance, and self-serve plan/billing actions

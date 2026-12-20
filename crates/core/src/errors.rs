@@ -170,6 +170,9 @@ pub struct Notice {
     /// providers (for example when a provider's quota or capacity is spent).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open_providers: bool,
+    /// Opens Settings → Hosts to check the GitHub CLI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_hosts: bool,
     /// Offers to check for a River Pilot update (for example when a provider
     /// refuses an outdated client build with `client_required`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -221,6 +224,7 @@ pub(crate) fn insert_notice_locked(notices: &mut Vec<Notice>, notice: Notice) {
             shown.sharing = notice.sharing;
             shown.sign_in = notice.sign_in;
             shown.open_providers = notice.open_providers;
+            shown.open_hosts = notice.open_hosts;
             shown.open_update = notice.open_update;
             shown.overflow_target = notice.overflow_target;
         } else {
@@ -234,6 +238,7 @@ pub(crate) fn insert_notice_locked(notices: &mut Vec<Notice>, notice: Notice) {
                 && shown.sharing == notice.sharing
                 && shown.sign_in == notice.sign_in
                 && shown.open_providers == notice.open_providers
+                && shown.open_hosts == notice.open_hosts
                 && shown.open_update == notice.open_update
                 && shown.overflow_target.as_ref().map(|t| t.preset.as_str())
                     == notice.overflow_target.as_ref().map(|t| t.preset.as_str())

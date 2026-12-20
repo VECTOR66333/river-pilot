@@ -131,6 +131,14 @@ impl SavedListing {
             .collect()
     }
 
+    /// A saved key can change without changing the provider's fingerprint.
+    pub(crate) fn forget_keys(&mut self, path: &Path, accounts: &BTreeSet<&str>) -> bool {
+        let before = self.providers.len();
+        self.providers
+            .retain(|id, _| !accounts.contains(crate::api_keys::account_for(path, id).as_str()));
+        before != self.providers.len()
+    }
+
     /// Whether `other` names the same references for the same providers,
     /// whenever it was listed: nothing to write.
     pub fn names_the_same(&self, other: &Self) -> bool {

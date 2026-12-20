@@ -55,7 +55,9 @@ async function contextMenu(name) {
   if (name && process.env.RIVER_PILOT_TEST_RESULTS)
     for (const theme of ['light', 'dark']) {
       await setTheme(theme);
-      await browser.saveScreenshot(join(process.env.RIVER_PILOT_TEST_RESULTS, `${name}-${theme}.png`));
+      await browser.saveScreenshot(
+        join(process.env.RIVER_PILOT_TEST_RESULTS, `${name}-${theme}.png`),
+      );
     }
   const rows = await browser.execute(() =>
     [...document.querySelectorAll('[aria-label="Detected skills"] li')].map((row) => [
@@ -127,7 +129,11 @@ describe('a hub linked to a peer daemon', () => {
     await invoke('workflow', {
       threadId: localThread,
       operation: 'create',
-      input: { title: 'On this machine', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE, model: 'gpt-5.5' },
+      input: {
+        title: 'On this machine',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+        model: 'gpt-5.5',
+      },
     });
     await $(`[data-thread="${localThread}"]`).waitForDisplayed();
     assert.equal(
@@ -646,6 +652,16 @@ sleep 600`;
       );
       await $('.settings-window').waitForDisplayed();
       await $('.settings-nav').$('button=Hosts').click();
+      // Test daemons never query a live account. Check that the local row
+      // reaches its safe fallback and can run a second check in WebKit.
+      const github = $('.hosts-settings-table tr.github-status');
+      const checkAgain = github.$('button=Check again');
+      await checkAgain.waitForEnabled();
+      await github.$('summary').click();
+      assert.match(await github.getText(), /gh auth status/);
+      await checkAgain.click();
+      await checkAgain.waitForEnabled();
+      await github.$('summary').click();
       await $(`.hosts-settings-table tr[data-host="${longHost}"]`).waitForExist({
         timeout: 10_000,
         timeoutMsg: `${longHost} never appeared in Settings → Hosts`,

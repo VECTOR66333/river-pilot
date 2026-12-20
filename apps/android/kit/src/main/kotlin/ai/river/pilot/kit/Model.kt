@@ -512,7 +512,57 @@ data class Capabilities(
     val buildPlan: Boolean? = null,
     /** Only hosts that advertise this accept `set_title` from a phone. */
     val titleEdits: Boolean? = null,
+    /** The directly paired host serves `account_limits`. */
+    val accountLimits: Boolean? = null,
+    val githubCliStatus: Boolean? = null,
 )
+
+@Serializable
+data class GitHubCliStatus(
+    val state: String,
+    val checkedAt: String,
+    val login: String? = null,
+    val version: String? = null,
+    val path: String? = null,
+    val lastSyncAt: String? = null,
+)
+
+@Serializable
+data class AccountLimitWindow(
+    val label: String,
+    val remainingPercent: Int,
+    val pool: String? = null,
+    val resetsAt: String? = null,
+) {
+    @kotlinx.serialization.Transient
+    val reset: java.time.Instant? = resetsAt?.let { java.time.Instant.parse(it) }
+
+    init {
+        require(remainingPercent in 0..100)
+        require(listOfNotNull(label, pool).all { it.isNotBlank() && '$' !in it && it.none(Char::isISOControl) })
+    }
+}
+
+@Serializable
+data class PlanCredits(val hasCredits: Boolean, val unlimited: Boolean, val balance: String? = null) {
+    init {
+        require(balance == null || (balance.length <= 40 && balance.matches(Regex("[0-9]+(?:\\.[0-9]+)?"))))
+    }
+}
+
+@Serializable
+data class ProviderLimits(
+    val provider: String,
+    val windows: List<AccountLimitWindow>?,
+    val credits: PlanCredits? = null,
+) {
+    init {
+        require(provider.isNotBlank() && provider.none(Char::isISOControl) && '@' !in provider)
+    }
+}
+
+@Serializable
+internal data class AccountLimits(val providers: List<ProviderLimits>)
 
 /** One model of the `models` result, with the choices the desktop's picker offers for it. */
 @Serializable
@@ -1078,10 +1128,11 @@ data class DashboardPR(
     val lastCheckedAt: String? = null,
     val checkDetails: List<@Serializable(with = CheckDetailsSerializer::class) PullRequestCheck>? = null,
     val checkUnavailable: Boolean = false,
+    val mergeable: String? = null,
 ) {
     val statusLabel: String
         get() =
-            when {
+            statusProblem?.label ?: when {
                 mergeQueue == "queued" -> "Queued to merge"
                 autoMerge -> "Auto-merge on"
                 isDraft == true -> "Draft"

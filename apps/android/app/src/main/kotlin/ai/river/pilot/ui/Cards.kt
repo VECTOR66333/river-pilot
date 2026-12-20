@@ -28,9 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -79,6 +76,24 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
+internal fun TurnFooter(label: String) {
+    Row(
+        Modifier.padding(top = 4.dp).testTag("turn-totals").clearAndSetSemantics {
+            contentDescription = "This turn took $label"
+        },
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(R.drawable.ic_clock), null, Modifier.size(13.dp), tint = RiverPilotPalette.subtle)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            color = RiverPilotPalette.subtle,
+        )
+    }
+}
+
+@Composable
 internal fun Note(
     text: String,
     modifier: Modifier = Modifier,
@@ -101,7 +116,7 @@ private fun sidebarFormatter(locale: Locale, skeleton: String): DateTimeFormatte
  * not run while the phone sleeps.
  */
 @Composable
-internal fun messageAge(at: String?, sidebar: Boolean = false): String? {
+internal fun messageAge(at: String?, sidebar: Boolean = false, relative: Boolean = false): String? {
     if (at == null) return null
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -114,6 +129,8 @@ internal fun messageAge(at: String?, sidebar: Boolean = false): String? {
             secondsAgo = { resources.getQuantityString(R.plurals.time_seconds_ago, it, it) },
             minutesAgo = { resources.getQuantityString(R.plurals.time_minutes_ago, it, it) },
             shortMinutes = { resources.getQuantityString(R.plurals.time_short_minutes, it, it) },
+            shortHours = { resources.getQuantityString(R.plurals.time_short_hours, it, it) },
+            shortDays = { resources.getQuantityString(R.plurals.time_short_days, it, it) },
             yesterday = { resources.getString(R.string.time_yesterday_clock, it) },
             dateAndTime = { date, time -> resources.getString(R.string.time_date_clock, date, time) },
         )
@@ -121,19 +138,23 @@ internal fun messageAge(at: String?, sidebar: Boolean = false): String? {
     // The zone and the 12- or 24-hour setting can change while the app is away.
     fun label(now: Long): String? {
         val zone = ZoneId.systemDefault()
+        if (relative) return MessageAge.compactAge(at, now, zone, sidebarFormatter(locale, "MMMd"), labels)
         val hour24 = DateFormat.is24HourFormat(context)
         if (!sidebar) return MessageAge.label(at, now, zone, hour24, locale, labels)
         return MessageAge.sidebarLabel(at, now, zone, sidebarFormatter(locale, if (hour24) "Hm" else "hm"), sidebarFormatter(locale, "MMMd"), labels)
     }
     LocalDisplayTime.current?.let { return label(it) }
-    val initial = remember(at, context, sidebar, labels) { label(System.currentTimeMillis()) }
-    val label by produceState(initial, at, context, lifecycle, sidebar, labels) {
+    val initial = remember(at, context, sidebar, relative, labels) { label(System.currentTimeMillis()) }
+    val label by produceState(initial, at, context, lifecycle, sidebar, relative, labels) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 val now = System.currentTimeMillis()
                 val zone = ZoneId.systemDefault()
                 value = label(now)
-                delay(MessageAge.changesIn(at, now, zone, sidebar) ?: break)
+                val wait =
+                    if (relative) MessageAge.compactAgeChangesIn(at, now)
+                    else MessageAge.changesIn(at, now, zone, sidebar)
+                delay(wait ?: break)
             }
         }
     }
@@ -149,18 +170,20 @@ fun UserBubble(
     Column(
         Modifier.fillMaxWidth().padding(start = 40.dp),
         horizontalAlignment = Alignment.End,
-        verticalArrangement = Arrangement.spacedBy(if (attachments.isNotEmpty()) 6.dp else 2.dp),
+        verticalArrangement = Arrangement.spacedBy(if (attachments.isNotEmpty()) 6.dp else 4.dp),
     ) {
         Column(
-            Modifier.clip(RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp)).background(ConversationColors.bubble)
+            Modifier.clip(RoundedCornerShape(12.dp, 12.dp, 3.dp, 12.dp)).background(ConversationColors.bubble)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             SelectionContainer {
-                MarkdownView(text, bodyStyle = MaterialTheme.typography.bodyLarge, attachments = attachments)
+                MarkdownView(text, bodyStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp), attachments = attachments)
             }
         }
         AttachmentsRow(attachments)
-        if (note != null) Note(note)
+        if (note != null) {
+            Text(note, style = MaterialTheme.typography.labelSmall, color = RiverPilotPalette.subtle)
+        }
     }
 }
 
@@ -199,6 +222,8 @@ data class TurnPlace(
     val seeking: Boolean = false,
     /** The answered question is not in the thread's history. */
     val unfound: Boolean = false,
+    /** What this finished turn took (duration and tool count), shown under its concluding reply. */
+    val footer: String? = null,
 )
 
 /** One transcript item, in the conversation or in a work group's details. */
@@ -257,8 +282,13 @@ internal fun TextMessage(
                     item.isQuestionReply -> recorded()
                     item.kind == ItemKind.Assistant && answer != null -> AnswerCard(item, answer, place, age)
                     item.kind == ItemKind.Assistant -> {
-                        if (place.conclusion) HorizontalDivider(Modifier.padding(top = 4.dp, bottom = 10.dp).testTag("conclusion-${item.id}"))
-                        SelectionContainer { MarkdownView(item.shownText, Modifier.fillMaxWidth().testTag("assistant-${item.id}"), MaterialTheme.typography.bodyLarge) }
+                        SelectionContainer {
+                            MarkdownView(
+                                item.shownText,
+                                Modifier.fillMaxWidth().testTag("assistant-${item.id}"),
+                                MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                            )
+                        }
                     }
                     from != null || item.kind == ItemKind.Peer ->
                         Surface(shape = RoundedCornerShape(20.dp), color = ConversationColors.card, contentColor = MaterialTheme.colorScheme.onSurface,
@@ -279,6 +309,7 @@ internal fun TextMessage(
                         }
                     }
                 }
+                place.footer?.let { TurnFooter(it) }
                 place.answered?.let { link ->
                     val at = if (showTimes) messageAge(link.answer.at) else null
                     Row(
@@ -343,8 +374,8 @@ internal fun TranscriptError(item: Item, readFullText: suspend () -> String) {
                 Icon(painterResource(R.drawable.ic_transcript_error), null, Modifier.size(14.dp), tint = RiverPilotPalette.error)
                 Text(stringResource(R.string.transcript_turn_error), style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.error)
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text(copyLabel) }, onClick = ::copy)
+            PilotMenu(menu, { menu = false }) {
+                PilotMenuItem(ThreadGlyph.Copy, copyLabel, onClick = ::copy)
             }
         }
         if (copying || failed) {

@@ -429,50 +429,42 @@ class RemoteActionsTest {
             assertEquals(listOf("steer", "queue"), deliveries)
         }
 
+    private fun TestScope.holdingUploads(): Harness =
+        Harness(this, responder = { frame ->
+            when (frame.getValue("call").jsonPrimitive.content) {
+                "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
+                "needs" -> FakeHost.result(frame, needs())
+                "save_attachment" -> null
+                else -> FakeHost.responder()(frame)
+            }
+        }).also { it.connect(this) }
+
     @Test
     fun filesGoToTheMacOneAtATime() =
         runTest {
-            val unanswered = ArrayList<JsonObject>()
-            val harness =
-                Harness(this, responder = { frame ->
-                    when (frame.getValue("call").jsonPrimitive.content) {
-                        "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
-                        "needs" -> FakeHost.result(frame, needs())
-                        "save_attachment" -> null.also { unanswered += frame }
-                        else -> FakeHost.responder()(frame)
-                    }
-                })
-            harness.connect(this)
+            val harness = holdingUploads()
+            fun uploads() = harness.socket.calls("save_attachment")
             val names = listOf("one.txt", "two.txt", "three.txt")
             val saved = names.map { name -> async { harness.store.saveAttachment(Fixtures.MAC, name, "text/plain", name.toByteArray()) } }
             runCurrent()
             // Together they could be more than the socket queues to send, which closes it.
-            assertEquals(listOf("one.txt"), unanswered.map { it.args().getValue("name").jsonPrimitive.content })
+            assertEquals(listOf("one.txt"), uploads().map { it.args().getValue("name").jsonPrimitive.content })
             for (name in names) {
-                val frame = unanswered.last()
+                val frame = uploads().last()
                 assertEquals(name, frame.args().getValue("name").jsonPrimitive.content, "in the order picked")
                 harness.socket.deliver(FakeHost.result(frame, Attachment("/data/attachments/$name", name, "text/plain").toJson()))
                 runCurrent()
             }
             assertEquals(names, saved.map { it.await().name })
-            assertEquals(3, unanswered.size)
+            assertEquals(3, uploads().size)
         }
 
     @Test
     fun aFileWhoseCallerLeftStillHoldsTheNextOneBack() =
         runTest {
-            val unanswered = ArrayList<JsonObject>()
-            val harness =
-                Harness(this, responder = { frame ->
-                    when (frame.getValue("call").jsonPrimitive.content) {
-                        "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
-                        "needs" -> FakeHost.result(frame, needs())
-                        "save_attachment" -> null.also { unanswered += frame }
-                        else -> FakeHost.responder()(frame)
-                    }
-                })
-            harness.connect(this)
-            fun names() = unanswered.map { it.args().getValue("name").jsonPrimitive.content }
+            val harness = holdingUploads()
+            fun uploads() = harness.socket.calls("save_attachment")
+            fun names() = uploads().map { it.args().getValue("name").jsonPrimitive.content }
             val first = async { harness.store.saveAttachment(Fixtures.MAC, "one.txt", "text/plain", "one".toByteArray()) }
             runCurrent()
             // The screen that asked closes. The socket still holds the file's bytes.
@@ -481,31 +473,25 @@ class RemoteActionsTest {
             val second = async { harness.store.saveAttachment(Fixtures.MAC, "two.txt", "text/plain", "two".toByteArray()) }
             runCurrent()
             assertEquals(listOf("one.txt"), names(), "the next file waits for the one on the wire")
-            harness.socket.deliver(FakeHost.result(unanswered.single(), Attachment("/data/attachments/one.txt", "one.txt", "text/plain").toJson()))
+            harness.socket.deliver(FakeHost.result(uploads().single(), Attachment("/data/attachments/one.txt", "one.txt", "text/plain").toJson()))
             runCurrent()
             assertEquals(listOf("one.txt", "two.txt"), names())
-            harness.socket.deliver(FakeHost.result(unanswered.last(), Attachment("/data/attachments/two.txt", "two.txt", "text/plain").toJson()))
+            harness.socket.deliver(FakeHost.result(uploads().last(), Attachment("/data/attachments/two.txt", "two.txt", "text/plain").toJson()))
             runCurrent()
             assertEquals("two.txt", second.await().name)
         }
 
     @Test
-    fun aFileTheComputerNeverConfirmsWaitsUntilItsSocketDropsAndTheNextGoesOnTheNewOne() =
+    fun missingAttachmentReplyRetiresItsSocketAndOnlyTheQueuedFileGoesOnTheReplacement() =
         runTest {
-            fun answering(save: Boolean): (JsonObject) -> JsonElement? =
-                { frame ->
-                    when (frame.getValue("call").jsonPrimitive.content) {
-                        "snapshot" -> FakeHost.result(frame, Fixtures.snapshotJson())
-                        "needs" -> FakeHost.result(frame, needs())
-                        "save_attachment" ->
-                            if (save) FakeHost.result(frame, Attachment("/data/attachments/two.txt", "two.txt", "text/plain").toJson()) else null
-                        else -> FakeHost.responder()(frame)
-                    }
-                }
-            // The first socket takes the file and never answers, though it still answers pings.
-            val harness = Harness(this, responder = answering(save = false))
-            harness.connect(this)
-            val second = ScriptedSocket().also { it.responder = answering(save = true) }
+            val harness = holdingUploads()
+            val second = ScriptedSocket()
+            second.responder = host { call, args ->
+                if (call == "save_attachment") {
+                    val name = args.getValue("name").jsonPrimitive.content
+                    Attachment("/data/attachments/$name", name, "text/plain").toJson()
+                } else needs()
+            }
             harness.opener.enqueue(second)
             fun names(socket: ScriptedSocket) = socket.calls("save_attachment").map { it.args().getValue("name").jsonPrimitive.content }
 
@@ -514,25 +500,74 @@ class RemoteActionsTest {
             runCurrent()
             assertEquals(listOf("one.txt"), names(harness.socket))
 
-            // No call is given up on while its socket lives: the first file waits for its answer,
-            // and the second for the first, however long that takes.
-            advanceTimeBy(10 * 60_000L)
+            advanceTimeBy(RelayClient.ATTACHMENT_TIMEOUT_MS)
+            assertTrue(harness.socket.pings > 0 && one.isActive && two.isActive)
             runCurrent()
-            assertTrue(one.isActive && two.isActive, "nothing gives up while the socket lives")
-            assertEquals(listOf("one.txt"), names(harness.socket), "the second file never joins the first on its socket")
-
-            // The socket goes, as a dead one does when its pings stop: the first fails with it, and
-            // the second goes on the new socket once the computer has loaded there.
-            harness.socket.drop()
-            runCurrent()
-            assertTrue(one.await().exceptionOrNull() is RelayError.ConnectionLost)
-            assertTrue(names(second).isEmpty(), "and waits for the computer on the new one")
-            advanceTimeBy(RelayTiming().firstBackoff)
-            runCurrent()
+            assertTrue(one.await().exceptionOrNull() is StoreError.TimedOut)
+            assertTrue(harness.socket.closed)
+            assertEquals(listOf("one.txt"), names(harness.socket))
+            assertTrue(two.isActive && names(second).isEmpty(), "wait for the new snapshot")
             second.deliver(FakeHost.hostsFrame)
             runCurrent()
             assertEquals(listOf("two.txt"), names(second))
             assertEquals("two.txt", two.await().name)
+
+            val retry = harness.store.saveAttachment(Fixtures.MAC, "one.txt", "text/plain", "one".toByteArray())
+            assertEquals("one.txt", retry.name)
+            assertEquals(listOf("two.txt", "one.txt"), names(second), "only an explicit retry resends the first file")
+        }
+
+    @Test
+    fun disconnectFailsTheAdmittedFileAndCancellingDuringReconnectWithdrawsAQueuedFile() =
+        runTest {
+            val harness = holdingUploads()
+            val next = ScriptedSocket().apply { responder = harness.socket.responder }
+            harness.opener.enqueue(next)
+            fun save(name: String) = async { runCatching { harness.store.saveAttachment(Fixtures.MAC, name, "text/plain", name.toByteArray()) } }
+            val lost = save("lost")
+            val removed = save("removed")
+            val kept = save("kept")
+            runCurrent()
+            harness.socket.drop()
+            runCurrent()
+            assertTrue(lost.await().exceptionOrNull() is RelayError.ConnectionLost)
+            removed.cancel()
+            advanceTimeBy(RelayTiming().firstBackoff + 1)
+            assertTrue(next.calls("save_attachment").isEmpty())
+            next.deliver(FakeHost.hostsFrame)
+            runCurrent()
+            val frame = next.calls("save_attachment").single()
+            assertEquals("kept", frame.args().getValue("name").jsonPrimitive.content)
+            // Cross the old call's deadline while the replacement still has a pending upload.
+            advanceTimeBy(RelayClient.ATTACHMENT_TIMEOUT_MS - RelayTiming().firstBackoff)
+            assertFalse(next.closed)
+            next.deliver(FakeHost.result(frame, Attachment("/data/kept", "kept", "text/plain").toJson()))
+            assertEquals("kept", kept.await().getOrThrow().name)
+            assertEquals(1, next.calls("save_attachment").size)
+        }
+
+    @Test
+    fun queuedCancellationWithdrawsOnlyThatFileAndEachAdmissionGetsItsOwnDeadline() =
+        runTest {
+            val harness = holdingUploads()
+            fun save(name: String) = async { harness.store.saveAttachment(Fixtures.MAC, name, "text/plain", name.toByteArray()) }
+            val first = save("first")
+            val removed = save("removed")
+            val last = save("last")
+            runCurrent()
+            removed.cancel()
+            for ((name, upload) in listOf("first" to first, "last" to last)) {
+                advanceTimeBy(RelayClient.ATTACHMENT_TIMEOUT_MS - 1)
+                assertTrue(upload.isActive)
+                val frame = harness.socket.calls("save_attachment").last()
+                assertEquals(name, frame.args().getValue("name").jsonPrimitive.content)
+                harness.socket.deliver(FakeHost.result(frame, Attachment("/data/$name", name, "text/plain").toJson()))
+                runCurrent()
+                assertEquals(name, upload.await().name)
+            }
+            advanceTimeBy(RelayClient.ATTACHMENT_TIMEOUT_MS)
+            assertFalse(harness.socket.closed, "a late timer cannot retire a healthy socket")
+            assertEquals(2, harness.socket.calls("save_attachment").size)
         }
 
     @Test

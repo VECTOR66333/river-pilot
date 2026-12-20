@@ -72,8 +72,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -290,13 +288,9 @@ internal fun DocsContent(
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.fillMaxWidth()) {
-                    if (hostId == null)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            LibraryHeading(stringResource(R.string.tab_docs), Modifier.weight(1f))
-                            if (known.size > 1 && preloadedPlans == null) {
-                                DocsPicker(known, selected, ::name) { selection = it }
-                            }
-                        }
+                    if (hostId == null && known.size > 1 && preloadedPlans == null) {
+                        DocsPicker(known, selected, ::name) { selection = it }
+                    }
                     if (supported) {
                         DocsSegmentSwitch(segment = segment, onChange = { segment = it })
                         if (segment == DocSegment.Briefs && listed.isNotEmpty()) {
@@ -524,9 +518,11 @@ private fun DocsPicker(
             )
             Icon(Icons.Filled.KeyboardArrowDown, null)
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(
-                text = { Text(all) },
+        PilotMenu(open, { open = false }) {
+            PilotMenuItem(
+                ThreadGlyph.Computer,
+                all,
+                selected = selected == null,
                 onClick = {
                     open = false
                     choose(null)
@@ -534,8 +530,10 @@ private fun DocsPicker(
                 modifier = Modifier.testTag("docs-computer-all"),
             )
             for (host in hosts) {
-                DropdownMenuItem(
-                    text = { Text(name(host.id)) },
+                PilotMenuItem(
+                    ThreadGlyph.Computer,
+                    name(host.id),
+                    selected = selected == host.id,
                     onClick = {
                         open = false
                         choose(host.id)
@@ -564,30 +562,22 @@ private fun BriefActions(
         ) {
             Icon(Icons.Filled.MoreVert, stringResource(R.string.docs_brief_actions, doc.card.title))
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        stringResource(
-                            if (unread) R.string.conversation_mark_read
-                            else R.string.conversation_mark_unread
-                        )
-                    )
-                },
+        PilotMenu(open, { open = false }) {
+            PilotMenuItem(
+                if (unread) ThreadGlyph.Read else ThreadGlyph.Unread,
+                stringResource(
+                    if (unread) R.string.conversation_mark_read
+                    else R.string.conversation_mark_unread
+                ),
                 onClick = {
                     open = false
                     toggleRead(doc)
                 },
                 modifier = Modifier.testTag("brief-toggle-read"),
             )
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        stringResource(
-                            if (archived) R.string.docs_unarchive else R.string.docs_archive
-                        )
-                    )
-                },
+            PilotMenuItem(
+                if (archived) ThreadGlyph.Active else ThreadGlyph.Retire,
+                stringResource(if (archived) R.string.docs_unarchive else R.string.docs_archive),
                 onClick = {
                     open = false
                     toggleArchive(doc)

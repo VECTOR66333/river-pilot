@@ -53,7 +53,6 @@ internal fun PullRequestSummary(counts: Map<PullRequestStage, Int>, loaded: Bool
     val ready = counts[PullRequestStage.Ready] ?: 0
     val parts = PullRequestStage.entries.mapNotNull { stage -> counts[stage]?.takeIf { it > 0 }?.let { stage to it } }
     Column(Modifier.fillMaxWidth().padding(bottom = 22.dp)) {
-        SmallLabel("Pull requests", Modifier.padding(bottom = 6.dp))
         Text(when {
             parts.isEmpty() -> if (loaded) "No open pull requests" else "Waiting for pull requests"
             ready == 0 -> "Nothing to merge"
@@ -131,12 +130,12 @@ internal fun PullRequestRow(actions: DashboardActions, row: HostedPR, card: Bool
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.padding(top = 2.dp).size(18.dp), tint = colors.onSurfaceVariant)
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("Open thread") }, onClick = { menu = false; actions.openThread(row.threadKey) })
-            if (copyableUrl) DropdownMenuItem(text = { Text("Copy link") }, onClick = {
+        PilotMenu(menu, { menu = false }) {
+            PilotMenuItem(ThreadGlyph.Thread, "Open thread") { menu = false; actions.openThread(row.threadKey) }
+            if (copyableUrl) PilotMenuItem(ThreadGlyph.Copy, "Copy link") {
                 menu = false
                 actions.copyLink(pr.url)
-            })
+            }
         }
     }
 }

@@ -180,7 +180,9 @@ public enum ThreadGrouping {
             ($0.id == preferredOrderingHost ? 0 : 1, $0.online ? 0 : 1, $0.id)
                 < ($1.id == preferredOrderingHost ? 0 : 1, $1.online ? 0 : 1, $1.id)
         }
-        let warpsById = Dictionary((orderedHosts + hosts.sorted { $0.id < $1.id }).flatMap(\.warps).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        // An offline computer sets positions, not the names and colors of shared warps.
+        let warpHosts = unified ? orderedHosts.filter(\.hasLiveSnapshot) + orderedHosts.filter { !$0.hasLiveSnapshot } : orderedHosts
+        let warpsById = Dictionary((warpHosts + hosts.sorted { $0.id < $1.id }).flatMap(\.warps).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var rows: [ThreadRow] = []
         var displays: [ThreadKey: HostState] = [:]
         for host in orderedHosts {
@@ -199,6 +201,10 @@ public enum ThreadGrouping {
                 let key = ThreadKey(host: ownerId, thread: raw.id)
                 if displays[key] != nil { continue }
                 if unified, ownerId != host.id, retiredByOwner[ownerId]?.contains(raw.id) == true { continue }
+                let owner = owners[ownerId]
+                // Don't reserve an old slot after the owner deletes a row or moves it
+                // to a different list. A moved row will arrive with the owner's rows.
+                if unified, !host.online, owner?.hasLiveSnapshot == true, directOwned[key]?.placement != raw.placement { continue }
                 var thread = directOwned[key] ?? raw
                 thread.position = raw.position
                 if !unified {
@@ -209,7 +215,6 @@ public enum ThreadGrouping {
                     thread.delegation = raw.delegation
                 }
                 guard thread.placement != .retired || placement == .retired else { continue }
-                let owner = owners[ownerId]
                 let hostName = ThreadHostAvailability.cleanHostDisplayName(owner?.name)
                     ?? ThreadHostAvailability.cleanHostDisplayName(pairedHostNames[ownerId])
                     ?? ThreadHostAvailability.cleanHostDisplayName(name)
@@ -224,6 +229,17 @@ public enum ThreadGrouping {
                     alerts: alerts, requestCount: requests,
                     warpName: thread.warp.flatMap { warpsById[$0]?.name }))
             }
+        }
+
+        // The saved keys supply positions, never rows. Append new arrivals in their current order.
+        let display = unified ? preferredOrderingHost : orderingHost
+        if placement != .retired, let display, let order = owners[display]?.savedOrder, !order.isEmpty {
+            var remaining = Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0) })
+            let placed = order.compactMap { position -> ThreadRow? in
+                guard position.dormant != true, remaining[position.key]?.thread.placement == position.placement else { return nil }
+                return remaining.removeValue(forKey: position.key)
+            }
+            rows = placed + rows.filter { remaining[$0.key] != nil }
         }
 
         // threadTree.ts builds families before threadSegments looks at warps. Only a root sets a block's position.
@@ -262,9 +278,10 @@ public enum ThreadGrouping {
             }
             var editor = host
             if unified, let warp {
-                let candidates = [host, owners[root.hostId]].compactMap { $0 } + orderedHosts
-                editor = candidates.first { h in h.snapshot?.capabilities?.warpEdits == true && h.warps.contains { $0.id == warp.id } }
-                    ?? orderedHosts.first { h in h.warps.contains { $0.id == warp.id } } ?? host
+                let candidates = [host, owners[root.hostId]].compactMap { $0 } + warpHosts
+                editor = candidates.first { h in
+                    h.hasCurrentSnapshot && h.snapshot?.capabilities?.warpEdits == true && h.warps.contains { $0.id == warp.id }
+                } ?? warpHosts.first { h in h.warps.contains { $0.id == warp.id } } ?? host
             }
             result.append(WarpSection(
                 id: "\(scope)/\(place.rawValue)/\(id)", hostId: editor.id, warpId: warp?.id,

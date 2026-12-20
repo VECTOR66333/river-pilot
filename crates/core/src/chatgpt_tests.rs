@@ -174,10 +174,14 @@ async fn login_seeds_usage_before_a_message_and_shares_the_read_with_the_desktop
     let mut reopened = open_session(&root, &issuer.issuer);
     Arc::get_mut(&mut reopened).unwrap().usage_fixture = session.usage_fixture.clone();
     assert!(reopened.usage().is_none());
+    let revision = reopened.usage_revision();
     tokio::join!(reopened.ensure_usage(false), async {
         reply_usage(usage_request(&listener, "account-1").await).await;
     });
-    assert_eq!(reopened.usage().unwrap().windows[0].remaining_percent, 91);
+    assert_eq!(
+        reopened.usage_since(revision).unwrap().windows[0].remaining_percent,
+        91
+    );
     // Even if a credit balance survives a scheduled reset, the UI can request
     // a replacement window. Two concurrent refreshes share one response.
     reopened.inner.lock().usage.as_mut().unwrap().windows[0].resets_at =
@@ -238,6 +242,16 @@ async fn late_baseline_never_overwrites_live_usage_or_crosses_sign_ins() {
         );
         reply_usage(request).await;
     });
+    assert_eq!(session.usage().unwrap().windows[0].remaining_percent, 43);
+    let revision = session.usage_revision();
+    tokio::join!(session.ensure_usage(true), async {
+        let mut request = usage_request(&listener, "first").await;
+        request
+            .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    assert!(session.usage_since(revision).is_none());
     assert_eq!(session.usage().unwrap().windows[0].remaining_percent, 43);
     session.replace_test_account("second", "fixture");
     tokio::join!(session.ensure_usage(false), async {

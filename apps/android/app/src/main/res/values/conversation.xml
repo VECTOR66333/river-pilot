@@ -92,6 +92,11 @@
     <string name="conversation_dismiss">Dismiss</string>
     <string name="conversation_dismissing">Dismissing…</string>
     <string name="conversation_attaching">Attaching…</string>
+    <string name="attach_timeout">Attachment timed out. Retry or remove it.</string>
+    <string name="attach_failed">Couldn’t attach the file. Retry or remove it.</string>
+    <string name="attach_too_large">Choose a file smaller than 8 MiB.</string>
+    <string name="attach_cancel">Remove %1$s</string>
+    <string name="attach_retry">Retry %1$s</string>
     <string name="conversation_edit_queued">Queued message</string>
     <string name="conversation_edit_refused">Not saved. The computer did not confirm the change.</string>
     <string name="conversation_save">Save</string>

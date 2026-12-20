@@ -12,6 +12,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.LinkAnnotation
@@ -73,9 +74,9 @@ class MarkdownViewStreamingTest {
         val codeEnd = fullText.indexOf("- [x]")
         streamedText = fullText.substring(0, codeEnd + 10)
         compose.waitForIdle()
-        compose.onNodeWithText("Copy").performClick()
+        compose.onNodeWithContentDescription("Copy").performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("Copied").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Copied").assertIsDisplayed()
 
         // Continue streaming remaining tokens in small steps.
         var cursor = codeEnd + 10
@@ -90,7 +91,7 @@ class MarkdownViewStreamingTest {
         compose.onNodeWithText("Summary").assertIsDisplayed()
         compose.onNodeWithText("Reviewed #42 with bold and inline().").assertIsDisplayed()
         compose.onNodeWithText("val answer = 42").assertIsDisplayed()
-        compose.onNodeWithText("Copied").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Copied").assertIsDisplayed()
         compose.onNodeWithText("☑ Done").assertIsDisplayed()
         compose.onNodeWithText("◐ Working").assertIsDisplayed()
         compose.onNodeWithText("☐ Next").assertIsDisplayed()

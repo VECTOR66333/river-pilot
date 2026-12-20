@@ -112,11 +112,10 @@ internal fun NeedPullRequest(model: AppModel, card: NeedCard, reachable: Boolean
     val connection by store.connection.collectAsStateWithLifecycle()
     val connections by store.hostConnections.collectAsStateWithLifecycle()
     val pairings by model.pairingStatuses.collectAsStateWithLifecycle()
-    val snapshots by board.snapshots.collectAsStateWithLifecycle()
     val generations by board.currentGenerations.collectAsStateWithLifecycle()
     val attempts by board.merges.collectAsStateWithLifecycle()
-    val row =
-        remember(card, hosts, snapshots) { board.pullRequests(store).singleOrNull(card::matches) }
+    val rows = model.dashboardRows()
+    val row = remember(card, rows) { rows.singleOrNull(card::matches) }
     val attempt = card.need.pullRequestLink?.let { attempts[it] }?.takeIf { card.matches(it.row) }
     val outcome = attempt?.outcome
     if (outcome != null) {

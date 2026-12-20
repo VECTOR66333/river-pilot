@@ -4699,6 +4699,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "open_image",
         "open_project",
         "worktree_cleanup_run",
+        "github_cli_status",
         "check_provider",
         "web_search_set_key",
         "web_search_remove_key",

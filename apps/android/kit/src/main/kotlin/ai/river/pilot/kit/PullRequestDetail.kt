@@ -66,6 +66,8 @@ val DashboardPR.mergeObstacle: String?
     get() =
         when {
             !state.equals("open", ignoreCase = true) -> "This pull request is no longer open."
+            checkUnavailable -> "Refresh the pull request status before merging."
+            statusProblem == PullRequestBadge.Conflicts -> "Resolve merge conflicts before merging."
             isDraft == true -> "A draft cannot be merged."
             mergeQueue == "queued" -> "Already in the merge queue."
             autoMerge -> "Auto-merge is already on."

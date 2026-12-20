@@ -31,7 +31,8 @@ const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_MEDIA_SLICE_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_PDF_SLICE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_SLICE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_PDF_SLICE_BYTES: usize = MAX_ATTACHMENT_SLICE_BYTES;
 pub use river_pilot_harness::video::video_type;
 
 #[derive(Default)]
@@ -90,7 +91,7 @@ pub struct MediaSlice {
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct PdfSlice {
+pub struct AttachmentSlice {
     pub path: String,
     pub total_bytes: u64,
     pub offset: u64,
@@ -98,6 +99,8 @@ pub struct PdfSlice {
     pub eof: bool,
     pub revision: String,
 }
+
+pub type PdfSlice = AttachmentSlice;
 
 impl AttachmentPreview {
     pub fn path(&self) -> &str {
@@ -1118,7 +1121,7 @@ fn file_metadata_revision(metadata: &std::fs::Metadata) -> String {
 }
 
 fn pdf_slice_from_open_file(
-    mut file: std::fs::File,
+    file: std::fs::File,
     metadata: std::fs::Metadata,
     path: &Path,
     offset: u64,
@@ -1132,7 +1135,6 @@ fn pdf_slice_from_open_file(
             path.display()
         );
     }
-    let revision = file_metadata_revision(&metadata);
     let mut head = Vec::with_capacity(5);
     (&file)
         .take(5)
@@ -1141,29 +1143,53 @@ fn pdf_slice_from_open_file(
     if !is_pdf_signature(&head) {
         bail!("File is not a PDF document: {}", path.display());
     }
-    let clamped_len = length.clamp(1, MAX_PDF_SLICE_BYTES);
-    let safe_offset = offset.min(total_bytes);
-    file.seek(SeekFrom::Start(safe_offset))
-        .with_context(|| format!("seeking PDF {}", path.display()))?;
-    let to_read = (total_bytes - safe_offset).min(clamped_len as u64) as usize;
+    read_revisioned_slice(
+        file,
+        &metadata,
+        path,
+        offset.min(total_bytes),
+        length.clamp(1, MAX_PDF_SLICE_BYTES),
+        "PDF",
+    )
+}
+
+pub(crate) fn read_revisioned_slice(
+    mut file: std::fs::File,
+    metadata: &std::fs::Metadata,
+    path: &Path,
+    offset: u64,
+    length: usize,
+    label: &str,
+) -> Result<AttachmentSlice> {
+    let revision = file_metadata_revision(metadata);
+    let total_bytes = metadata.len();
+    let remaining = total_bytes
+        .checked_sub(offset)
+        .context("Offset past end of file")?;
+    file.seek(SeekFrom::Start(offset))
+        .with_context(|| format!("seeking {label} {}", path.display()))?;
+    let to_read = remaining.min(length as u64) as usize;
     let mut chunk = Vec::with_capacity(to_read);
     if to_read > 0 {
         (&file)
             .take(to_read as u64)
             .read_to_end(&mut chunk)
-            .with_context(|| format!("reading PDF slice {}", path.display()))?;
+            .with_context(|| format!("reading {label} slice {}", path.display()))?;
     }
     let after_meta = file
         .metadata()
-        .with_context(|| format!("re-checking PDF metadata {}", path.display()))?;
+        .with_context(|| format!("re-checking {label} metadata {}", path.display()))?;
     if file_metadata_revision(&after_meta) != revision {
-        bail!("PDF changed on disk while reading: {}", path.display());
+        bail!("{label} changed on disk while reading: {}", path.display());
     }
-    let eof = safe_offset + (chunk.len() as u64) >= total_bytes;
-    Ok(PdfSlice {
-        path: path.to_str().context("PDF path is not UTF-8")?.to_owned(),
+    let eof = chunk.len() as u64 == remaining;
+    Ok(AttachmentSlice {
+        path: path
+            .to_str()
+            .with_context(|| format!("{label} path is not UTF-8"))?
+            .to_owned(),
         total_bytes,
-        offset: safe_offset,
+        offset,
         bytes_base64: STANDARD.encode(&chunk),
         eof,
         revision,

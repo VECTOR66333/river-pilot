@@ -7,6 +7,7 @@ import ai.river.pilot.kit.ThreadKey
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -22,6 +23,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -416,15 +418,28 @@ internal class MessageDraft(
     val visible
         get() = readers > 0
 
+    val pickerOwner: String? get() = owner?.filename
+
+    val uploads = DraftUploads(
+        scope,
+        saved = { file ->
+            // Keep the new tile separate until the outbox has accepted or rejected
+            // the previous draft, even when the upload reply wins the race.
+            if (submissions.isNotEmpty()) snapshotFlow { submissions.isEmpty() }.first { it }
+            if (attachments.none { it.path == file.path }) attachments = attachments + file
+        },
+        idle = ::releaseIfIdle,
+    )
+
     val retainingText
-        get() = writing || revision != saved || submissions.isNotEmpty() || openingQueuedEdit
+        get() = writing || revision != saved || submissions.isNotEmpty() || openingQueuedEdit || uploads.items.isNotEmpty()
 
     /** Whether this editor has an active read, write, debounced save, or in-flight send. */
     val isBusy: Boolean
         get() = reading || writing || scheduledSave?.isActive == true || submissions.isNotEmpty()
 
     val canSubmit
-        get() = ready && revision !in submissions
+        get() = ready && revision !in submissions && uploads.items.isEmpty()
 
     val retainedBytes
         get() = content.characterCount * Char.SIZE_BYTES
@@ -436,7 +451,7 @@ internal class MessageDraft(
         get() = content.queuedOpen || openingQueuedEdit
 
     val hasUnsentContent
-        get() = content.hasChanges || queuedEditOpen || problem == DraftProblem.Read
+        get() = content.hasChanges || uploads.items.isNotEmpty() || queuedEditOpen || problem == DraftProblem.Read
 
     fun belongsTo(thread: ThreadKey): Boolean = owner?.thread == thread
 
@@ -486,7 +501,7 @@ internal class MessageDraft(
         get() = content.creation
         set(options) {
             if (options == creation) return
-            check(attachments.isEmpty() || creation?.host == options?.host)
+            check((attachments.isEmpty() && uploads.items.isEmpty()) || creation?.host == options?.host)
             update(content.copy(creation = options, attempted = false))
         }
 
@@ -606,6 +621,7 @@ internal class MessageDraft(
     }
 
     fun discard() {
+        uploads.clear()
         openingQueuedEdit = false
         if (!ready) {
             // Cancel can dismiss the draft first being opened. A retry may read a repaired
@@ -650,8 +666,15 @@ internal class MessageDraft(
         return true
     }
 
+    private fun clearSubmittedContent() {
+        // A picker can return before the receipt for the previous send. Clear
+        // that send, but preserve the next upload and its pinned destination.
+        update(DraftContent(creation = creation.takeIf { uploads.items.isNotEmpty() }))
+        save()
+    }
+
     fun confirmed(request: String) {
-        if (restoredRequestId == request) discard()
+        if (restoredRequestId == request) clearSubmittedContent()
     }
 
     /** Keep the saved text until the store confirms the send. A newer edit always wins. */
@@ -662,9 +685,7 @@ internal class MessageDraft(
         save()
         return { accepted ->
             val unchanged = revision == submitted
-            if (accepted && unchanged) {
-                discard()
-            }
+            if (accepted && unchanged) clearSubmittedContent()
             submissions -= submitted
             releaseIfIdle()
             unchanged

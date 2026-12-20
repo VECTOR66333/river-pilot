@@ -123,7 +123,8 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         settled {
             model.store.transcript(key).items.any { it.id == item.id && it.tool?.outputBytes == 6L }
         }
-        compose.onNodeWithContentDescription("Open work details").performClick()
+        compose.onNodeWithTag("work-${item.id}").performClick()
+        compose.onNodeWithContentDescription("Open work details").performScrollTo().performClick()
         compose.onNodeWithTag("composer").assertExists()
         compose.onNodeWithContentDescription("Close work details").assertIsDisplayed()
         val details = compose.onNodeWithTag("work-details")
@@ -180,7 +181,8 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
                     it.threadId == key.thread && it.isToolInFlight
                 }
             )
-        compose.onNodeWithContentDescription("Open work details").performClick()
+        compose.onNodeWithTag("work-${call.id}").performClick()
+        compose.onNodeWithContentDescription("Open work details").performScrollTo().performClick()
         compose.onNodeWithTag("cancel-tool-${call.id}").performScrollTo().performClick()
         assertEquals(
             key.thread to call.id,

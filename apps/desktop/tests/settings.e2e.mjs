@@ -95,6 +95,71 @@ async function fonts() {
 }
 
 describe('Settings persistence', () => {
+  it('opens the Models dialog and returns to the same expanded provider', async () => {
+    await $('.status-bar').waitForExist();
+    await openSettings();
+    await $('.settings-nav').$('button=Providers').click();
+    const row = $('[data-provider="openai"]');
+    const status = row.$('.provider-status');
+    await browser.waitUntil(async () => /\d+ models?$/.test(await status.getText()));
+    const count = Number((await status.getText()).match(/(\d+) models?$/)[1]);
+    // The embedded driver calls HTMLElement.click(), which WebKit's SVG lacks.
+    await browser.execute((arrow) => {
+      arrow.scrollIntoView({ block: 'center' });
+      const rect = arrow.getBoundingClientRect();
+      const target = document.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    }, await row.$('.provider-chevron'));
+    const models = row.$('.provider-models');
+    await models.waitForDisplayed();
+    const trigger = models.$('button[aria-haspopup="dialog"]');
+    assert.equal(await trigger.$('.muted').getText(), String(count));
+    assert.equal(await models.$('dialog').isExisting(), false);
+    await browser.execute((button) => {
+      button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }));
+    }, await trigger);
+    await trigger.click();
+    const dialog = models.$('dialog.provider-sheet[open]');
+    await dialog.waitForDisplayed();
+    assert.equal(await dialog.$('h2').getText(), 'OpenAI models');
+    assert.ok(await browser.execute((sheet) => document.activeElement === sheet, await dialog));
+    await browser.saveScreenshot('test-results/provider-models.png');
+    assert.equal((await dialog.$$('li')).length, count);
+    assert.ok((await dialog.$('li').getAttribute('title')).startsWith('openai/'));
+    assert.equal(await dialog.$('.provider-sheet-body :is(input, button)').isExisting(), false);
+    const focusReturned = () =>
+      browser.execute(
+        () => document.activeElement === document.querySelector('.provider-models > button'),
+      );
+    await dialog.$('[aria-label="Close"]').click();
+    await dialog.waitForExist({ reverse: true });
+    await browser.waitUntil(focusReturned);
+    await trigger.click();
+    await models.$('dialog[open]').waitForDisplayed();
+    await browser.keys('Escape');
+    await models.$('dialog').waitForExist({ reverse: true });
+    await browser.waitUntil(focusReturned);
+    assert.equal(await row.$('.provider-summary').getAttribute('aria-expanded'), 'true');
+    await row.$('.provider-summary').click();
+    await models.waitForExist({ reverse: true });
+    const help = $('.provider-help-link');
+    assert.ok(
+      await browser.execute((link) => {
+        const color = window.getComputedStyle(link).color;
+        return (
+          color === window.getComputedStyle(document.querySelector('.provider-name')).color &&
+          [...link.querySelectorAll('svg')].every((icon) => window.getComputedStyle(icon).color === color)
+        );
+      }, await help),
+    );
+    await browser.saveScreenshot('test-results/provider-help.png');
+    await $('.settings-footer').$('button=Done').click();
+    await $('.settings-window').waitForExist({ reverse: true });
+  });
+
   it('scales chat independently from editors without resizing the surrounding UI', async () => {
     await $('.status-bar').waitForExist();
     const id = randomUUID();

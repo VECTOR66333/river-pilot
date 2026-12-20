@@ -227,11 +227,32 @@ struct AttachmentPreviewArgs {
 }
 
 #[derive(Deserialize)]
-struct MediaSliceArgs {
+struct SliceArgs {
     path: String,
     cwd: String,
     offset: u64,
     length: usize,
+}
+
+fn attachment_slice_request(args: Value) -> Result<Request> {
+    let SliceArgs {
+        path,
+        cwd,
+        offset,
+        length,
+    } = serde_json::from_value(args)?;
+    crate::legacy::reject_remote_cwd(&cwd)?;
+    anyhow::ensure!(
+        !crate::session::has_git_metadata_component(std::path::Path::new(&path))
+            && !crate::session::has_git_metadata_component(std::path::Path::new(&cwd)),
+        "Attachment read refuses Git metadata paths"
+    );
+    // Never resolve relative paths against a phone-supplied workspace.
+    Ok(Request::ReadAttachmentSlice {
+        path,
+        offset,
+        length,
+    })
 }
 
 /// A file a phone attaches to its next message, as base64.
@@ -635,10 +656,19 @@ fn with_own_host_name(
 }
 
 fn phone_capabilities() -> Value {
-    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "rootWarpMoves": true, "placementEdits": true, "placementUndo": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "queueAfterTurn": true, "documents": true, "buildPlan": true, "mergePr": true, "awayHosts": true})
+    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "githubCliStatus": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "rootWarpMoves": true, "placementEdits": true, "placementUndo": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "queueAfterTurn": true, "documents": true, "buildPlan": true, "mergePr": true, "awayHosts": true})
 }
 
-fn is_shared_hub(core: &Core) -> bool {
+/// These capabilities depend on the serving daemon, not on the stored snapshot.
+fn advertise_local_capabilities(core: &Core, reply: &mut Value) {
+    let personal = !is_shared_hub(core);
+    reply["capabilities"]["attachmentSlices"] = json!(personal);
+    if personal && crate::provider_limits::phone::supported() {
+        reply["capabilities"]["accountLimits"] = json!(true);
+    }
+}
+
+pub(crate) fn is_shared_hub(core: &Core) -> bool {
     core.state.peers.is_shared() || core.state.config.lock().shared_daemon.enabled
 }
 
@@ -684,6 +714,7 @@ fn proxied_phone_capabilities(core: &Core, peer: &Peer, snapshot: &Value) -> Val
         "needs": true,
         "attachments": peer.runs(crate::link::ANSWER_ATTACHMENTS),
         "attachmentPreviews": peer.runs(crate::link::ATTACHMENT_PREVIEW) && peer.runs(crate::link::PHONE_ATTACHMENT_PREVIEW),
+        "attachmentSlices": peer.runs(crate::link::ATTACHMENT_SLICE),
         "mediaSlices": peer.runs(crate::link::MEDIA_SLICE),
         "steers": peer.runs(crate::link::RIVER_PILOT_EVENTS),
         "queueAfterTurn": peer.runs(crate::link::PHONE_QUEUE_AFTER_TURN),
@@ -715,6 +746,7 @@ fn offline_phone_capabilities() -> Value {
         "needs": true,
         "attachments": false,
         "attachmentPreviews": false,
+        "attachmentSlices": false,
         "mediaSlices": false,
         "steers": false,
         "queueAfterTurn": false,
@@ -3519,13 +3551,21 @@ async fn answer_peer(
             })
             .await
         }
+        "read_attachment_slice" => {
+            anyhow::ensure!(
+                peer.runs(crate::link::ATTACHMENT_SLICE),
+                "Linked host {} does not support attachment downloads yet; update River Pilot there",
+                peer.name
+            );
+            peer.call(attachment_slice_request(args)?).await
+        }
         "read_media_slice" => {
             anyhow::ensure!(
                 peer.runs(crate::link::MEDIA_SLICE),
                 "Linked host {} does not support video streaming slices yet; update River Pilot there",
                 peer.name
             );
-            let MediaSliceArgs {
+            let SliceArgs {
                 path,
                 cwd,
                 offset,
@@ -3571,10 +3611,14 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
     match call {
         "snapshot" => {
             let args = serde_json::from_value::<Option<SnapshotArgs>>(args)?.unwrap_or_default();
-            let core = core.clone();
-            tokio::task::spawn_blocking(move || phone_snapshot(&core.state.reader.lock(), args))
-                .await
-                .context("joining the remote snapshot")?
+            let host = core.clone();
+            let mut snapshot = tokio::task::spawn_blocking(move || {
+                phone_snapshot(&host.state.reader.lock(), args)
+            })
+            .await
+            .context("joining the remote snapshot")??;
+            advertise_local_capabilities(core, &mut snapshot);
+            Ok(snapshot)
         }
         "dashboard" => {
             let args = serde_json::from_value::<Option<crate::mobile_dashboard::Args>>(args)?
@@ -3609,6 +3653,7 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
                 && reply["bootTailPartial"].as_bool() != Some(true)
             {
                 reply["capabilities"] = phone_capabilities();
+                advertise_local_capabilities(core, &mut reply);
             }
             Ok(reply)
         }
@@ -3661,7 +3706,18 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             }
             Ok(reply)
         }
+        "github_cli_status" => {
+            if is_shared_hub(core)
+                || !(args.is_null() || args.as_object().is_some_and(|args| args.is_empty()))
+            {
+                bail!("GitHub status requires a direct personal connection and no arguments");
+            }
+            crate::github_cli::read(core).await
+        }
         "models" => models(core).await,
+        "account_limits" if !is_shared_hub(core) => {
+            Ok(crate::provider_limits::phone::read(core, crate::provider::presets()).await)
+        }
         "answer_question" => {
             let AnswerArgs {
                 thread_id,
@@ -3781,8 +3837,17 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             )
             .await
         }
+        "read_attachment_slice" => {
+            crate::session::handle_in(
+                core,
+                Actor::RemoteControl,
+                attachment_slice_request(args)?,
+                None,
+            )
+            .await
+        }
         "read_media_slice" => {
-            let MediaSliceArgs {
+            let SliceArgs {
                 path,
                 cwd,
                 offset,

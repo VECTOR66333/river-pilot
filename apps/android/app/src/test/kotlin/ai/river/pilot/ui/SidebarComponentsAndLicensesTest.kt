@@ -12,18 +12,20 @@ import ai.river.pilot.kit.WebSocketConnection
 import android.app.Application
 import android.content.ComponentCallbacks2
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onParent
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
@@ -210,14 +212,12 @@ class SidebarComponentsAndLicensesTest {
             }
             assertEquals(2, attempts.get())
 
-            // Tap opens fullscreen dialog, tap on the dialog backdrop closes it.
+            // The explicit close control leaves the image itself available for zoom gestures.
             compose.onNodeWithTag("picture").performClick()
             compose.waitForIdle()
-            compose
-                .onNodeWithTag("picture-whole", useUnmergedTree = true)
-                .assertExists()
-                .onParent()
-                .performClick()
+            compose.onNodeWithTag("picture-whole", useUnmergedTree = true).assertExists()
+            compose.onNodeWithContentDescription("Save image").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Close image preview").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("picture-whole", useUnmergedTree = true).assertDoesNotExist()
 
@@ -254,6 +254,7 @@ class SidebarComponentsAndLicensesTest {
                         model = "",
                         placement = Placement.Active,
                         position = index + 1,
+                        parent = if (index == 5) "idle-4" else null,
                         lastUsedAt = old,
                         status = ThreadStatus.Idle,
                         unread = false,
@@ -328,18 +329,52 @@ class SidebarComponentsAndLicensesTest {
             }
             compose.waitForIdle()
 
-            // Default ON: the 6 quiet threads fold behind the fold control.
+            // Five families contain six rows. The control counts rows and stays under the titles.
             val foldControl = compose.onNodeWithTag("fold-quiet-mac/active/waiting")
-            compose.onNodeWithText("Needs input").assertIsDisplayed()
-            foldControl.assertIsDisplayed()
-            assertTrue(compose.onAllNodesWithText("Quiet thread 0").fetchSemanticsNodes().isEmpty())
-
-            // Expanding via the fold control reveals quiet threads while keeping the control
-            // for collapsing.
-            foldControl.performClick()
-            compose.waitForIdle()
+            val title = compose.onNodeWithText("Needs input", useUnmergedTree = true)
+            val titleLeft = title.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.left
+            fun assertLabel(text: String) {
+                foldControl.assertIsDisplayed().assertTextContains(text)
+                val label = compose.onNodeWithText(text, useUnmergedTree = true)
+                assertEquals(titleLeft, label.fetchSemanticsNode().boundsInRoot.left, 1f)
+            }
+            fun controlTop() = foldControl.fetchSemanticsNode().boundsInRoot.top
+            assertLabel("6 quiet threads")
+            val folded = controlTop()
+            compose.onNodeWithText("Quiet thread 0").assertDoesNotExist()
+            compose.mainClock.autoAdvance = false
+            fun toggle() {
+                foldControl.performSemanticsAction(SemanticsActions.OnClick)
+                compose.runOnUiThread {
+                    androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                }
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+                compose.mainClock.advanceTimeBy(96)
+            }
+            toggle()
+            val opening = controlTop()
+            compose.mainClock.advanceTimeBy(300)
+            val full = controlTop()
+            assertTrue(opening > folded && opening < full)
+            assertLabel("Show fewer")
             compose.onNodeWithText("Quiet thread 0").assertIsDisplayed()
-            foldControl.assertIsDisplayed()
+            compose.onNodeWithText("Quiet thread 5").assertIsDisplayed()
+            toggle()
+            var closing = controlTop()
+            assertTrue(closing > folded && closing < full)
+            // Follow the handoff back to the lazy rows, not only the settled state.
+            repeat(14) {
+                compose.mainClock.advanceTimeByFrame()
+                val next = controlTop()
+                assertTrue("Fold jumped from $closing to $next", next in folded..closing)
+                closing = next
+            }
+            assertEquals(folded, closing, 0.01f)
+            compose.mainClock.autoAdvance = true
+            compose.waitForIdle()
+            assertLabel("6 quiet threads")
+            compose.onNodeWithText("Quiet thread 0").assertDoesNotExist()
 
             // Open Settings and turn Fold idle threads OFF.
             compose.runOnUiThread { model.showSettings = true }

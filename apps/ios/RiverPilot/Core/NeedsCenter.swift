@@ -25,6 +25,9 @@ final class NeedsCenter {
     }
 
     private(set) var needs: [String: [NeedRow]] = [:]
+    /// Cached rows stay readable after a failed refresh, but cannot authorize a merge.
+    private var replyGenerations: [String: Int] = [:]
+    private var replyRevision = 0
     private(set) var settled: [String: Date] = [:]
     /// The first `needs` replies are still on their way.
     private(set) var loading = false
@@ -57,31 +60,34 @@ final class NeedsCenter {
     /// Asks every computer within reach what waits on the user. A computer
     /// that does not answer keeps the rows it gave before.
     func refresh(store: ThreadStore) async {
-        let hosts = store.hosts.filter { store.hasCurrentSnapshot($0.id) }.map(\.id)
+        let hosts = store.hosts.filter { store.hasCurrentSnapshot($0.id) }
+        let revision = store.needsRevision
         refreshes += 1
         let refresh = refreshes
         if !asked { loading = true }
-        // Every computer is asked at once; one that is slow holds up none of the others' calls.
-        let calls = hosts.map { host in
-            (host, Task { () -> [NeedRow]? in
+        replyGenerations.removeAll()
+        replyRevision = revision
+        let known = Set(store.hosts.map(\.id))
+        needs = needs.filter { known.contains($0.key) }
+        // Restore each computer's approvals as it replies, even if another never answers.
+        let calls = hosts.map { source in
+            let host = source.id
+            return Task {
                 do {
-                    return try await store.call(host: host, "needs").decode(NeedsReply.self).needs
+                    let rows = try await store.call(host: host, "needs").decode(NeedsReply.self).needs
+                    guard refresh == refreshes, store.host(host)?.syncGeneration == source.syncGeneration else { return }
+                    needs[host] = rows
+                    replyGenerations[host] = source.syncGeneration
+                    prune(store: store)
                 } catch {
                     Self.log.debug("needs of \(host, privacy: .public): \(String(describing: error), privacy: .public)")
-                    return nil
                 }
-            })
+            }
         }
-        var replies: [String: [NeedRow]] = [:]
-        for (host, call) in calls {
-            if let rows = await call.value { replies[host] = rows }
-        }
-        // A later refresh answers for this one.
+        for call in calls { await call.value }
         guard refresh == refreshes else { return }
         asked = true
         loading = false
-        let known = Set(store.hosts.map(\.id))
-        needs = needs.filter { known.contains($0.key) }.merging(replies) { _, new in new }
         prune(store: store)
     }
 
@@ -119,16 +125,30 @@ final class NeedsCenter {
         settle(need, store: store)
     }
 
-    /// Merges the need's pull request on its computer (`merge_pr`), and says
-    /// whether it merged now (not queued or armed to merge later).
+    struct MergeOffer {
+        let need: InboxNeed
+        let pull: HostedPR
+    }
+
+    func offer(_ need: InboxNeed, store: ThreadStore) throws(DashboardError) -> MergeOffer {
+        guard let row = need.row, settled[need.id] == nil, replyRevision == store.needsRevision,
+              let generation = replyGenerations[need.hostId], store.host(need.hostId)?.syncGeneration == generation,
+              needs[need.hostId]?.contains(row) == true else { throw .mergeBlocked("Status unavailable") }
+        let pull = try store.dashboard.mergeCandidate(for: need, store: store)
+        return MergeOffer(need: need, pull: pull)
+    }
+
+    /// The dialog can outlive either the request or the dashboard copy it showed.
     @discardableResult
-    func merge(_ need: InboxNeed, method: MergeMethod, store: ThreadStore) async throws -> Bool {
-        guard let url = need.row?.pullRequestURL else { return false }
-        let answer = try await store.call(
-            host: need.hostId, "merge_pr",
-            args: ["url": .string(url), "threadId": .string(need.threadId), "method": .string(method.rawValue)])
+    func merge(_ confirmation: MergeOffer, method: MergeMethod, store: ThreadStore) async throws -> Bool {
+        let need = confirmation.need
+        let current = try offer(need, store: store)
+        guard current.pull == confirmation.pull,
+              let task = store.dashboard.merge(confirmation.pull, method: method, store: store)
+        else { throw DashboardError.mergeBlocked("Status unavailable") }
+        let reply = try await task.value
         settle(need, store: store)
-        return (try? MergeReply(answer))?.outcome == .merged
+        return reply.outcome == .merged
     }
 }
 

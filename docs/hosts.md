@@ -84,6 +84,18 @@ replaces the link its old process left behind.
 **Settings → Hosts** adds and removes hosts and picks the
 default.
 
+### Check GitHub on a host
+
+Expand **GitHub** under a personal host to see which account River Pilot
+can use there, the CLI version and path when available, and the last successful
+PR sync. **Check again** tests the CLI on that host, not on your phone.
+It does not sign you in or attach PRs. Phones need a direct pairing to check.
+
+If Pilot cannot find `gh`, make sure it is installed and available to Pilot on
+that host. If you are signed out, run `gh auth login` there. You do not
+need GitHub CLI to chat. If a PR refresh fails, the phone keeps the last
+information but no longer treats the PR as ready to merge.
+
 ### Shared daemons
 
 A host whose daemon is shared (`shared-daemon.toml` there says

@@ -1,7 +1,8 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.DraftUploads
+import ai.river.pilot.MessageDraft
 import ai.river.pilot.R
-import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.StoreError
 import ai.river.pilot.kit.ThreadStore
@@ -25,12 +26,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,10 +41,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 internal enum class HostActionStyle {
     Text,
@@ -211,73 +208,55 @@ internal fun AttachmentDialog(onDismiss: () -> Unit, chooseFiles: () -> Unit, pa
 internal class Attacher(
     val busy: Boolean,
     val error: String?,
+    val pending: List<DraftUploads.Pending> = emptyList(),
     val attach: () -> Unit,
 )
 
-/**
- * Puts each file the user picks on `host`, which keeps the only copy, and hands `onAttached` what
- * the next message then names. A file that could not be read or sent is reported in `error`.
- */
+/** A picker belongs to the current screen. Its results belong to the draft. */
 @Composable
 internal fun rememberAttacher(
     store: ThreadStore,
     host: String,
+    draft: MessageDraft,
     enabled: Boolean,
-    room: Int = Int.MAX_VALUE,
-    onAttached: (Attachment) -> Unit,
+    limit: Int = Int.MAX_VALUE,
 ): Attacher {
     val context = LocalContext.current
-    val resolver = context.contentResolver
+    val resolver = context.applicationContext.contentResolver
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val unavailable = stringResource(R.string.attach_paste_unavailable)
     var choosing by remember(host, enabled) { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-    var uploading by remember(host) { mutableIntStateOf(0) }
-    var error by remember(host) { mutableStateOf<String?>(null) }
-    val attached by rememberUpdatedState(onAttached)
-    var pickerHost by rememberSaveable { mutableStateOf<String?>(null) }
+    val pending = draft.uploads.items
+    var error by remember(draft, host) { mutableStateOf<String?>(null) }
+    val target = "$host:${draft.pickerOwner.orEmpty()}"
+    var pickerTarget by rememberSaveable { mutableStateOf<String?>(null) }
+    var returned by remember { mutableStateOf<List<Uri>?>(null) }
 
     fun upload(uris: List<Uri>, paste: Boolean = false) {
+        val room = limit - draft.attachments.size - pending.size
         if (uris.size > room) {
             error = "Choose at most $room more files."
             return
         }
         if (uris.isEmpty()) return
         error = null
-        uploading++
-        // Keep one file in memory and on the wire at a time. A failure does not stop the rest.
-        scope.launch {
-            try {
-                for (uri in uris) {
-                    try {
-                        val file = withContext(Dispatchers.IO) {
-                            if (paste) readPastedImage(resolver, uri) ?: throw IOException(unavailable)
-                            else PickedFile.read(resolver, uri)
-                        }
-                        val saved = store.saveAttachment(host, file.name, file.mediaType, file.bytes)
-                        withContext(Dispatchers.Default) { primePickedAttachment(host, saved, file.bytes) }
-                        attached(saved)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        error = if (paste && failure !is StoreError.AttachmentTooLarge) unavailable
-                            else failure.message ?: "Couldn’t attach the file."
-                    }
-                }
-            } finally {
-                uploading--
-            }
-        }
+        for (uri in uris) draft.uploads.add(store, host, resolver, uri, paste)
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-        // An activity recreation while the picker is open must not upload to a new default.
-        if (pickerHost != host) error = "The selected computer changed. Choose the files again."
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { returned = it }
+    // Returning from the picker may reconnect the phone or reload the draft. Wait
+    // for the same editor, not for its host to finish reconnecting.
+    LaunchedEffect(returned, draft.ready, target) {
+        val uris = returned ?: return@LaunchedEffect
+        if (!draft.ready) return@LaunchedEffect
+        if (uris.isNotEmpty() && pickerTarget != target) error = "The destination changed. Choose the files again."
         else upload(uris)
+        returned = null
+        pickerTarget = null
     }
     fun chooseFiles() {
         choosing = false
-        pickerHost = host
+        pickerTarget = target
         picker.launch("*/*")
     }
     if (choosing) {
@@ -291,9 +270,10 @@ internal fun rememberAttacher(
             if (uri == null) error = unavailable else upload(listOf(uri), paste = true)
         }
     }
-    return Attacher(uploading > 0, error) {
+    val problem = pending.firstNotNullOfOrNull { it.problem }
+    return Attacher(pending.isNotEmpty(), error ?: problem?.let { stringResource(it) }, pending) {
         // Only inspect metadata on Attach. Reading the clip itself requires a separate Paste tap.
-        if (enabled && uploading == 0 && room > 0) {
+        if (enabled && draft.attachments.size + pending.size < limit) {
             if (runCatching { clipboard.primaryClipDescription?.hasMimeType("image/*") == true }.getOrDefault(false)) choosing = true
             else chooseFiles()
         }

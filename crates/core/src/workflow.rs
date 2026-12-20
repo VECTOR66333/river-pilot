@@ -3276,7 +3276,9 @@ async fn execute_inner(
         "attach_pr" => {
             let (_, cwd) = gh_place(core, id).await?;
             let url = required(&input, "url")?;
-            let pr = read_pr(&cwd, url, PR_STATUS_MAX_AGE).await?;
+            let pr = read_pr(&cwd, url, PR_STATUS_MAX_AGE)
+                .await
+                .inspect_err(|_| crate::github_cli::blocked(core))?;
             let saved = {
                 let mut store = state.store.lock();
                 if let Some((peer_actor, policy)) = peer_policy {
@@ -3343,10 +3345,9 @@ async fn execute_inner(
             let (_, cwd) = gh_place(core, id).await?;
             let current = crate::pr_poller::pollers()
                 .current(&cwd, &url, PR_STATUS_MAX_AGE)
-                .await?;
-            if current.note.is_none() {
-                record_pr(core, id, current.snapshot.record())?;
-            }
+                .await
+                .inspect_err(|error| record_pr_failure(core, id, &url, &format!("{error:#}")))?;
+            record_pr_status(core, id, &url, &current)?;
             if agent {
                 crate::pr_poller::pollers().remember_returned(id, &url, current.snapshot.clone());
             }
@@ -3380,12 +3381,7 @@ async fn execute_inner(
                         }
                         let _ = core.emit("river-pilot-changed", &owner);
                     },
-                    |error| {
-                        if let Err(store_error) = state.store.lock().pr_error(&owner, &url, error) {
-                            warn!(error = %store_error, "recording a failed PR poll");
-                        }
-                        let _ = core.emit("river-pilot-changed", &owner);
-                    },
+                    |error| record_pr_failure(core, &owner, &url, error),
                 )
                 .await?
         }
@@ -6228,7 +6224,8 @@ async fn discover_prs(core: &Core, id: &str) -> Result<Value> {
             "url,title,number,headRefName,headRepositoryOwner",
         ],
     )
-    .await?;
+    .await
+    .inspect_err(|_| crate::github_cli::blocked(core))?;
     serde_json::from_str::<Value>(&output).context("decoding discovered PRs")
 }
 
@@ -6452,6 +6449,46 @@ async fn run_raw_with_stdin(
     String::from_utf8(output.stdout).context("command returned invalid UTF-8")
 }
 
+pub(crate) fn record_pr_status(
+    core: &Core,
+    caller: &str,
+    url: &str,
+    current: &crate::pr_poller::Current,
+) -> Result<()> {
+    if let Some(note) = &current.note {
+        record_pr_failure(core, caller, url, note);
+        Ok(())
+    } else {
+        record_pr(core, caller, current.snapshot.record())
+    }
+}
+
+/// Keep the last observed PR but stop presenting it as fresh. Failure to save
+/// the observation must not replace the original GitHub error.
+pub(crate) fn record_pr_failure(core: &Core, caller: &str, url: &str, error: &str) {
+    crate::github_cli::blocked(core);
+    let result = {
+        let mut store = core.state.store.lock();
+        // An approval may have no attachment, and a cached reply with a note
+        // still returns success to the decision refresh loop.
+        if let Some(normalized) = crate::needs_human::pr_url(url)
+            && let Err(err) = store.record_decision_pr_error(&normalized, error)
+        {
+            warn!(%err, "recording a failed decision PR poll");
+        }
+        store
+            .pr_error(caller, url, error)
+            .and_then(|()| store.pr_owner(caller))
+    };
+    match result {
+        Ok(owner) => {
+            let _ = core.emit("river-pilot-changed", &owner);
+            let _ = crate::needs_human::emit(core);
+        }
+        Err(error) => warn!(%error, "recording a failed PR poll"),
+    }
+}
+
 /// Saves a fresh PR snapshot on the owner resolved from `caller` and tells
 /// the owner's watchers when the PR left the open state.
 pub(crate) fn record_pr(core: &Core, caller: &str, pr: Value) -> Result<()> {
@@ -6567,10 +6604,13 @@ async fn refresh_thread_prs(
         async move {
             match read_pr(cwd, url, max_age).await {
                 Ok(value) => record_pr(core, id, value),
-                Err(error) => state
-                    .store
-                    .lock()
-                    .pr_error(id, pr_id, &format!("{error:#}")),
+                Err(error) => {
+                    crate::github_cli::blocked(core);
+                    state
+                        .store
+                        .lock()
+                        .pr_error(id, pr_id, &format!("{error:#}"))
+                }
             }
         }
     }))

@@ -1761,10 +1761,13 @@ impl Store {
     /// decisions and any matching attached `prs` row, so a retired thread's
     /// previously green attachment cannot hide the newer failure.
     pub(crate) fn record_decision_pr_error(&self, url: &str, error: &str) -> Result<()> {
-        self.conn.execute(
+        let matching = self.conn.execute(
             "UPDATE human_decisions SET body=json_set(body,'$.pr.error',?2) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)",
             params![url, error],
         )?;
+        if matching == 0 {
+            return Ok(());
+        }
         self.conn.execute(
             "UPDATE prs SET body=json_set(body,'$.error',?2) WHERE lower(json_extract(body,'$.url'))=lower(?1)",
             params![url, error],

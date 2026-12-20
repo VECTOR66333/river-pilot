@@ -19,8 +19,16 @@ val DashboardPR.checksResult: String?
         else -> checks
     }
 
+val DashboardPR.statusProblem: PullRequestBadge?
+    get() = when {
+        checkUnavailable -> PullRequestBadge.Unavailable
+        mergeable == "CONFLICTING" -> PullRequestBadge.Conflicts
+        else -> null
+    }
+
 val DashboardPR.stage: PullRequestStage
     get() = when {
+        statusProblem != null -> PullRequestStage.Blocked
         mergeQueue == "queued" || autoMerge -> PullRequestStage.InFlight
         checksResult == "failed" || checksResult == "cancelled" ||
             reviewDecision == "CHANGES_REQUESTED" || mergeQueue == "ejected" -> PullRequestStage.Blocked
@@ -29,6 +37,7 @@ val DashboardPR.stage: PullRequestStage
     }
 
 enum class PullRequestBadge(val label: String, val tone: Tone = Tone.Plain) {
+    Unavailable("Status unavailable", Tone.Bad), Conflicts("Conflicts", Tone.Bad),
     Draft("Draft"), Passing("Checks passed", Tone.Good), Failing("Checks failed", Tone.Bad),
     Cancelled("Checks cancelled", Tone.Bad), Pending("Checks running", Tone.Running),
     Approved("Approved", Tone.Good), ChangesRequested("Changes requested", Tone.Bad), ReviewRequired("Review required"),
@@ -38,7 +47,8 @@ enum class PullRequestBadge(val label: String, val tone: Tone = Tone.Plain) {
 }
 
 val DashboardPR.badges: List<PullRequestBadge>
-    get() = listOfNotNull(
+    get() = if (checkUnavailable) listOf(PullRequestBadge.Unavailable) else listOfNotNull(
+        statusProblem,
         PullRequestBadge.Draft.takeIf { isDraft == true },
         when (checksResult) {
             "passed" -> PullRequestBadge.Passing

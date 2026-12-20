@@ -23,6 +23,7 @@ import ai.river.pilot.ui.HistoryMenu
 import ai.river.pilot.ui.HostActionButton
 import ai.river.pilot.ui.HostActionStyle
 import ai.river.pilot.ui.MarkdownView
+import ai.river.pilot.ui.PilotMenu
 import ai.river.pilot.ui.PlacementConfirmDialog
 import ai.river.pilot.ui.RecordedReply
 import ai.river.pilot.ui.RequestPill
@@ -47,7 +48,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -121,7 +121,6 @@ private fun ThreadRowSample() {
     val row = componentRow(LocalLongText.current)
     var unread by remember { mutableStateOf(row.thread.unread) }
     var selected by remember { mutableStateOf(false) }
-    var compact by remember { mutableStateOf(false) }
     var online by remember { mutableStateOf(true) }
     Surface(shape = MaterialTheme.shapes.large, color = RiverPilotPalette.card) {
         ThreadRowView(
@@ -130,7 +129,6 @@ private fun ThreadRowSample() {
             showHost = true,
             online = online,
             isSelected = selected,
-            compact = compact,
             connectionLabel = if (online) null else "Offline",
             pullRequests = listOf(componentPR),
             waiting = 2,
@@ -139,11 +137,10 @@ private fun ThreadRowSample() {
         )
     }
     Caption(
-        if (online) "Tap to select. Swipe or hold for read actions."
+        if (online) "Tap to select. Hold for read actions."
         else "Tap to select. Read actions are unavailable offline."
     )
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(compact, { compact = !compact }, { Text("Compact") })
         FilterChip(!online, { online = !online }, { Text("Offline") })
     }
 }
@@ -254,7 +251,7 @@ private fun CardSamples() {
         OutlinedButton(onClick = { menu = true }, modifier = Modifier.testTag("component-menu")) {
             Text("Conversation menu")
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        PilotMenu(menu, { menu = false }) {
             HistoryMenu(history, supportsDocs = true) { menu = false }
         }
     }

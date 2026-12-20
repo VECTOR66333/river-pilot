@@ -16,9 +16,12 @@ public struct Attachment: Codable, Hashable, Sendable {
         self.mediaType = mediaType
     }
 
-    /// A raster picture UIKit can decode directly; SVG is rendered as a file card.
+    /// Only raster formats served by `read_image` can open in the inline viewer.
+    /// Other image types use a file card and Quick Look on their original bytes.
     public var isImage: Bool {
-        mediaType.hasPrefix("image/") && mediaType != "image/svg+xml"
+        guard let mime = mediaType.split(separator: ";", maxSplits: 1).first else { return false }
+        return ["image/png", "image/x-png", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/webp"].contains(
+            mime.trimmingCharacters(in: .whitespaces).lowercased())
     }
 
     /// A supported MP4, QuickTime MOV, or WebM video attachment.
@@ -93,26 +96,13 @@ public struct HostImage: Sendable, Equatable {
         self.mediaType = mediaType
         self.data = data
     }
-}
 
-struct ImageDocument: Codable {
-    var path: String
-    var url: String
-
-    func image() throws -> HostImage {
-        guard let comma = url.firstIndex(of: ",") else {
-            throw CocoaError(.coderReadCorrupt)
-        }
-        let header = String(url[..<comma])
-        guard header.hasPrefix("data:"), header.hasSuffix(";base64") else {
-            throw CocoaError(.coderReadCorrupt)
-        }
-        let mime = String(header.dropFirst("data:".count).dropLast(";base64".count))
-        let body = String(url[url.index(after: comma)...])
-        guard let data = Data(base64Encoded: body) else {
-            throw CocoaError(.coderReadCorrupt)
-        }
-        return HostImage(mediaType: mime, data: data)
+    // Avoid re-encoding a multi-megabyte data URL as JSON on the store's main actor.
+    static func decode(_ result: JSONValue) async throws -> HostImage {
+        try Task.checkCancellation()
+        guard result["path"]?.stringValue != nil, let url = result["url"]?.stringValue,
+              let decoded = AttachmentPreviewReply.decodeDataUrl(url) else { throw CocoaError(.coderReadCorrupt) }
+        return HostImage(mediaType: decoded.mime, data: decoded.data)
     }
 }
 
@@ -162,7 +152,7 @@ struct AttachmentPreviewReply: Codable {
     var etag: String?
     var unchanged: Bool?
 
-    private static func decodeDataUrl(_ rawUrl: String) -> (mime: String, data: Data)? {
+    fileprivate static func decodeDataUrl(_ rawUrl: String) -> (mime: String, data: Data)? {
         guard let comma = rawUrl.firstIndex(of: ",") else { return nil }
         let header = String(rawUrl[..<comma])
         guard header.hasPrefix("data:"), header.hasSuffix(";base64") else { return nil }

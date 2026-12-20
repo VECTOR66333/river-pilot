@@ -3,31 +3,32 @@ package ai.river.pilot.ui
 import ai.river.pilot.R
 import ai.river.pilot.ThreadAlertChoice
 import ai.river.pilot.ThreadAlerts
+import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.ThreadKey
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.key
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,12 +38,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 internal enum class ThreadMenuPage {
@@ -71,67 +71,80 @@ internal fun ThreadPopup(
     navigate: (ThreadMenuPage?) -> Unit,
     actions: @Composable (ThreadAlertChoice?) -> Unit,
 ) {
-    if (page == null) return
-    val options = notifications?.invoke()
-    val choosing = page == ThreadMenuPage.Notifications && options != null
-    val density = LocalDensity.current
-    DropdownMenu(
-        expanded = true,
-        onDismissRequest = { navigate(null) },
-        modifier = Modifier.width(if (choosing) 288.dp else 266.dp),
-        offset = DpOffset(0.dp, 6.dp),
-        shape = RoundedCornerShape(20.dp),
-        containerColor = RiverPilotPalette.card,
-        tonalElevation = 0.dp,
-        border = BorderStroke(1.dp, RiverPilotPalette.border),
-        scrollState = key(choosing) { rememberScrollState() },
-    ) {
-        CompositionLocalProvider(LocalDensity provides density) {
-            if (choosing) {
-                ThreadMenuItem(
-                    ThreadGlyph.Back,
-                    stringResource(R.string.thread_notifications),
-                    modifier = Modifier.testTag("thread-alert-back"),
-                    heading = true,
-                ) {
-                    navigate(ThreadMenuPage.Actions)
-                }
-                ThreadMenuDivider()
-                if (!options.enabled)
-                    Text(
-                        stringResource(R.string.thread_alerts_off),
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = RiverPilotPalette.muted,
-                    )
-                Column(Modifier.selectableGroup()) {
-                    for (choice in ThreadAlertChoice.entries) {
-                        ThreadMenuItem(
-                            when (choice) {
-                                ThreadAlertChoice.Default -> ThreadGlyph.Bell
-                                ThreadAlertChoice.Always -> ThreadGlyph.Ring
-                                ThreadAlertChoice.Mute -> ThreadGlyph.Mute
-                            },
-                            choice.label(),
-                            modifier = Modifier.testTag("thread-alert-$choice"),
-                            selected = options.choice == choice,
-                            detail =
-                                when (choice) {
-                                    ThreadAlertChoice.Default ->
-                                        stringResource(R.string.thread_alerts_follow)
-                                    ThreadAlertChoice.Always ->
-                                        stringResource(R.string.thread_alerts_turns)
-                                    ThreadAlertChoice.Mute -> null
-                                },
-                        ) {
-                            options.choose(choice)
-                            navigate(null)
-                        }
-                    }
-                }
-            } else actions(options?.choice)
-        }
+    val closing = remember {
+        mutableStateOf<Pair<ThreadMenuPage, ThreadNotificationOptions?>?>(null)
     }
+    val options = if (page == null) closing.value?.second else notifications?.invoke()
+    if (page != null) SideEffect { closing.value = page to options }
+    val choosing = (page ?: closing.value?.first) == ThreadMenuPage.Notifications && options != null
+    PilotMenu(
+        page != null,
+        { navigate(null) },
+        width = if (choosing) 288.dp else 266.dp,
+        page = choosing,
+    ) {
+        ThreadMenuBody(
+            choosing = choosing,
+            options = options,
+            navigate = navigate,
+            onDismissAction = { action ->
+                navigate(null)
+                action()
+            },
+            actions = actions,
+        )
+    }
+}
+
+@Composable
+internal fun ThreadMenuBody(
+    choosing: Boolean,
+    options: ThreadNotificationOptions?,
+    navigate: (ThreadMenuPage?) -> Unit,
+    onDismissAction: (() -> Unit) -> Unit,
+    actions: @Composable (ThreadAlertChoice?) -> Unit,
+) {
+    if (choosing && options != null) {
+        PilotMenuItem(
+            ThreadGlyph.Back,
+            stringResource(R.string.thread_notifications),
+            modifier = Modifier.testTag("thread-alert-back"),
+            heading = true,
+        ) {
+            navigate(ThreadMenuPage.Actions)
+        }
+        PilotMenuDivider()
+        if (!options.enabled)
+            Text(
+                stringResource(R.string.thread_alerts_off),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = RiverPilotPalette.muted,
+            )
+        Column(Modifier.selectableGroup()) {
+            for (choice in ThreadAlertChoice.entries) {
+                PilotMenuItem(
+                    when (choice) {
+                        ThreadAlertChoice.Default -> ThreadGlyph.Bell
+                        ThreadAlertChoice.Always -> ThreadGlyph.Ring
+                        ThreadAlertChoice.Mute -> ThreadGlyph.Mute
+                    },
+                    choice.label(),
+                    modifier = Modifier.testTag("thread-alert-$choice"),
+                    selected = options.choice == choice,
+                    detail =
+                        when (choice) {
+                            ThreadAlertChoice.Default ->
+                                stringResource(R.string.thread_alerts_follow)
+                            ThreadAlertChoice.Always -> stringResource(R.string.thread_alerts_turns)
+                            ThreadAlertChoice.Mute -> null
+                        },
+                ) {
+                    onDismissAction { options.choose(choice) }
+                }
+            }
+        }
+    } else actions(options?.choice)
 }
 
 @Composable
@@ -145,7 +158,7 @@ private fun ThreadAlertChoice.label() =
     )
 
 @Composable
-internal fun ThreadMenuDivider() {
+internal fun PilotMenuDivider() {
     HorizontalDivider(
         Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
         color = RiverPilotPalette.border,
@@ -158,24 +171,27 @@ internal fun ThreadNotificationMenuItem(
     tag: String,
     onClick: () -> Unit,
 ) {
-    ThreadMenuItem(
+    PilotMenuItem(
         ThreadGlyph.Bell,
         stringResource(R.string.thread_notifications),
         modifier = Modifier.testTag(tag),
-        current = choice,
+        current = choice.label(),
         onClick = onClick,
     )
 }
 
 @Composable
-internal fun ThreadMenuItem(
-    glyph: ThreadGlyph,
+internal fun PilotMenuItem(
+    glyph: ThreadGlyph?,
     label: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     destructive: Boolean = false,
-    current: ThreadAlertChoice? = null,
+    current: String? = null,
     selected: Boolean? = null,
+    checked: Boolean? = null,
+    dot: Color? = null,
+    maxLines: Int = Int.MAX_VALUE,
     detail: String? = null,
     heading: Boolean = false,
     onClick: () -> Unit,
@@ -196,8 +212,17 @@ internal fun ThreadMenuItem(
                 else Modifier
             )
             .then(
-                if (selected != null)
-                    Modifier.selectable(selected, role = Role.RadioButton, onClick = onClick)
+                if (checked != null)
+                    Modifier.toggleable(checked, enabled = enabled, role = Role.Checkbox) {
+                        onClick()
+                    }
+                else if (selected != null)
+                    Modifier.selectable(
+                        selected,
+                        enabled = enabled,
+                        role = Role.RadioButton,
+                        onClick = onClick,
+                    )
                 else
                     Modifier.clickable(
                         enabled = enabled,
@@ -212,7 +237,8 @@ internal fun ThreadMenuItem(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(glyph.image, null, Modifier.size(20.dp), tint = color)
+        if (glyph != null) Icon(glyph.image, null, Modifier.size(20.dp), tint = color)
+        if (dot != null) Spacer(Modifier.size(8.dp).background(dot, CircleShape))
         FlowRow(
             Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -221,6 +247,8 @@ internal fun ThreadMenuItem(
             Text(
                 label,
                 color = color,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
                 style =
                     if (heading) MaterialTheme.typography.titleMedium
                     else MaterialTheme.typography.bodyMedium,
@@ -236,7 +264,7 @@ internal fun ThreadMenuItem(
                 )
             if (current != null)
                 Text(
-                    current.label(),
+                    current,
                     color = RiverPilotPalette.muted,
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -244,10 +272,18 @@ internal fun ThreadMenuItem(
         if (current != null) {
             Icon(ThreadGlyph.Next.image, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
         }
-        if (selected == true)
+        if (selected == true || checked == true)
             Icon(ThreadGlyph.Check.image, null, Modifier.size(20.dp), tint = color)
     }
 }
+
+internal val Placement.menuGlyph: ThreadGlyph
+    get() =
+        when (this) {
+            Placement.Active -> ThreadGlyph.Active
+            Placement.Backlog -> ThreadGlyph.Backlog
+            Placement.Retired -> ThreadGlyph.Retire
+        }
 
 /** Outline glyphs share a 24-unit grid. Only navigation arrows mirror in RTL. */
 internal enum class ThreadGlyph(private val path: String, private val mirror: Boolean = false) {
@@ -264,7 +300,28 @@ internal enum class ThreadGlyph(private val path: String, private val mirror: Bo
     Stop("M5 5h14v14H5z"),
     Next("M9 5l7 7-7 7", true),
     Back("M15 5l-7 7 7 7", true),
-    Check("M4 12l5 5L20 6");
+    Check("M4 12l5 5L20 6"),
+    Add("M12 5v14M5 12h14"),
+    Arrange("M7 15l5 5 5-5M7 9l5-5 5 5"),
+    Inbox("M3 13l4-9h10l4 9v7H3zM3 13h5l2 3h4l2-3h5"),
+    Count("M4 10h16M4 15h16M10 4L7 21M17 4l-3 17"),
+    Resume("M6 4l13 8-13 8z", true),
+    Undo("M9 5l-6 6 6 6M3 11h11q7 0 7 8", true),
+    History("M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"),
+    Clock("M21 12a9 9 0 1 1 -18 0a9 9 0 1 1 18 0 M12 7v5l3 2"),
+    Docs("M5 3h9l5 5v13H5zM14 3v5h5M9 12h6M9 16h4"),
+    Settings(
+        "M3 6h4m4 0h10M3 18h10m4 0h4M11 6a2 2 0 1 1 -4 0a2 2 0 1 1 4 0M17 18a2 2 0 1 1 -4 0a2 2 0 1 1 4 0"
+    ),
+    Model("M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"),
+    PullRequest(
+        "M5 7v10M19 17v-7q0-5-5-5h-3m3-3-3 3 3 3M7 5a2 2 0 1 1 -4 0a2 2 0 1 1 4 0M7 19a2 2 0 1 1 -4 0a2 2 0 1 1 4 0M21 19a2 2 0 1 1 -4 0a2 2 0 1 1 4 0"
+    ),
+    Thread("M3 4h18v13H9l-6 4z"),
+    Copy("M8 8h13v13H8zM4 16H3V3h13v1"),
+    Up("M12 20V4M5 11l7-7 7 7"),
+    Down("M12 4v16M5 13l7 7 7-7"),
+    Computer("M4 4h16v13H4zM2 20h20");
 
     val image by lazy {
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f, autoMirror = mirror)

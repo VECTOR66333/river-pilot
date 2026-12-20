@@ -33,13 +33,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.Icon
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -178,24 +171,21 @@ internal fun ModelPickerContent(
                                 RiverPilotTextField(query, { query = it }, "Search models", Modifier.fillMaxWidth().padding(bottom = 8.dp).testTag("model-search"), enabled = !applying)
                             }
                             if (rows.isEmpty()) item { Text("No model matches.", Modifier.testTag("model-empty"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                            itemsIndexed(rows, key = { _, row -> row.id }) { index, row ->
-                                Column(Modifier.clip(groupShape(index == 0, index == rows.lastIndex)).background(RiverPilotPalette.card)) {
-                                    if (index > 0) SettingsDivider()
-                                    SettingsRow(
-                                        Modifier
-                                            .selectable(selected = row.id == picked.model, enabled = !applying, role = Role.RadioButton) {
-                                                focus.clearFocus()
-                                                // An effort or window the new model does not take falls back, as on the desktop.
-                                                chosen = ModelSettings(row.id, list.effort(row.id, picked.effort), list.window(row.id, picked.contextWindow))
-                                            }.testTag("model-${row.id}"),
-                                    ) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text(row.id)
-                                            val default = if (thread == null && row.id == list.defaultModel) stringResource(R.string.destination_default) else null
-                                            val detail = listOfNotNull(row.owner, default).joinToString(stringResource(R.string.conversation_detail_separator))
-                                            if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        if (row.id == picked.model) Icon(Icons.Filled.Check, null)
+                            items(rows, key = { it.id }) { row ->
+                                val selected = row.id == picked.model
+                                SheetChoiceRow(
+                                    selected,
+                                    Modifier.selectable(selected, enabled = !applying, role = Role.RadioButton) {
+                                        focus.clearFocus()
+                                        // An effort or window the new model does not take falls back, as on the desktop.
+                                        chosen = ModelSettings(row.id, list.effort(row.id, picked.effort), list.window(row.id, picked.contextWindow))
+                                    }.testTag("model-${row.id}"),
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(row.id)
+                                        val default = if (thread == null && row.id == list.defaultModel) stringResource(R.string.destination_default) else null
+                                        val detail = listOfNotNull(row.owner, default).joinToString(stringResource(R.string.conversation_detail_separator))
+                                        if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                             }

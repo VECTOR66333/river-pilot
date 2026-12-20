@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
@@ -33,6 +34,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
@@ -541,12 +543,9 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val header = compose.onNodeWithText("New message").getBoundsInRoot()
         val cancel = compose.onNodeWithText("Cancel").getBoundsInRoot()
         val editor = compose.onNodeWithTag("new-message-text").getBoundsInRoot()
-        assertTrue(cancel.right <= header.left)
-        assertEquals(
-            (editor.left.value + editor.right.value) / 2,
-            (header.left.value + header.right.value) / 2,
-            1f,
-        )
+        assertTrue(header.right <= cancel.left)
+        assertEquals(26f, header.left.value, 1f)
+        assertTrue(header.bottom <= editor.top)
         val prompt = "Review build timing"
         compose.onNodeWithTag("new-message-text").performTextInput(prompt)
         compose.onNodeWithTag("new-message-send").assertIsDisplayed().performClick()
@@ -667,7 +666,12 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithText("Reviewed the Android layout").performClick()
         compose.onNodeWithTag("composer").assertIsDisplayed()
         compose.onNodeWithTag("back").performClick()
-        compose.onNodeWithTag("search-field").performTextInput("pinning")
+        val search = compose.onNodeWithTag("search-field")
+        search.performTextInput("p")
+        waitFor("search-results")
+        search.assertIsFocused().performTextClearance()
+        compose.onNodeWithTag("search-results").assertDoesNotExist()
+        search.assertIsFocused().performTextInput("pinning")
         compose.onNodeWithText(host.waitingTitle).performScrollTo().performClick()
         compose.onNodeWithTag("composer").assertIsDisplayed()
         compose.onNodeWithTag("back").performClick()

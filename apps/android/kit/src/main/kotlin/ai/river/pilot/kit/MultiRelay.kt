@@ -564,7 +564,10 @@ class MultiRelay(
         routeTokens =
             nextRoute.keys.associateWith { id ->
                 previousTokens[id]?.takeUnless { id in rerouted }
-                    ?: RelayUpdate.State(ConnectionState.Open)
+                    ?: RelayUpdate.State(
+                        ConnectionState.Open,
+                        directHost = id.takeIf { nextRoute[id]?.id == id && id !in nextAway },
+                    )
             }
         awayHosts = nextAway
         hostRoute = nextRoute
@@ -1136,14 +1139,12 @@ class MultiRelay(
                     throw RelayError.NotConnected(name, host)
                 }
                 val opened = slot.openUpdate ?: throw RelayError.NotConnected(name, host)
-                slot to opened
+                slot.client to opened
             }
-        return target.first.client.callOn(
-            host,
-            name,
-            args,
-            on = if (on != null) target.second else null,
-        )
+        // A proxied host can move while a file waits behind another on this still-open socket.
+        return target.first.call(host, name, args, on = if (on != null) target.second else null) {
+            on == null || routeTokens[host] === on
+        }
     }
 
     private companion object {

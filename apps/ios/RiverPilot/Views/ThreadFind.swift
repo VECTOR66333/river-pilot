@@ -43,6 +43,7 @@ extension MarkdownBlock {
     nonisolated func holds(_ query: String) -> Bool {
         switch self {
         case .paragraph(_, let inline), .heading(_, _, let inline): inline.localizedStandardContains(query)
+        case .picture(_, let path, let label): label.localizedStandardContains(query) || path.localizedStandardContains(query)
         case .code(_, _, let text): text.localizedStandardContains(query)
         case .quote(_, let blocks): blocks.contains { $0.holds(query) }
         case .list(_, _, let items): items.contains { $0.contains { $0.holds(query) } }

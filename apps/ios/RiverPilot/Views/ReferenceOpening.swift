@@ -108,7 +108,7 @@ struct RemoteFilePreviewScreen: View {
     private enum Shown {
         case loading
         case text(String, size: Int64?)
-        case image(UIImage)
+        case image(ChatPicture)
         case message(String)
     }
 
@@ -129,7 +129,7 @@ struct RemoteFilePreviewScreen: View {
                 frame { ProgressView() }
             case .image(let image):
                 frame {
-                    ScrollView([.horizontal, .vertical]) { Image(uiImage: image).resizable().scaledToFit().padding(16) }
+                    ZoomablePicture(image: image, label: name)
                 }
             case .message(let message):
                 frame {
@@ -168,10 +168,15 @@ struct RemoteFilePreviewScreen: View {
             return
         }
         do {
+            if AttachmentSource.mayAnimate(path), let original = await source.referencedPicture(path) {
+                shown = .image(original)
+                return
+            }
+            try Task.checkCancellation()
             switch try await source.store.readAttachmentPreview(host: source.host, path: path, cwd: source.cwd ?? "") {
             case .text(let text, let size, _): shown = .text(text, size: size)
             case .image(_, let data, _, _):
-                let image = await Task.detached(priority: .userInitiated) { decodeDownsampledImage(data) }.value
+                let image = await Task.detached(priority: .userInitiated) { ChatPicture(data: data) }.value
                 shown = image.map(Shown.image) ?? .message("This picture cannot be shown.")
             case .binary(let size, _):
                 shown = .message("\(name) is not text (\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))).")

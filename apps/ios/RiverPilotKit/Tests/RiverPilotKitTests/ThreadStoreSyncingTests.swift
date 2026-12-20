@@ -38,6 +38,74 @@ struct ThreadStoreSyncingTests {
         return String(decoding: try! JSONCoding.encoder.encode(frame), as: UTF8.self)
     }
 
+    @Test func reconnectDoesNotReuseThePreviousHostsDownloadCapability() async throws {
+        let socket = ScriptedSocket()
+        let opener = ScriptedOpener()
+        opener.enqueue(socket)
+        let store = ThreadStore(relay: makeRelay(opener))
+        store.start()
+        defer { store.stop() }
+        try #require(await eventually { store.connection == .open })
+        let online = hostsFrame([(id: hostId, name: "Mac")])
+        socket.deliver(online)
+        try #require(await eventually { socket.snapshotCallId(at: 0) != nil })
+        let first = try #require(socket.snapshotCallId(at: 0))
+        socket.deliver(resultFrame(host: hostId, id: first, result: [
+            "threads": [], "items": [], "queued": [], "alerts": [:], "capabilities": ["attachmentSlices": true],
+        ]))
+        try #require(await eventually { store.canDownloadAttachments(host: self.hostId) })
+        socket.deliver(hostsFrame([]))
+        try #require(await eventually { store.host(self.hostId)?.online == false })
+        socket.deliver(online)
+        try #require(await eventually { socket.snapshotCallId(at: 1) != nil })
+        #expect(store.host(hostId)?.snapshot?.capabilities?.attachmentSlices == true)
+        #expect(!store.canDownloadAttachments(host: hostId))
+        let second = try #require(socket.snapshotCallId(at: 1))
+        socket.deliver(resultFrame(host: hostId, id: second, result: ["threads": [], "items": [], "queued": [], "alerts": [:]]))
+        try #require(await eventually { store.hasCurrentSnapshot(self.hostId) })
+        #expect(!store.canDownloadAttachments(host: hostId))
+    }
+
+    @Test func onlyAnOwnerSnapshotFromThisConnectionRulesOutAnOfflineReplica() async throws {
+        let socket = ScriptedSocket()
+        let opener = ScriptedOpener()
+        opener.enqueue(socket)
+        let store = ThreadStore(relay: makeRelay(opener))
+        store.start()
+        defer { store.stop() }
+        let row = SidebarThread(thread: RiverPilotThread(id: "t", title: "Task"), host: hostId)
+        let desktop = HostState(id: "desktop", name: "Desktop", online: false, lastSeen: Date(),
+                                snapshot: Snapshot(sidebarThreads: [row]))
+        func visible() -> Bool {
+            !ThreadGrouping.byWarp(hosts: [desktop] + store.hosts, preferredOrderingHost: desktop.id).isEmpty
+        }
+        let empty = try JSONValue(encoding: Snapshot())
+        let online = hostsFrame([(id: hostId, name: "VM")])
+        try #require(await eventually { store.connection == .open })
+        socket.deliver(online)
+        try #require(await eventually { socket.snapshotCallId(at: 0) != nil })
+        socket.deliver(resultFrame(host: hostId, id: try #require(socket.snapshotCallId(at: 0)), result: empty))
+        try #require(await eventually { store.host(hostId)?.syncGeneration == 1 })
+        #expect(store.isSynced(host: hostId))
+        #expect(!visible())
+        socket.deliver(hostsFrame([]))
+        try #require(await eventually { store.host(hostId)?.online == false })
+        socket.deliver(online)
+        try #require(await eventually { socket.snapshotCallId(at: 1) != nil })
+        #expect(visible())
+        socket.deliver(errorFrame(host: hostId, id: try #require(socket.snapshotCallId(at: 1)), message: "Unavailable"))
+        try #require(await eventually { store.host(hostId)?.error != nil })
+        #expect(visible())
+        store.resync(host: hostId)
+        try #require(await eventually { socket.snapshotCallId(at: 2) != nil })
+        socket.deliver(resultFrame(host: hostId, id: try #require(socket.snapshotCallId(at: 2)), result: empty))
+        try #require(await eventually { store.host(hostId)?.syncGeneration == 2 })
+        #expect(store.isSynced(host: hostId))
+        #expect(!visible())
+        store.resync(host: hostId)
+        #expect(!visible())
+    }
+
     @Test func syncingHostsTracksInFlightSnapshotsAndClearsOnCompletionErrorOrDisconnect() async throws {
         let socket = ScriptedSocket()
         let opener = ScriptedOpener()

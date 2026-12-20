@@ -2150,6 +2150,19 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
     assert_eq!(snap["capabilities"]["steers"], json!(true));
     assert_eq!(snap["capabilities"]["models"], json!(true));
     assert_eq!(snap["capabilities"]["modelSettings"], json!(true));
+    assert!(snap["capabilities"].get("accountLimits").is_none());
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &personal_core.state.host,
+            "test-device",
+            "account_limits",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(snap["capabilities"]["sidebarOrder"], json!(false));
     assert_eq!(snap["capabilities"]["dashboard"], json!(true));
     assert_eq!(snap["capabilities"]["items"], json!(true));
@@ -5555,6 +5568,150 @@ async fn legacy_peer_without_river_pilot_events_downgrades_proxied_steers_to_que
 }
 
 #[tokio::test]
+async fn phone_attachment_slices_return_unmodified_bytes_and_validate_ranges() -> Result<()> {
+    use crate::remote_control::answer;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    for (call, args) in [
+        ("snapshot", json!({})),
+        ("sync", json!({"replica": true, "boot": ""})),
+    ] {
+        let reply = answer(&core, call, args).await?;
+        assert_eq!(reply["capabilities"]["attachmentSlices"], true, "{call}");
+    }
+    let bytes = [0, 255, 128, 13, 10, 42, 0];
+    let saved = answer(&core, "save_attachment", json!({
+        "name": "data.bin", "mediaType": "application/octet-stream", "bytesBase64": STANDARD.encode(bytes),
+    })).await?;
+    let path = saved["path"].as_str().context("saved path")?;
+    let args = json!({"path": path, "cwd": "", "offset": 0, "length": 4});
+    let read = |args| answer(&core, "read_attachment_slice", args);
+    let first = read(args.clone()).await?;
+    assert_eq!(first["path"], path);
+    assert_eq!(first["offset"], 0);
+    assert_eq!(first["totalBytes"], bytes.len());
+    assert_eq!(first["bytesBase64"], STANDARD.encode(&bytes[..4]));
+    assert_eq!(first["eof"], false);
+    assert!(
+        !first["revision"]
+            .as_str()
+            .context("file revision")?
+            .is_empty()
+    );
+    let mut next = args.clone();
+    next["offset"] = json!(4);
+    let last = read(next).await?;
+    assert_eq!(last["offset"], 4);
+    assert_eq!(last["bytesBase64"], STANDARD.encode(&bytes[4..]));
+    assert_eq!(last["eof"], true);
+    assert_eq!(last["revision"], first["revision"]);
+    for (key, value) in [
+        ("offset", json!(-1)),
+        ("offset", json!(8)),
+        ("offset", json!(u64::MAX)),
+        ("length", json!(0)),
+        ("length", json!(0.5)),
+        (
+            "length",
+            json!(crate::files::MAX_ATTACHMENT_SLICE_BYTES + 1),
+        ),
+        ("path", json!(null)),
+        ("cwd", json!("/repo/.GiT")),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        assert!(read(bad.clone()).await.is_err(), "{bad}");
+    }
+    let file = fs_err::File::create(path)?;
+    let empty = read(args.clone()).await?;
+    assert_eq!(empty["bytesBase64"], "");
+    assert_eq!(empty["eof"], true);
+    assert_ne!(empty["revision"], first["revision"]);
+    file.set_len(crate::session::ATTACHMENT_LIMIT as u64 + 1)?;
+    assert!(read(args).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn phone_attachment_slices_are_store_only_even_with_a_bound_workspace() -> Result<()> {
+    use crate::{remote_control::answer, session::Request};
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    thread(&mut core.state.store.lock(), ws.path(), "workspace")?;
+    let dir = root.path().join("attachments");
+    fs_err::create_dir_all(dir.join("nested"))?;
+    let saved = dir.join("file");
+    let workspace_file = ws.path().join("file");
+    fs_err::write(&saved, b"saved")?;
+    fs_err::write(&workspace_file, b"workspace")?;
+    fs_err::write(dir.join("nested/file"), b"nested")?;
+    let read = |path: &std::path::Path| {
+        answer(
+            &core,
+            "read_attachment_slice",
+            json!({
+                "path": path, "cwd": ws.path(), "offset": 0, "length": 5,
+            }),
+        )
+    };
+    read(&saved).await?;
+    for path in [
+        workspace_file.clone(),
+        "file".into(),
+        dir.join("../attachments/file"),
+        dir.join("nested"),
+        dir.join("nested/file"),
+        root.path().join("threads.sqlite"),
+    ] {
+        assert!(read(&path).await.is_err(), "{}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&workspace_file, dir.join("outside"))?;
+        std::os::unix::fs::symlink(&saved, dir.join("alias"))?;
+        for name in ["outside", "alias"] {
+            assert!(read(&dir.join(name)).await.is_err(), "{name}");
+        }
+    }
+    fs_err::hard_link(&workspace_file, dir.join("hard"))?;
+    assert!(read(&dir.join("hard")).await.is_err());
+    let request = Request::ReadAttachmentSlice {
+        path: saved.to_string_lossy().into_owned(),
+        offset: 0,
+        length: 5,
+    };
+    assert_eq!(request.requires(), Some(crate::link::ATTACHMENT_SLICE));
+    assert_eq!(request.lane(), crate::link::Lane::Data);
+    assert!(
+        crate::session::handle(&core, Actor::Agent("t".into()), request.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::Peer("p".into()),
+            request,
+            None,
+            Default::default(),
+            true
+        )
+        .await
+        .is_err()
+    );
+    core.state.config.lock().shared_daemon.enabled = true;
+    assert_eq!(
+        answer(&core, "snapshot", json!({})).await?["capabilities"]["attachmentSlices"],
+        false
+    );
+    assert!(read(&saved).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn phone_attachment_preview_confinement_etag_and_peer_proxy() -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5693,6 +5850,7 @@ async fn phone_attachment_preview_confinement_etag_and_peer_proxy() -> Result<()
         vec![
             crate::link::ATTACHMENT_PREVIEW.into(),
             crate::link::PHONE_ATTACHMENT_PREVIEW.into(),
+            crate::link::ATTACHMENT_SLICE.into(),
         ],
         new_calls.clone(),
     ))?;
@@ -5756,6 +5914,20 @@ async fn phone_attachment_preview_confinement_etag_and_peer_proxy() -> Result<()
     )
     .await?;
     assert_eq!(new_snap["capabilities"]["attachmentPreviews"], json!(true));
+    assert_eq!(new_snap["capabilities"]["attachmentSlices"], true);
+    let slice = |host, path: &std::path::Path| {
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            host,
+            "dev-test",
+            "read_attachment_slice",
+            json!({"path": path, "cwd": "", "offset": 1, "length": 3}),
+        )
+    };
+    let chunk = slice(&new_peer_core.state.host, &peer_csv).await?;
+    assert_eq!(chunk["bytesBase64"], "YW1l"); // "ame" from "Name,Score"
+    assert!(slice(&new_peer_core.state.host, &hub_md).await.is_err());
 
     let proxied = crate::remote_control::answer_for_host(
         &hub,
@@ -5793,7 +5965,9 @@ async fn phone_attachment_preview_confinement_etag_and_peer_proxy() -> Result<()
     )
     .await?;
     assert_eq!(old_snap["capabilities"]["attachmentPreviews"], json!(false));
+    assert_eq!(old_snap["capabilities"]["attachmentSlices"], false);
     let calls_before = old_calls.load(Ordering::SeqCst);
+    assert!(slice(&old_peer_core.state.host, &peer_csv).await.is_err());
     let old_err = crate::remote_control::answer_for_host(
         &hub,
         &hub.state.host,
@@ -6531,6 +6705,9 @@ async fn offline_answer_for_host_serves_cached_replica_queries_and_rejects_mutat
 
     // 1. Offline `snapshot` serves only `peer_host` threads.
     let snap = call_offline("snapshot", json!({"retired": false})).await?;
+    assert_eq!(snap["capabilities"]["attachmentSlices"], false);
+    assert!(snap["capabilities"].get("accountLimits").is_none());
+    assert!(call_offline("account_limits", json!({})).await.is_err());
     let snap_tids: Vec<&str> = snap["threads"]
         .as_array()
         .context("threads")?
@@ -9286,6 +9463,23 @@ async fn legacy_peer_failed_edit_queued_requires_completion_evidence() -> Result
     assert_eq!(delivered_ok["id"], json!(delivered_tid));
 
     peer_core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_personal_daemon_offers_a_phone_account_limits() -> Result<()> {
+    use crate::remote_control::answer;
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    for shared in [false, true] {
+        core.state.config.lock().shared_daemon.enabled = shared;
+        let snapshot = answer(&core, "snapshot", json!({"retired":false})).await?;
+        assert_eq!(snapshot["capabilities"]["accountLimits"] == true, !shared);
+        assert_eq!(
+            answer(&core, "account_limits", json!({})).await.is_ok(),
+            !shared
+        );
+    }
     Ok(())
 }
 

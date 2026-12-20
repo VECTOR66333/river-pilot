@@ -302,13 +302,14 @@ public struct Item: Codable, Hashable, Sendable, Identifiable {
 
     /// The item shows in the conversation rather than inside Working: the
     /// desktop's `isUpdate` and the daemon's `turns::class`. An assistant
-    /// item that finished with no text says nothing and stays in work.
+    /// item that finished without text or attachments stays in work.
     public var isUpdate: Bool {
         switch kind {
         case .user: isOwnPrompt
         case .assistant:
             notification == true
-                || (display != "background" && (state == .running || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                || (display != "background" && (state == .running || attachments?.isEmpty == false
+                    || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
         case .question, .approval, .error, .system: true
         case .peer, .reasoning, .tool, .compaction: false
         }
@@ -344,8 +345,25 @@ public struct OutstandingRequest: Codable, Hashable, Sendable, Identifiable {
     public var summary: String
 }
 
+/// A single live check on a paired computer. Never part of a saved snapshot.
+public struct GitHubCLIStatus: Decodable, Sendable {
+    public enum State: String, Decodable, Sendable {
+        case connected, notFound, signedOut, unavailable
+    }
+
+    public let state: State
+    public let login: String?
+    public let version: String?
+    public let path: String?
+    public let checkedAt: String
+    public let lastSyncAt: String?
+}
+
 public struct Capabilities: Codable, Hashable, Sendable {
     public var dashboard: Bool?
+    /// The directly paired host serves `account_limits`.
+    public var accountLimits: Bool?
+    public var githubCliStatus: Bool?
     public var questionBatches: Bool?
     /// The host serves `dismiss_question`.
     public var questionDismiss: Bool?
@@ -375,6 +393,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var attachments: Bool?
     /// The host serves `read_attachment_preview`.
     public var attachmentPreviews: Bool?
+    /// The host can transfer the original bytes of a stored attachment.
+    public var attachmentSlices: Bool?
     /// The host serves `read_media_slice` for streaming video playback.
     public var mediaSlices: Bool?
     /// The host serves `plans`, `plan` and `read_brief`.
@@ -394,12 +414,15 @@ public struct Capabilities: Codable, Hashable, Sendable {
         warpEdits: Bool? = nil, rootWarpMoves: Bool? = nil, placementEdits: Bool? = nil, placementUndo: Bool? = nil,
         newThreads: Bool? = nil,
         models: Bool? = nil, modelSettings: Bool? = nil,
-        attachments: Bool? = nil, attachmentPreviews: Bool? = nil, mediaSlices: Bool? = nil,
+        attachments: Bool? = nil, attachmentPreviews: Bool? = nil, attachmentSlices: Bool? = nil, mediaSlices: Bool? = nil,
         documents: Bool? = nil, directPair: Bool? = nil, directPairRecoverable: Bool? = nil,
-        titleEdits: Bool? = nil, buildPlan: Bool? = nil, mergePr: Bool? = nil
+        titleEdits: Bool? = nil, buildPlan: Bool? = nil, mergePr: Bool? = nil, accountLimits: Bool? = nil,
+        githubCliStatus: Bool? = nil
     ) {
         self.titleEdits = titleEdits
         self.dashboard = dashboard
+        self.accountLimits = accountLimits
+        self.githubCliStatus = githubCliStatus
         self.questionBatches = questionBatches
         self.questionDismiss = questionDismiss
         self.sidebarOrder = sidebarOrder
@@ -415,12 +438,58 @@ public struct Capabilities: Codable, Hashable, Sendable {
         self.modelSettings = modelSettings
         self.attachments = attachments
         self.attachmentPreviews = attachmentPreviews
+        self.attachmentSlices = attachmentSlices
         self.mediaSlices = mediaSlices
         self.documents = documents
         self.directPair = directPair
         self.directPairRecoverable = directPairRecoverable
         self.buildPlan = buildPlan
         self.mergePr = mergePr
+    }
+}
+
+/// A live reading, never part of the saved sidebar or transcript.
+public struct ProviderLimits: Decodable, Sendable {
+    public let provider: String
+    /// nil means unavailable; an empty array means there are no limits.
+    public let windows: [Window]?
+    public let credits: Credits?
+
+    public struct Window: Decodable, Sendable {
+        public let pool: String?
+        public let label: String
+        private let remainingPercent: Int
+        private let resetsAt: String?
+
+        public var reset: Date? { ISODate.parse(resetsAt) }
+
+        /// A reset invalidates the reading, but doesn't tell us the new percentage.
+        public func remaining(at date: Date) -> Int? {
+            if let reset, reset <= date { return nil }
+            return remainingPercent
+        }
+
+        fileprivate var valid: Bool {
+            (0...100).contains(remainingPercent) && (resetsAt == nil || reset != nil)
+                && [label, pool].compactMap { $0 }.allSatisfy(ProviderLimits.validLabel)
+        }
+    }
+
+    public struct Credits: Decodable, Sendable {
+        public let hasCredits: Bool
+        public let unlimited: Bool
+        public let balance: String?
+    }
+
+    private static func validLabel(_ value: String) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !value.contains("@") && !value.contains("$") && value.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    var valid: Bool {
+        guard Self.validLabel(provider), windows?.allSatisfy(\.valid) != false else { return false }
+        guard let balance = credits?.balance else { return true }
+        return balance.utf8.count <= 40 && balance.wholeMatch(of: /[0-9]+(?:\.[0-9]+)?/) != nil
     }
 }
 

@@ -5,6 +5,7 @@ import Observation
 @Observable
 public final class DashboardStore {
     public private(set) var snapshots: [String: MobileDashboard] = [:]
+    private var snapshotGenerations: [String: Int] = [:]
     public private(set) var loading: Set<String> = []
     public private(set) var errors: [String: String] = [:]
 
@@ -21,8 +22,20 @@ public final class DashboardStore {
 
     public init() {}
 
+    private func current(_ id: String, store: ThreadStore) -> Bool {
+        guard let host = store.host(id), store.hasCurrentSnapshot(id), host.snapshot?.capabilities?.dashboard == true else { return false }
+        return snapshotGenerations[id] == host.syncGeneration && errors[id] == nil
+    }
+
     public func snapshot(for host: HostState, store: ThreadStore) -> MobileDashboard? {
-        snapshots[host.id]?.visible(in: store, sourceHost: host.id)
+        guard var snapshot = snapshots[host.id]?.visible(in: store, sourceHost: host.id) else { return nil }
+        // Keep cached rows and history, but never treat stale checks as a merge recommendation.
+        let stale = !current(host.id, store: store)
+        for index in snapshot.prs.indices {
+            let owner = snapshot.prs[index].threadHost ?? host.id
+            if stale || (owner != host.id && !current(owner, store: store)) { snapshot.prs[index].checkUnavailable = true }
+        }
+        return snapshot
     }
 
     /// The newest copy of each open PR across hosts, unless a host saw it
@@ -32,8 +45,23 @@ public final class DashboardStore {
         var byURL: [String: HostedPR] = [:]
         for host in store.hosts.sorted(by: { $0.id < $1.id }) {
             for pr in snapshot(for: host, store: store)?.prs ?? [] {
-                if let previous = byURL[pr.url], (previous.pr.lastCheckedAt ?? "") >= (pr.lastCheckedAt ?? "") { continue }
-                byURL[pr.url] = HostedPR(hostId: host.id, pr: pr)
+                if let previous = byURL[pr.url] {
+                    let old = previous.pr.lastCheckedAt ?? "", new = pr.lastCheckedAt ?? ""
+                    if old > new { continue }
+                    if old == new {
+                        // A cached replica's local refresh failure is not a GitHub error.
+                        let live = current(host.id, store: store)
+                        if live != current(previous.hostId, store: store) {
+                            if !live { continue }
+                        } else {
+                            // A failed GitHub poll retains the last success time. A tied clean
+                            // copy cannot clear that failure or a conflict an older host omits.
+                            guard previous.pr.statusProblem == nil, pr.statusProblem != nil else { continue }
+                        }
+                    }
+                }
+                byURL[pr.url] = HostedPR(hostId: host.id, pr: pr, sourceGeneration: host.syncGeneration,
+                                        ownerGeneration: store.host(pr.threadHost ?? host.id)?.syncGeneration)
             }
         }
         let settled = Dictionary(snapshots.values.flatMap { $0.settled ?? [] }.map { ($0.url, $0) }, uniquingKeysWith: {
@@ -53,7 +81,31 @@ public final class DashboardStore {
 
     /// Why Merge is off, in a few words; nil when it can be asked now.
     public func mergeObstacle(for hosted: HostedPR, store: ThreadStore) -> String? {
-        if let obstacle = hosted.pr.mergeObstacle { return obstacle }
+        // A confirmation sheet can outlive the dashboard row that opened it.
+        guard let current = pullRequests(store: store).first(where: { $0.id == hosted.id }),
+            current.threadKey == hosted.threadKey else { return "Status unavailable" }
+        if let obstacle = current.pr.mergeObstacle { return obstacle }
+        guard current == hosted else { return "Status unavailable" }
+        return hostObstacle(for: current, store: store)
+    }
+
+    /// A need's ready flag alone cannot vouch for checks. Older computers and
+    /// approvals without a matching attachment still offer Open PR.
+    public func mergeCandidate(for need: InboxNeed, store: ThreadStore) throws(DashboardError) -> HostedPR {
+        guard case .pullRequest(let row) = need.kind, let url = row.pullRequestURL,
+              let current = pullRequests(store: store).first(where: { $0.id == url }), current.threadKey == need.threadKey
+        else { throw .mergeBlocked("Status unavailable. Open the pull request to check it on GitHub.") }
+        if let obstacle = current.pr.mergeObstacle ?? hostObstacle(for: current, store: store) { throw .mergeBlocked(obstacle) }
+        guard let expiry = current.pr.approvalExpiry, expiry > Date() else {
+            throw .mergeBlocked("Status unavailable. Open the pull request to check it on GitHub.")
+        }
+        guard row.pr?.readyToMerge == true, current.pr.stage == .ready, merges[url] != .merging else {
+            throw .mergeBlocked(need.blockedOn ?? "Not ready to merge yet.")
+        }
+        return current
+    }
+
+    private func hostObstacle(for hosted: HostedPR, store: ThreadStore) -> String? {
         guard let host = host(for: hosted, store: store) else { return "Its computer is not paired with this phone." }
         guard store.connectionState(for: host.id) == .open, host.online else { return "\(host.name) is offline." }
         guard host.snapshot?.capabilities?.mergePr == true else { return "Update River Pilot on \(host.name) to merge from here." }
@@ -79,25 +131,28 @@ public final class DashboardStore {
     /// Asks the pull request's computer to merge it (`merge_pr`). The state is
     /// in `merges` at once, and the answer joins it whether or not the page
     /// that asked is still open.
-    public func merge(_ hosted: HostedPR, method: MergeMethod, store: ThreadStore) {
+    @discardableResult
+    public func merge(_ hosted: HostedPR, method: MergeMethod, store: ThreadStore) -> Task<MergeReply, Error>? {
         let url = hosted.pr.url
-        guard merges[url] != .merging else { return }
+        guard merges[url] != .merging else { return nil }
         if let obstacle = mergeObstacle(for: hosted, store: store) {
             merges[url] = .failed(obstacle)
-            return
+            return nil
         }
-        guard let host = host(for: hosted, store: store) else { return }
+        guard let host = host(for: hosted, store: store) else { return nil }
         merges[url] = .merging
-        Task {
+        return Task {
             do {
                 let reply = try MergeReply(await store.call(
                     host: host.id, "merge_pr",
                     args: ["url": .string(url), "method": .string(method.rawValue), "threadId": .string(hosted.pr.threadId)]))
                 apply(reply.outcome, to: url)
                 merges[url] = .done(reply)
-                await refresh(store: store)
+                Task { await refresh(store: store) }
+                return reply
             } catch {
                 merges[url] = .failed(Self.message(error))
+                throw error
             }
         }
     }
@@ -218,9 +273,10 @@ public final class DashboardStore {
             }
             result.settled = settled
             snapshots[host.id] = result.visible(in: store, sourceHost: current.id)
+            snapshotGenerations[host.id] = current.syncGeneration
             errors[host.id] = nil
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, store.host(host.id)?.syncGeneration == host.syncGeneration else { return }
             errors[host.id] = error.localizedDescription
         }
     }
@@ -228,13 +284,14 @@ public final class DashboardStore {
 
 public enum DashboardError: Error, LocalizedError, Equatable {
     case unsupported
+    case mergeBlocked(String)
     /// A reply that is not what the call answers with.
     case unexpectedReply(String)
 
     public var errorDescription: String? {
         switch self {
         case .unsupported: "This computer cannot do this yet."
-        case .unexpectedReply(let message): message
+        case .mergeBlocked(let message), .unexpectedReply(let message): message
         }
     }
 }

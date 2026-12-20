@@ -424,7 +424,8 @@ pub(crate) fn allow_share_event(shared: bool, line: &str) -> bool {
 pub(crate) fn filter_hello_capabilities(mut hello: Hello, shared_client: bool) -> Hello {
     if shared_client || hello.shared {
         hello.capabilities.retain(|c| {
-            c != super::TEAM_SHARING
+            c != crate::github_cli::METHOD
+                && c != super::TEAM_SHARING
                 && c != super::TEAM_SHARING_HUMAN_APPROVAL
                 && c != super::TEAM_SHARING_MANAGEMENT
                 && c != super::TEAM_SHARING_PEERS
@@ -1836,6 +1837,12 @@ where
                 forward_events(events, frames, selected, move |line| {
                     let suppress_share = shared_client || (is_peer && core.state.peers.is_shared());
                     if !wanted(&line, audience)
+                        || (crate::github_cli::health_frame(&line)
+                            && (suppress_share
+                                || !is_peer
+                                || !calls
+                                    .as_ref()
+                                    .is_some_and(|peer| peer.can(crate::github_cli::METHOD))))
                         || !allow_platform_frame(core.state.peers.is_shared(), &line)
                         || !allow_share_event(suppress_share, &line)
                         || (peer_tail

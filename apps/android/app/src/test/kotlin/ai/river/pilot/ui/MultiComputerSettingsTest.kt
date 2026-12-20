@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.AppModel
 import ai.river.pilot.PairingPreferences
 import ai.river.pilot.R
+import ai.river.pilot.kit.AccountLimitWindow
 import ai.river.pilot.kit.Admission
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DirectPairing
@@ -11,19 +12,41 @@ import ai.river.pilot.kit.Lookup
 import ai.river.pilot.kit.MovingRiverPilot
 import ai.river.pilot.kit.PairingClaim
 import ai.river.pilot.kit.PairingLink
+import ai.river.pilot.kit.PlanCredits
+import ai.river.pilot.kit.ProviderLimits
 import ai.river.pilot.kit.RelayRequest
 import ai.river.pilot.kit.RelayTiming
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.base64Url
 import android.app.Application
+import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import java.io.IOException
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
@@ -39,6 +62,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowLooper
 
 internal val fastRelayTiming =
@@ -102,6 +126,275 @@ class MultiComputerSettingsTest {
     fun tearDown() {
         runBlocking { for (model in models) model.close() }
         models.clear()
+    }
+
+    private val sampleTime = Instant.now()
+    private val sampleLimits =
+        listOf(
+            ProviderLimits(
+                "Hosted",
+                listOf(
+                    AccountLimitWindow(
+                        "5h",
+                        72,
+                        resetsAt = sampleTime.plusSeconds(9_000).toString(),
+                    ),
+                    AccountLimitWindow(
+                        "7d",
+                        38,
+                        resetsAt = sampleTime.plusSeconds(244_800).toString(),
+                    ),
+                ),
+            ),
+            ProviderLimits(
+                "ChatGPT",
+                listOf(
+                    AccountLimitWindow(
+                        "5h",
+                        86,
+                        resetsAt = sampleTime.plusSeconds(11_700).toString(),
+                    ),
+                    AccountLimitWindow(
+                        "7d",
+                        54,
+                        resetsAt = sampleTime.plusSeconds(429_300).toString(),
+                    ),
+                ),
+                PlanCredits(true, false, "42.50"),
+            ),
+        )
+
+    @Test
+    @Config(qualifiers = "en-rUS-w402dp-h874dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun usageOpensBothProvidersInAnotherWindowWithoutMovingSettings() {
+        val dark = mutableStateOf(false)
+        val computer =
+            SettingsComputer("studio", "Studio Mac", ConnectionState.Open, true, 0L, 7, true)
+        var calls = 0
+        compose.setContent {
+            RiverPilotTheme(dark = dark.value) {
+                PilotSheet(onDismiss = {}) {
+                    SettingsScaffold(false, {}, {}) { modifier ->
+                        Column(modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
+                            ComputersContent(
+                                hosts = listOf(computer),
+                                now = 0L,
+                                selected = computer.id,
+                                connectingId = null,
+                                busy = false,
+                                onSelect = {},
+                                onAddComputer = {},
+                                onConnect = {},
+                                onForget = {},
+                                onReconnect = {},
+                                limits = { _, host ->
+                                    AccountLimitsRow(host.name, true) {
+                                        calls++
+                                        sampleLimits
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val add = compose.onNodeWithTag("add-computer")
+        val original = add.getBoundsInRoot()
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val directory = File("build/reports/settings").apply { mkdirs() }
+        for (mode in listOf("light", "dark")) {
+            compose.runOnIdle { dark.value = mode == "dark" }
+            compose.onNodeWithContentDescription("Refresh").assertDoesNotExist()
+            compose.onNodeWithText("Usage").performClick()
+            compose
+                .onNode(
+                    isRoot() and
+                        !hasAnyDescendant(hasText("Settings")) and
+                        hasAnyDescendant(hasText("Usage")) and
+                        hasAnyDescendant(hasText("Studio Mac")) and
+                        hasAnyDescendant(hasText(sampleLimits.first().provider)) and
+                        hasAnyDescendant(hasText(sampleLimits.last().provider))
+                )
+                .assertExists()
+            assertEquals(original, add.getBoundsInRoot())
+            val amounts =
+                listOf("72% left", "38% left", "86% left", "54% left", "42.50").map {
+                    compose
+                        .onNodeWithText(it, useUnmergedTree = true)
+                        .assertIsDisplayed()
+                        .getBoundsInRoot()
+                }
+            assertEquals(1, amounts.map { it.right }.distinct().size)
+            val image = checkNotNull(automation.takeScreenshot())
+            directory.resolve("usage-$mode.png").outputStream().use {
+                image.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            image.recycle()
+            compose.onNodeWithText("Close").performClick()
+            compose.onNodeWithText("42.50").assertDoesNotExist()
+        }
+        compose.runOnIdle { assertEquals(2, calls) }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h667dp")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun usageScrollsAndKeepsSeparateTouchTargetsAtDoubleFontSize() {
+        var requests = 0
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalDensity provides Density(LocalDensity.current.density, fontScale = 2f)
+            ) {
+                RiverPilotTheme {
+                    AccountLimitsRow("Studio Mac", true) {
+                        requests++
+                        sampleLimits
+                    }
+                }
+            }
+        }
+        val limits = compose.onNodeWithText(app.getString(R.string.settings_account_limits))
+        val entry = limits.assertIsDisplayed().assertHasClickAction().getBoundsInRoot()
+        assertTrue(entry.bottom - entry.top >= 48.dp)
+        limits.performClick()
+        val refresh =
+            compose.onNodeWithContentDescription(app.getString(R.string.settings_limits_refresh))
+        val close = compose.onNodeWithText("Close")
+        val bounds =
+            listOf(close, refresh).map { action ->
+                val rect = action.assertIsDisplayed().assertHasClickAction().getBoundsInRoot()
+                assertTrue(
+                    "Target squeezed: $rect",
+                    rect.right - rect.left >= 48.dp && rect.bottom - rect.top >= 48.dp,
+                )
+                assertTrue("Target clipped: $rect", rect.left >= 0.dp && rect.right <= 320.dp)
+                rect
+            }
+        assertTrue(bounds[0].right <= bounds[1].left || bounds[0].bottom <= bounds[1].top)
+        compose.onNodeWithText("Studio Mac").assertIsDisplayed()
+        compose.onNodeWithText("42.50").performScrollTo().assertIsDisplayed()
+        refresh.assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(2, requests) }
+        close.assertIsDisplayed().performClick()
+        refresh.assertDoesNotExist()
+        compose.onNodeWithText(sampleLimits.first().provider).assertDoesNotExist()
+        limits.assertIsDisplayed()
+    }
+
+    @Test
+    fun usageLoadsOnlyOnOpeningAndClearsOnRefreshAndDisconnect() {
+        var requests = 0
+        val online = mutableStateOf(true)
+        val refresh = CompletableDeferred<List<ProviderLimits>?>()
+        compose.setContent {
+            AccountLimitsRow("Studio Mac", online.value) {
+                when (++requests) {
+                    1 ->
+                        listOf(
+                            ProviderLimits(
+                                "Hosted",
+                                listOf(
+                                    AccountLimitWindow(
+                                        "7d",
+                                        72,
+                                        "Pool 1",
+                                        Instant.now().plusSeconds(30).toString(),
+                                    )
+                                ),
+                            ),
+                            ProviderLimits(
+                                "ChatGPT",
+                                emptyList(),
+                                PlanCredits(true, false, "42.50"),
+                            ),
+                        )
+                    2 -> refresh.await()
+                    else -> listOf(ProviderLimits("Hosted", emptyList()))
+                }
+            }
+        }
+        compose.runOnIdle { assertEquals(0, requests) }
+        compose.onNodeWithText("Usage").performClick()
+        compose.onNodeWithText("Pool 1 · 7d").assertIsDisplayed()
+        compose.onNodeWithText("ChatGPT").assertIsDisplayed()
+        compose.onNodeWithText("42.50").assertIsDisplayed()
+        compose.onNodeWithText("72% left").assertIsDisplayed()
+        compose.onNodeWithText("Resets ", substring = true).assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(31_000)
+        compose.onNodeWithText("72% left").assertDoesNotExist()
+        compose.onNodeWithText("Resets ", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Refresh to update").assertIsDisplayed()
+        compose.onNodeWithText("42.50").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(1, requests) }
+        val refreshAction = compose.onNodeWithContentDescription("Refresh")
+        refreshAction.performClick()
+        refreshAction.assertDoesNotExist()
+        compose.onNodeWithContentDescription("Loading usage").assertIsDisplayed()
+        compose.onNodeWithText("72% left").assertDoesNotExist()
+        compose.onNodeWithText("42.50").assertDoesNotExist()
+        compose.runOnIdle { refresh.complete(null) }
+        compose.onNodeWithText("Usage unavailable").assertIsDisplayed()
+        refreshAction.performClick()
+        compose.onNodeWithText("No usage limits reported").assertIsDisplayed()
+        compose.runOnIdle { online.value = false }
+        compose.onNodeWithText("No usage limits reported").assertDoesNotExist()
+        compose.onNodeWithText("Account limits unavailable").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(3, requests) }
+    }
+
+    @Test
+    fun usageFollowsOnlyTheSelectedPairedComputer() {
+        val computers =
+            listOf("Alpha", "Beta", "Linked").map { name ->
+                SettingsComputer(
+                    name,
+                    name,
+                    ConnectionState.Open,
+                    true,
+                    0L,
+                    null,
+                    paired = name != "Linked",
+                )
+            }
+        val selected = mutableStateOf("Alpha")
+        val calls = mutableListOf<String>()
+        compose.setContent {
+            ComputersContent(
+                hosts = computers,
+                now = 0L,
+                selected = selected.value,
+                connectingId = null,
+                busy = false,
+                onSelect = { selected.value = it },
+                onAddComputer = {},
+                onConnect = {},
+                onForget = {},
+                onReconnect = null,
+                limits = { _, host ->
+                    AccountLimitsRow(host.name, true) {
+                        calls += host.id
+                        listOf(
+                            ProviderLimits(
+                                "Hosted",
+                                listOf(AccountLimitWindow("5h", if (host.id == "Alpha") 75 else 12)),
+                            )
+                        )
+                    }
+                },
+            )
+        }
+        compose.onNodeWithText("Usage").performClick()
+        compose.onNodeWithText("75% left").assertIsDisplayed()
+        compose.runOnIdle { selected.value = "Beta" }
+        compose.onNodeWithText("75% left").assertDoesNotExist()
+        compose.onNodeWithText("Usage").performClick()
+        compose.onNodeWithText("12% left").assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+        compose.onNodeWithText("Linked").performClick()
+        compose.onNodeWithText("Usage").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf("Alpha", "Beta"), calls) }
     }
 
     private fun track(model: AppModel): AppModel = model.also { models.add(it) }

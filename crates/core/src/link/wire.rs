@@ -341,6 +341,10 @@ pub const ATTACHMENT_PREVIEW: &str = "attachment_preview";
 /// safe for a hub to proxy phone `read_attachment_preview` calls to this peer.
 pub const PHONE_ATTACHMENT_PREVIEW: &str = "phone_attachment_preview";
 
+/// A personal peer serves `ReadAttachmentSlice` for files in its verified
+/// attachment store, never for paths in a thread workspace.
+pub const ATTACHMENT_SLICE: &str = "attachment_slice";
+
 /// A daemon capability: its `create` workflow accepts `firstMessage.attachments`
 /// and `firstMessage.advance: true`, sampling stop/kill epochs before creating
 /// the thread, queueing the initial message in the creation lock hold, and
@@ -618,7 +622,8 @@ pub const TEAM_SHARING_PEERS: &str = "team_sharing_peers";
 
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 12] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 13] = [
+    ATTACHMENT_SLICE,
     HOST_RUN,
     ROOT_WARP_MOVES,
     THREAD_HANDOFF,

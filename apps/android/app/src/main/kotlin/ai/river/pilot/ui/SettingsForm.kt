@@ -6,8 +6,10 @@ import ai.river.pilot.BuildConfig
 import ai.river.pilot.PaletteChoice
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.GitHubCliStatus
 import ai.river.pilot.kit.IrohPath
 import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.ProviderLimits
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.readingPercentRange
 import androidx.compose.foundation.ScrollState
@@ -17,18 +19,22 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -41,10 +47,9 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -54,7 +59,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -62,6 +70,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -76,7 +85,15 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 internal fun SettingsForm(
@@ -296,6 +313,7 @@ internal data class SettingsComputer(
     val path: IrohPath.Kind? = null,
     val canConnectDirectly: Boolean = false,
     val directError: String? = null,
+    val githubCheck: (suspend () -> GitHubCliStatus)? = null,
 )
 
 @Composable
@@ -325,6 +343,9 @@ private fun ComputersSection(model: AppModel, onAddComputer: () -> Unit) {
                 path = pairing?.iroh?.endpointId?.let { paths[it]?.kind },
                 canConnectDirectly = model.canConnectDirectly(host),
                 directError = model.directPairErrors[host.id],
+                githubCheck = if (pairing != null && host.hasCurrentSnapshot && statuses[host.id]?.state == ConnectionState.Open) {
+                    remember(model.store, host.id, host.syncGeneration) { model.store.githubCliCheck(host.id) }
+                } else null,
             )
         },
         now = System.currentTimeMillis(),
@@ -335,6 +356,17 @@ private fun ComputersSection(model: AppModel, onAddComputer: () -> Unit) {
         onAddComputer = onAddComputer,
         onConnect = { model.connectDirectly(it) },
         onForget = model::forget,
+        limits = { index, computer ->
+            val owner = entries[index]
+            if (owner.snapshot?.capabilities?.accountLimits == true) {
+                key(model.store, owner.id, owner.syncGeneration, owner.limitsRevision) {
+                    val direct = computer.directState == ConnectionState.Open || statuses.isEmpty()
+                    AccountLimitsRow(computer.name, computer.online && direct && owner.hasCurrentSnapshot) {
+                        model.store.accountLimits(owner.id)
+                    }
+                }
+            }
+        },
         onReconnect = if (!model.connects) null else {
             {
                 model.reconnect()
@@ -342,6 +374,177 @@ private fun ComputersSection(model: AppModel, onAddComputer: () -> Unit) {
             }
         },
     )
+}
+
+@Composable
+internal fun AccountLimitsRow(computer: String, available: Boolean, load: suspend () -> List<ProviderLimits>?) {
+    if (!available) {
+        Text(
+            stringResource(R.string.settings_limits_offline),
+            Modifier.padding(start = 34.dp, end = 16.dp, bottom = 8.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    var showing by remember { mutableStateOf(false) }
+    SettingsRow(Modifier.clickable(role = Role.Button) { showing = true }) {
+        Text(stringResource(R.string.settings_account_limits), Modifier.weight(1f).padding(start = 18.dp))
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (showing) AccountUsageSheet(computer, load, onDismiss = { showing = false })
+}
+
+@Composable
+private fun AccountUsageSheet(computer: String, load: suspend () -> List<ProviderLimits>?, onDismiss: () -> Unit) {
+    var refresh by remember { mutableIntStateOf(0) }
+    var providers by remember(refresh) { mutableStateOf<List<ProviderLimits>?>(null) }
+    LaunchedEffect(refresh) { providers = load().orEmpty() }
+    PilotSheet(onDismiss) {
+        val readings = providers
+        SheetHeader(stringResource(R.string.settings_account_limits), onDismiss) {
+            if (readings == null) {
+                val label = stringResource(R.string.settings_limits_loading)
+                CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
+            } else {
+                IconButton(onClick = { refresh++ }, modifier = Modifier.size(RiverPilotMetrics.touchTarget)) {
+                    Icon(Icons.Filled.Refresh, stringResource(R.string.settings_limits_refresh))
+                }
+            }
+        }
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = RiverPilotMetrics.pageMargin).padding(bottom = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(computer, style = MaterialTheme.typography.bodyMedium, color = RiverPilotPalette.muted, textAlign = TextAlign.Center)
+            if (readings != null && readings.isEmpty()) {
+                Text(stringResource(R.string.settings_limits_unavailable), color = RiverPilotPalette.muted)
+            }
+            readings?.forEach { reading ->
+                SheetGroup {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        ProviderUsage(reading)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GitHubCliRow(check: suspend () -> GitHubCliStatus) {
+    var expanded by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(true) }
+    var status by remember { mutableStateOf<GitHubCliStatus?>(null) }
+    LaunchedEffect(checking) {
+        if (!checking) return@LaunchedEffect
+        status = try {
+            withTimeoutOrNull(15_000) { check() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        checking = false
+    }
+    val result = status.takeUnless { checking }
+    val label = when (result?.state) {
+        "connected" -> result.login?.takeIf { it.isNotBlank() }?.let { "Connected as @$it" } ?: "Connected"
+        "notFound" -> "CLI not found"
+        "signedOut" -> "Signed out"
+        else -> if (checking) "Checking…" else "Status unavailable"
+    }
+    Column(Modifier.fillMaxWidth().padding(start = 34.dp, end = 16.dp)) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget)
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("GitHub", style = MaterialTheme.typography.bodyMedium)
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End)
+            Icon(if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                null, Modifier.size(18.dp))
+        }
+        if (expanded) {
+            val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+                .withLocale(LocalConfiguration.current.locales[0]).withZone(ZoneId.systemDefault())
+            fun localTime(at: String?) = at?.let { runCatching { format.format(Instant.parse(it)) }.getOrNull() }
+            val details = listOfNotNull(
+                when (result?.state) {
+                    "connected" -> null
+                    "notFound" -> "Install GitHub CLI (gh) on this computer and make sure River Pilot can find it on PATH."
+                    "signedOut" -> "Run gh auth login in a terminal on this computer, then check again."
+                    else -> if (checking) null else "Check this computer’s connection to GitHub and run gh auth status there."
+                },
+                result?.version?.let { "GitHub CLI: $it" },
+                result?.path?.let { "Path: $it" },
+                result?.let { "Last successful PR sync: ${localTime(it.lastSyncAt) ?: "Not recorded"}" },
+                localTime(result?.checkedAt)?.let { "Checked: $it" },
+            )
+            for (detail in details) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = { checking = true }, enabled = !checking, contentPadding = PaddingValues(0.dp)) {
+                Text("Check again")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProviderUsage(reading: ProviderLimits) {
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val style = MaterialTheme.typography.bodySmall
+    val formatter = remember { DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT).withZone(ZoneId.systemDefault()) }
+    Text(reading.provider, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+    if (reading.windows.isNullOrEmpty() && reading.credits == null) {
+        val label = if (reading.windows == null) R.string.settings_limits_unavailable else R.string.settings_limits_empty
+        Text(stringResource(label), style = style, color = secondary)
+    }
+    // A reset invalidates the reading. Only Refresh can establish the new balance.
+    var asOf by remember(reading) { mutableStateOf(Instant.now()) }
+    LaunchedEffect(reading) {
+        for (reset in reading.windows.orEmpty().mapNotNull { it.reset }.distinct().sorted()) {
+            if (reset <= asOf) continue
+            delay(Duration.between(Instant.now(), reset).toMillis())
+            asOf = maxOf(reset, Instant.now())
+        }
+    }
+    reading.windows.orEmpty().forEach { window ->
+        val expired = window.reset?.let { it <= asOf } == true
+        Column(Modifier.semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                val name = window.pool?.let { stringResource(R.string.settings_limits_pool_window, it, window.label) }
+                Text(name ?: window.label, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium)
+                val amount = if (expired) stringResource(R.string.settings_limits_expired)
+                    else stringResource(R.string.settings_limits_remaining, window.remainingPercent)
+                Text(amount, style = MaterialTheme.typography.labelLarge)
+            }
+            if (!expired) {
+                Box(Modifier.fillMaxWidth().height(4.dp).background(RiverPilotPalette.inset, CircleShape)) {
+                    Spacer(Modifier.fillMaxWidth(window.remainingPercent / 100f).height(4.dp).background(RiverPilotPalette.ink, CircleShape))
+                }
+                window.reset?.let {
+                    Text(stringResource(R.string.settings_limits_reset, formatter.format(it)), style = style, color = secondary)
+                }
+            }
+        }
+    }
+    reading.credits?.let { credits ->
+        val value = when {
+            credits.unlimited -> stringResource(R.string.settings_limits_unlimited)
+            credits.balance != null -> credits.balance.orEmpty()
+            credits.hasCredits -> stringResource(R.string.settings_limits_available)
+            else -> stringResource(R.string.settings_limits_none)
+        }
+        FlowRow(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(stringResource(R.string.settings_limits_credits), Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium)
+            Text(value, style = MaterialTheme.typography.labelLarge)
+        }
+    }
 }
 
 @Composable
@@ -357,6 +560,7 @@ internal fun ComputersContent(
     onForget: (String) -> Unit,
     onReconnect: (() -> Unit)?,
     initiallyForgetting: String? = null,
+    limits: @Composable (Int, SettingsComputer) -> Unit = { _, _ -> },
 ) {
     var forgettingId by rememberSaveable { mutableStateOf(initiallyForgetting) }
     val forgettingName = hosts.firstOrNull { it.id == forgettingId }?.name
@@ -407,6 +611,8 @@ internal fun ComputersContent(
                         }
                     }
                 }
+                if (selected == host.id && host.paired) limits(index, host)
+                host.githubCheck?.let { check -> key(host.id, check) { GitHubCliRow(check) } }
                 val connecting = connectingId == host.id
                 val offerDirect = host.canConnectDirectly || connecting
                 val directError = host.directError?.takeIf { !direct }
@@ -557,12 +763,12 @@ private fun AppearancePicker(current: Appearance, onSelect: (Appearance) -> Unit
         Text(current.label, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box {
             Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            PilotMenu(open, { open = false }) {
                 Appearance.entries.forEach { mode ->
-                    DropdownMenuItem(
-                        text = { Text(mode.label) },
+                    PilotMenuItem(
+                        null, mode.label,
                         modifier = Modifier.testTag("appearance-${mode.name}"),
-                        trailingIcon = { if (mode == current) Icon(Icons.Filled.Check, "Selected", Modifier.size(18.dp)) },
+                        selected = mode == current,
                         onClick = { open = false; onSelect(mode) },
                     )
                 }

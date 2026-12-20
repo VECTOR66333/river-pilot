@@ -2928,6 +2928,11 @@ impl Link {
                 }
                 let (fork_completion, peer_supports_flags, peer_supported_flags) = {
                     let caps = receiver.control.capabilities.lock();
+                    if crate::github_cli::health_frame(&line)
+                        && !caps.iter().any(|c| c == crate::github_cli::METHOD)
+                    {
+                        return None;
+                    }
                     (
                         caps.iter()
                             .any(|capability| capability == super::FORK_COMPLETION),

@@ -1,8 +1,11 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.DraftUploads
+import ai.river.pilot.R
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.AttachmentFileCategory
 import ai.river.pilot.kit.AttachmentFilePreview
+import ai.river.pilot.kit.HostImage
 import ai.river.pilot.kit.TabularPreview
 import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.extractLocalAttachmentPreview
@@ -74,6 +77,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -109,7 +113,7 @@ data class PictureSource(
 }
 
 /** The longest side a picture is decoded to; a larger one is sampled down as it is read. */
-private const val MAX_SIDE = 2048
+internal const val MAX_SIDE = 2048
 
 private data class CachedFilePreview(
     val preview: ShownFilePreview,
@@ -143,11 +147,9 @@ internal sealed interface ShownFilePreview {
 
 /** Decoded pictures by host and path, so a row scrolled back into view does not read its picture again. */
 private val pictures =
-    object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
-        override fun sizeOf(
-            key: String,
-            value: Bitmap,
-        ): Int = value.byteCount
+    object : LruCache<String, Picture.Ready>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Picture.Ready): Int =
+            value.bitmap.byteCount + (value.original?.bytes?.size ?: 0)
     }
 
 /** Bounded file previews by host and path (rendered PDF page 1, opening text lines, or byte count). */
@@ -184,8 +186,7 @@ internal fun primePickedAttachment(
     bytes: ByteArray,
 ) {
     if (attachment.isImage) {
-        val bitmap = decode(bytes) ?: return
-        pictures.put("$host\n\n${attachment.path}", bitmap)
+        decodePicture(bytes)?.let { pictures.put("$host\n\n${attachment.path}", it) }
         return
     }
     if (attachment.isVideo) {
@@ -315,7 +316,7 @@ private fun lookupPicture(
     host: String,
     cwd: String?,
     path: String,
-): Bitmap? = pictures.get("$host\n${cwd.orEmpty()}\n$path") ?: pictures.get("$host\n\n$path")
+): Picture.Ready? = pictures.get("$host\n${cwd.orEmpty()}\n$path") ?: pictures.get("$host\n\n$path")
 
 private fun lookupFilePreview(
     host: String,
@@ -323,11 +324,14 @@ private fun lookupFilePreview(
     path: String,
 ): CachedFilePreview? = filePreviews.get("$host\n${cwd.orEmpty()}\n$path") ?: filePreviews.get("$host\n\n$path")
 
-private fun decode(bytes: ByteArray): Bitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+internal fun pickedThumbnail(file: PickedFile): Bitmap? =
+    if (file.mediaType.startsWith("image/")) decode(file.bytes, maxSide = 256) else null
+
+private fun decode(bytes: ByteArray, bounds: BitmapFactory.Options = BitmapFactory.Options(), maxSide: Int = MAX_SIDE): Bitmap? {
+    bounds.inJustDecodeBounds = true
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     var sample = 1
-    while (bounds.outWidth / sample > MAX_SIDE || bounds.outHeight / sample > MAX_SIDE) sample *= 2
+    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) sample *= 2
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
 }
 
@@ -336,9 +340,20 @@ private sealed interface Picture {
 
     data object Failed : Picture
 
-    data class Ready(
-        val bitmap: Bitmap,
-    ) : Picture
+    class Ready(val bitmap: Bitmap, val original: HostImage? = null) : Picture
+}
+
+// Save the exact bytes that produced the displayed image, never a sampled bitmap or a later file.
+private fun decodePicture(bytes: ByteArray): Picture.Ready? {
+    val bounds = BitmapFactory.Options()
+    val bitmap = decode(bytes, bounds) ?: return null
+    val original = bounds.outMimeType?.takeIf { it.startsWith("image/") }?.let { HostImage(it, bytes) }
+    return Picture.Ready(bitmap, original)
+}
+
+private suspend fun PictureSource.readPicture(path: String, cacheKey: String): Picture.Ready? {
+    val image = store.readImage(host, path, cwd.orEmpty())
+    return withContext(Dispatchers.Default) { decodePicture(image.bytes) }?.also { pictures.put(cacheKey, it) }
 }
 
 /**
@@ -368,14 +383,12 @@ private fun HostPictureAt(
     maxHeight: Dp,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
-    val state by produceState<Picture>(lookupPicture(source.host, source.cwd, path)?.let(Picture::Ready) ?: Picture.Loading, attempt) {
+    val state by produceState<Picture>(lookupPicture(source.host, source.cwd, path) ?: Picture.Loading, attempt) {
         if (value is Picture.Ready) return@produceState
         value = Picture.Loading
         value =
             try {
-                val image = source.store.readImage(source.host, path, source.cwd.orEmpty())
-                val bitmap = withContext(Dispatchers.Default) { decode(image.bytes) }
-                if (bitmap == null) Picture.Failed else Picture.Ready(bitmap).also { pictures.put(cacheKey, bitmap) }
+                source.readPicture(path, cacheKey) ?: Picture.Failed
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -393,43 +406,15 @@ private fun HostPictureAt(
                 TextButton(onClick = { attempt += 1 }) { Text("Try again") }
             }
         is Picture.Ready -> {
-            WholePictureThumbnail(
-                bitmap = shown.bitmap,
-                label = label,
-                modifier = modifier.heightIn(max = maxHeight),
+            var whole by remember { mutableStateOf(false) }
+            PictureImage(
+                shown.bitmap, shown.original.takeUnless { whole }, label,
+                modifier.heightIn(max = maxHeight).clip(RoundedCornerShape(8.dp))
+                    .clickable(onClickLabel = "Show the whole picture", role = Role.Image) { whole = true }
+                    .testTag("picture"),
                 contentScale = ContentScale.Fit,
             )
-        }
-    }
-}
-
-@Composable
-private fun WholePictureThumbnail(
-    bitmap: Bitmap,
-    label: String,
-    modifier: Modifier = Modifier,
-    contentScale: ContentScale = ContentScale.Fit,
-) {
-    var whole by remember { mutableStateOf(false) }
-    val image = remember(bitmap) { bitmap.asImageBitmap() }
-    Image(
-        image,
-        contentDescription = label,
-        modifier =
-            modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClickLabel = "Show the whole picture", role = Role.Image) { whole = true }
-                .testTag("picture"),
-        contentScale = contentScale,
-    )
-    if (whole) {
-        Dialog(onDismissRequest = { whole = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Box(
-                Modifier.fillMaxSize().background(Color.Black).clickable(onClickLabel = "Close") { whole = false },
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(image, contentDescription = label, modifier = Modifier.fillMaxSize().testTag("picture-whole"), contentScale = ContentScale.Fit)
-            }
+            if (whole) PictureViewer(shown.bitmap, label, path, shown.original) { whole = false }
         }
     }
 }
@@ -438,16 +423,18 @@ private fun WholePictureThumbnail(
  * The files attached to a message or held in the composer:
  * - Sent messages (`onRemove == null`): wrapped right-aligned below the chat bubble, with pure
  *   `120.dp`-tall image previews and `128.dp × 120.dp` file preview cards.
- * - Composer (`onRemove != null`): horizontal `56.dp`-tall tiles (`56×56` picture tiles and
- *   `116×56` file preview cards) with a top-right remove button.
+ * - Drafts (`onRemove != null`): removable tiles in a horizontal row. Thread composers
+ *   have room for larger picture previews above the message field.
  */
 @Composable
-fun AttachmentsRow(
+internal fun AttachmentsRow(
     attachments: List<Attachment>,
     modifier: Modifier = Modifier,
+    insideComposer: Boolean = false,
+    pending: List<DraftUploads.Pending> = emptyList(),
     onRemove: ((Attachment) -> Unit)? = null,
 ) {
-    if (attachments.isEmpty()) return
+    if (attachments.isEmpty() && pending.isEmpty()) return
     val source = LocalMarkdownLinks.current.pictures
     if (onRemove != null) {
         Row(
@@ -457,9 +444,10 @@ fun AttachmentsRow(
         ) {
             for (attachment in attachments) {
                 key(attachment.path) {
-                    ComposerAttachmentTile(attachment, source, onRemove = { onRemove(attachment) })
+                    ComposerAttachmentTile(attachment, source, insideComposer) { onRemove(attachment) }
                 }
             }
+            for (item in pending) key(item) { PendingAttachmentTile(item) }
         }
         return
     }
@@ -483,38 +471,74 @@ fun AttachmentsRow(
 }
 
 @Composable
-private fun ComposerAttachmentTile(
+internal fun ComposerAttachmentTile(
     attachment: Attachment,
     source: PictureSource?,
+    insideComposer: Boolean,
     onRemove: () -> Unit,
 ) {
+    val largePicture = insideComposer && attachment.isImage
     Box {
         if (attachment.isImage && source != null && source.reads(attachment.path)) {
-            ComposerPictureTile(source, attachment)
+            ComposerPictureTile(source, attachment, largePicture)
         } else if (attachment.isVideo && source != null && source.reads(attachment.path)) {
             ComposerVideoTile(source, attachment)
         } else {
             AttachmentFileCard(attachment, source, compact = true)
         }
-        val removeLabel = "Remove ${attachment.name}"
-        Box(
-            Modifier
-                .align(Alignment.TopEnd)
-                .padding(3.dp)
-                .size(18.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.68f))
-                .clickable(onClickLabel = "Remove", role = Role.Button, onClick = onRemove)
-                .semantics { contentDescription = removeLabel }
-                .testTag("remove-attachment"),
-            contentAlignment = Alignment.Center,
-        ) {
-            Canvas(Modifier.size(8.dp)) {
-                val stroke = 1.6.dp.toPx()
-                drawLine(Color.White, Offset(0f, 0f), Offset(size.width, size.height), strokeWidth = stroke, cap = StrokeCap.Round)
-                drawLine(Color.White, Offset(size.width, 0f), Offset(0f, size.height), strokeWidth = stroke, cap = StrokeCap.Round)
-            }
+        RemoveAttachment(attachment.name, Modifier.align(Alignment.TopEnd), largePicture, onRemove)
+    }
+}
+
+@Composable
+private fun RemoveAttachment(name: String, modifier: Modifier, large: Boolean, onRemove: () -> Unit) {
+    val removeLabel = stringResource(R.string.attach_cancel, name)
+    Box(
+        modifier.padding(if (large) 5.dp else 3.dp).size(if (large) 22.dp else 18.dp)
+            .clip(CircleShape).background(if (large) Color.Black else Color.Black.copy(alpha = 0.68f))
+            .clickable(role = Role.Button, onClick = onRemove)
+            .semantics { contentDescription = removeLabel }.testTag("remove-attachment"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(if (large) 10.dp else 8.dp)) {
+            val stroke = 1.6.dp.toPx()
+            drawLine(Color.White, Offset(0f, 0f), Offset(size.width, size.height), strokeWidth = stroke, cap = StrokeCap.Round)
+            drawLine(Color.White, Offset(size.width, 0f), Offset(0f, size.height), strokeWidth = stroke, cap = StrokeCap.Round)
         }
+    }
+}
+
+@Composable
+private fun PendingAttachmentTile(item: DraftUploads.Pending) {
+    val retry = stringResource(R.string.attach_retry, item.name)
+    Box(
+        Modifier.size(84.dp).clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh).testTag("pending-attachment"),
+    ) {
+        val bitmap = item.thumbnail
+        if (bitmap != null) {
+            Image(bitmap.asImageBitmap(), item.name, Modifier.fillMaxSize().testTag("pending-image"), contentScale = ContentScale.Crop)
+        } else {
+            Text(item.name, Modifier.align(Alignment.Center).padding(6.dp), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+        }
+        if (item.problem != null) {
+            Text(
+                stringResource(R.string.inbox_retry),
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha = 0.85f))
+                    .clickable(role = Role.Button, onClick = item::retry).semantics { contentDescription = retry }
+                    .testTag("retry-attachment").padding(8.dp),
+                color = Color.White, style = MaterialTheme.typography.labelMedium,
+            )
+        } else {
+            val uploading = stringResource(R.string.conversation_attaching)
+            CircularProgressIndicator(
+                Modifier.align(Alignment.BottomStart).padding(4.dp).size(18.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape).padding(3.dp)
+                    .semantics { contentDescription = uploading },
+                color = Color.White, strokeWidth = 1.5.dp,
+            )
+        }
+        RemoveAttachment(item.name, Modifier.align(Alignment.TopEnd), true, item::remove)
     }
 }
 
@@ -531,85 +555,63 @@ private fun rememberHostPreviewReadiness(source: PictureSource?): Int {
 private fun FullPictureDialog(
     source: PictureSource,
     attachment: Attachment,
-    initial: Bitmap?,
-    onLoaded: ((Bitmap) -> Unit)? = null,
+    initial: Picture.Ready?,
+    onLoaded: (Picture.Ready) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val cacheKey = "${source.host}\n${source.cwd.orEmpty()}\n${attachment.path}"
-    var fullBitmap by remember { mutableStateOf(lookupPicture(source.host, source.cwd, attachment.path)) }
-    var failed by remember { mutableStateOf<String?>(null) }
-    androidx.compose.runtime.LaunchedEffect(cacheKey) {
-        val hit = fullBitmap
-        if (hit != null) {
-            onLoaded?.invoke(hit)
-            return@LaunchedEffect
-        }
-        failed = null
-        try {
-            val image = source.store.readImage(source.host, attachment.path, source.cwd.orEmpty())
-            val decoded = withContext(Dispatchers.Default) { decode(image.bytes) }
-            if (decoded != null) {
-                pictures.put(cacheKey, decoded)
-                fullBitmap = decoded
-                onLoaded?.invoke(decoded)
-            } else {
-                failed = "Unsupported image format."
-            }
+    var attempt by remember(cacheKey) { mutableIntStateOf(0) }
+    val full by produceState<Picture>(initial?.takeIf { it.original != null } ?: Picture.Loading, cacheKey, attempt) {
+        if (value == Picture.Failed) value = Picture.Loading
+        value = try {
+            val ready = (value as? Picture.Ready) ?: lookupPicture(source.host, source.cwd, attachment.path)
+                ?: source.readPicture(attachment.path, cacheKey)
+            ready?.also(onLoaded) ?: Picture.Failed
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (err: Exception) {
-            failed = err.message ?: "Could not load image."
+            source.store.error.value = err.message
+            Picture.Failed
         }
     }
-    val active = fullBitmap ?: initial
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-                .clickable(onClickLabel = "Close") { onDismiss() }
-                .testTag("picture-whole"),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (active != null) {
-                val image = remember(active) { active.asImageBitmap() }
-                Image(
-                    image,
-                    contentDescription = attachment.name,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit,
-                )
-            } else if (failed != null) {
-                Text(
-                    failed!!,
-                    Modifier.padding(24.dp),
-                    color = Color.White,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            } else {
-                CircularProgressIndicator(color = Color.White)
-            }
-        }
-    }
+    val active = (full as? Picture.Ready) ?: initial
+    val name = attachment.name.ifBlank { attachment.path.substringAfterLast('/') }
+    PictureViewer(
+        active?.bitmap, name, name, active?.original,
+        retry = if (full == Picture.Failed) ({ attempt++ }) else null,
+        onDismiss = onDismiss,
+    )
 }
 
 @Composable
 private fun rememberInlinePictureThumbnail(
     source: PictureSource,
     attachment: Attachment,
-    override: Bitmap?,
+    override: Picture.Ready?,
 ): Picture {
     val readiness = rememberHostPreviewReadiness(source)
     val cacheKey = "${source.host}\n${source.cwd.orEmpty()}\n${attachment.path}"
     val initial: Picture =
-        override?.let(Picture::Ready)
-            ?: lookupPicture(source.host, source.cwd, attachment.path)?.let(Picture::Ready)
+        override ?: lookupPicture(source.host, source.cwd, attachment.path)
             ?: (lookupFilePreview(source.host, source.cwd, attachment.path)?.preview as? ShownFilePreview.PageBitmap)?.bitmap?.let(Picture::Ready)
             ?: if (readiness < 2) Picture.Failed else Picture.Loading
     val state by produceState(initial, cacheKey, readiness, override) {
         if (override != null) {
-            value = Picture.Ready(override)
+            value = override
             return@produceState
+        }
+        // The host rasterizes attachment previews to PNG/JPEG. Only animation-capable
+        // formats need the original on display; keep the normal preview path as fallback.
+        if (readiness != 0 && source.reads(attachment.path) && supportsAnimation(attachment.mediaType) &&
+            (value as? Picture.Ready)?.original == null) {
+            val original = try {
+                source.readPicture(attachment.path, cacheKey)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                null
+            }
+            if (original != null) value = original
         }
         if (value is Picture.Ready) return@produceState
         if (readiness < 2 || !source.reads(attachment.path)) {
@@ -654,37 +656,25 @@ private fun rememberInlinePictureThumbnail(
 private fun ComposerPictureTile(
     source: PictureSource,
     attachment: Attachment,
+    large: Boolean,
 ) {
-    var fullOverride by remember(source.host, source.cwd, attachment.path) { mutableStateOf<Bitmap?>(null) }
+    var fullOverride by remember(source.host, source.cwd, attachment.path) { mutableStateOf<Picture.Ready?>(null) }
     val state = rememberInlinePictureThumbnail(source, attachment, fullOverride)
     var opened by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(8.dp)
-    val shownBitmap = (state as? Picture.Ready)?.bitmap
+    val shape = RoundedCornerShape(if (large) 16.dp else 8.dp)
+    val preview = Modifier.heightIn(max = if (large) 84.dp else 56.dp)
+        .aspectRatio(1f, matchHeightConstraintsFirst = true)
+        .clip(shape)
+        .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+        .clickable(onClickLabel = "Open ${attachment.name}", role = Role.Image) { opened = true }
     when (val shown = state) {
-        is Picture.Ready -> {
-            val img = remember(shown.bitmap) { shown.bitmap.asImageBitmap() }
-            Image(
-                img,
-                contentDescription = attachment.name,
-                modifier =
-                    Modifier
-                        .size(56.dp)
-                        .clip(shape)
-                        .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
-                        .clickable(onClickLabel = "Open ${attachment.name}", role = Role.Image) { opened = true }
-                        .testTag("picture"),
-                contentScale = ContentScale.Crop,
-            )
-        }
-        Picture.Loading ->
-            Box(
-                Modifier
-                    .size(56.dp)
-                    .clip(shape)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
-                    .clickable(onClickLabel = "Open ${attachment.name}", role = Role.Image) { opened = true },
-            )
+        is Picture.Ready -> PictureImage(
+            shown.bitmap, shown.original.takeUnless { opened },
+            contentDescription = attachment.name,
+            modifier = preview.testTag("picture"),
+            contentScale = ContentScale.Crop,
+        )
+        Picture.Loading -> Box(preview.background(MaterialTheme.colorScheme.surfaceContainerHigh))
         Picture.Failed ->
             AttachmentFileCard(
                 attachment = attachment,
@@ -697,7 +687,7 @@ private fun ComposerPictureTile(
         FullPictureDialog(
             source = source,
             attachment = attachment,
-            initial = shownBitmap,
+            initial = state as? Picture.Ready,
             onLoaded = { fullOverride = it },
             onDismiss = { opened = false },
         )
@@ -709,11 +699,10 @@ private fun SentPicturePreview(
     source: PictureSource,
     attachment: Attachment,
 ) {
-    var fullOverride by remember(source.host, source.cwd, attachment.path) { mutableStateOf<Bitmap?>(null) }
+    var fullOverride by remember(source.host, source.cwd, attachment.path) { mutableStateOf<Picture.Ready?>(null) }
     val state = rememberInlinePictureThumbnail(source, attachment, fullOverride)
     var opened by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(8.dp)
-    val shownBitmap = (state as? Picture.Ready)?.bitmap
     when (val shown = state) {
         Picture.Loading ->
             Box(
@@ -739,9 +728,8 @@ private fun SentPicturePreview(
                 } else {
                     1.33f
                 }
-            val img = remember(shown.bitmap) { shown.bitmap.asImageBitmap() }
-            Image(
-                img,
+            PictureImage(
+                shown.bitmap, shown.original.takeUnless { opened },
                 contentDescription = attachment.name.ifEmpty { attachment.path.substringAfterLast('/') },
                 modifier =
                     Modifier
@@ -760,7 +748,7 @@ private fun SentPicturePreview(
         FullPictureDialog(
             source = source,
             attachment = attachment,
-            initial = shownBitmap,
+            initial = state as? Picture.Ready,
             onLoaded = { fullOverride = it },
             onDismiss = { opened = false },
         )
@@ -1063,7 +1051,6 @@ internal fun AttachmentFileCard(
     source: PictureSource?,
     compact: Boolean,
     modifier: Modifier = Modifier,
-    onImageLoaded: ((Bitmap) -> Unit)? = null,
 ) {
     val readiness = rememberHostPreviewReadiness(source)
     val cacheKey = if (source != null) "${source.host}\n${source.cwd.orEmpty()}\n${attachment.path}" else attachment.path
@@ -1111,11 +1098,11 @@ internal fun AttachmentFileCard(
     val canOpen = source != null && source.reads(attachment.path) && attachment.path.isNotEmpty()
     AttachmentFileTile(attachment, preview, compact, modifier, onOpen = if (canOpen) ({ opened = true }) else null)
     if (opened && source != null) {
-        AttachmentFilePreviewSheet(
+        if (attachment.isImage) FullPictureDialog(source, attachment, null, onLoaded = {}, onDismiss = { opened = false })
+        else AttachmentFilePreviewSheet(
             attachment = attachment,
             source = source,
             initial = preview,
-            onImageLoaded = onImageLoaded,
             onLoaded = { loaded = it },
             onDismiss = { opened = false },
         )
@@ -1206,7 +1193,6 @@ private fun AttachmentFilePreviewSheet(
     attachment: Attachment,
     source: PictureSource,
     initial: ShownFilePreview?,
-    onImageLoaded: ((Bitmap) -> Unit)? = null,
     onLoaded: (ShownFilePreview) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1216,35 +1202,6 @@ private fun AttachmentFilePreviewSheet(
     var failed by remember { mutableStateOf<String?>(null) }
 
     androidx.compose.runtime.LaunchedEffect(cacheKey) {
-        if (attachment.isImage) {
-            val hit = lookupPicture(source.host, source.cwd, attachment.path)
-            if (hit != null) {
-                active = ShownFilePreview.PageBitmap(hit, null)
-                loading = false
-                onImageLoaded?.invoke(hit)
-                return@LaunchedEffect
-            }
-            loading = true
-            failed = null
-            try {
-                val image = source.store.readImage(source.host, attachment.path, source.cwd.orEmpty())
-                val bitmap = withContext(Dispatchers.Default) { decode(image.bytes) }
-                if (bitmap != null) {
-                    pictures.put(cacheKey, bitmap)
-                    active = ShownFilePreview.PageBitmap(bitmap, image.bytes.size.toLong())
-                    onImageLoaded?.invoke(bitmap)
-                } else {
-                    failed = "Unsupported image format."
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (err: Exception) {
-                failed = err.message ?: "Could not load image."
-            } finally {
-                loading = false
-            }
-            return@LaunchedEffect
-        }
         val existing = lookupFilePreview(source.host, source.cwd, attachment.path)
         if (existing != null && active == null) {
             active = existing.preview

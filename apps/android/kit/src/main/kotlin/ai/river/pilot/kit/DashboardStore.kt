@@ -62,10 +62,23 @@ class DashboardStore {
         attempts.value = attempts.value.filterValues { it.row.hostId != hostId && it.row.threadKey.host != hostId }
     }
 
+    private fun current(computer: HostState?): Boolean = computer != null && computer.hasCurrentSnapshot &&
+        computer.id !in errorsFlow.value && generations.value[computer.id] == computer.syncGeneration
+
     fun snapshot(
         host: HostState,
         store: ThreadStore,
-    ): MobileDashboard? = snapshotsFlow.value[host.id]?.visible(store, host.id)
+    ): MobileDashboard? {
+        val board = snapshotsFlow.value[host.id]?.visible(store, host.id) ?: return null
+
+        // A linked copy can outlive either computer's dashboard. Derive freshness at read time
+        // so an owner recovery also restores replicas whose contents haven't changed.
+        val sourceCurrent = current(host)
+        return board.copy(prs = board.prs.map { pr ->
+            if (sourceCurrent && (pr.threadHost == null || current(store.host(pr.threadHost)))) pr
+            else pr.copy(checkUnavailable = true)
+        })
+    }
 
     /**
      * The newest copy of each open PR across hosts, unless a host saw it
@@ -77,7 +90,22 @@ class DashboardStore {
         for (host in store.hosts.value.sortedBy { it.id }) {
             for (pr in snapshot(host, store)?.prs.orEmpty()) {
                 val previous = byUrl[pr.url]
-                if (previous != null && (previous.pr.lastCheckedAt ?: "") >= (pr.lastCheckedAt ?: "")) continue
+                if (previous != null) {
+                    val order = previous.pr.lastCheckedAt.orEmpty().compareTo(pr.lastCheckedAt.orEmpty())
+                    if (order > 0) continue
+                    if (order == 0) {
+                        // A cached replica's local refresh failure is not a GitHub error.
+                        val live = current(host)
+                        if (live != current(store.host(previous.hostId))) {
+                            if (!live) continue
+                        } else {
+                            // A failed GitHub poll retains the last success time. A tied clean
+                            // copy cannot clear that failure or a conflict an older host omits.
+                            val addsBlocker = previous.pr.statusProblem == null && pr.statusProblem != null
+                            if (!addsBlocker) continue
+                        }
+                    }
+                }
                 byUrl[pr.url] = HostedPR(host.id, pr)
             }
         }
@@ -266,6 +294,7 @@ class DashboardStore {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            if (store.host(host.id)?.syncGeneration != host.syncGeneration) return
             generations.value = generations.value - host.id
             errorsFlow.value = errorsFlow.value + (host.id to (failure.message ?: failure.toString()))
         } finally {

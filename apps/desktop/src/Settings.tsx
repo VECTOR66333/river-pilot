@@ -1211,7 +1211,7 @@ export function Settings({
             )}
             {shown('hosts') && (
               <SettingsPage {...page('hosts')} reveal={reveal}>
-                <SettingsGroup data-search-also="connections">
+                <SettingsGroup data-search-also="connections GitHub CLI gh">
                   <HostsSettings
                     fail={fail}
                     sharedDaemon={config.sharedDaemon?.enabled}

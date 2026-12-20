@@ -67,6 +67,144 @@ async fn signed_out_account_lists_configured_account_without_network_calls() {
 }
 
 #[tokio::test]
+async fn phone_limits_read_only_the_hosted_session_and_project_validated_windows() -> Result<()> {
+    use crate::provider_limits::phone::read;
+
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let presets = std::slice::from_ref(&stand.preset);
+    let hits = stand.service.lock().hits.len();
+    let unavailable = json!({"providers": []});
+    let mut other = stand.preset.clone();
+    other.first_run = false;
+    assert_eq!(read(&core, &[other]).await, unavailable);
+    let mut private = stand.preset.clone();
+    private.limits.as_mut().unwrap().phone = false;
+    assert_eq!(read(&core, &[private]).await, unavailable);
+    let mut mismatched = stand.preset.clone();
+    mismatched.sign_in = "other".into();
+    assert_eq!(read(&core, &[mismatched]).await, unavailable);
+    assert_eq!(stand.service.lock().hits.len(), hits);
+
+    let window = json!({"id":"day", "label":"private@example.test", "window_seconds":18000, "used_percent":28, "remaining_percent":72,
+        "resets_at":"2026-12-04T03:00:00+02:00", "balance":"$11"});
+    let mut answer = json!({"windows":[window], "primary_pool_key":"pro", "pools":[
+        {"pool_key":"pro", "label":"Pro", "models":["private-model"], "windows":[window]},
+        {"pool_key":"other", "label":"Other", "windows":[
+            {"id":"seven_day", "label":"Weekly", "used_percent":100, "remaining_percent":0}]}]});
+    stand.service.lock().limits = Some(answer.clone());
+    let projected = read(&core, presets).await;
+    assert_eq!(
+        projected,
+        json!({"providers":[{"provider":stand.preset.name, "windows":[
+        {"label":"5h", "pool":"Pool 1", "remainingPercent":72, "resetsAt":"2026-12-04T01:00:00Z"},
+        {"label":"7d", "pool":"Pool 2", "remainingPercent":0}]}]})
+    );
+    answer["pools"][0]["label"] = json!("$11");
+    stand.service.lock().limits = Some(answer);
+    assert_eq!(
+        read(&core, presets).await,
+        json!({"providers":[{"provider":stand.preset.name, "windows":[
+        {"label":"5h", "remainingPercent":72, "resetsAt":"2026-12-04T01:00:00Z"},
+        {"label":"7d", "pool":"Pool 1", "remainingPercent":0}]}]})
+    );
+    stand.service.lock().limits = Some(json!({"windows":[]}));
+    assert_eq!(
+        read(&core, presets).await,
+        json!({"providers":[{"provider":stand.preset.name, "windows":[]}]})
+    );
+    stand.service.lock().limits = Some(json!({"windows":[{}]}));
+    assert_eq!(
+        read(&core, presets).await,
+        json!({"providers":[{"provider":stand.preset.name, "windows":null}]})
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let subscription =
+        core.state
+            .phone_feed
+            .subscribe(&core.state.store.lock(), tx, "local".into())?;
+    subscription.watch(true);
+    core.state
+        .sign_ins
+        .get(&stand.preset.sign_in)?
+        .sign_out()
+        .await?;
+    let frame: Value = serde_json::from_str(&rx.try_recv()?)?;
+    assert_eq!(
+        frame,
+        json!({"type":"event", "host":"local", "event":"river-pilot-limits-changed", "payload":{}})
+    );
+    assert_eq!(
+        crate::remote_control::answer(&core, "account_limits", json!({})).await?,
+        unavailable
+    );
+    Ok(())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn phone_limits_show_both_providers_without_account_or_redemption_details() -> Result<()> {
+    use crate::provider_limits::phone::read;
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let core = core_with_preset(&stand, root.path(), true).await;
+    stand.service.lock().limits = Some(json!({"windows":[]}));
+    let presets = std::slice::from_ref(&stand.preset);
+    let session = &core.state.chatgpt;
+    session.replace_test_account("private-account", "private-token");
+    let (generation, account) = session.preview_session().unwrap();
+    let auth = session.clone().pinned_auth(generation, account.clone());
+    let url = reqwest::Url::parse("https://chatgpt.com/backend-api/codex/responses")?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-codex-primary-used-percent", "14".parse()?);
+    headers.insert("x-codex-primary-window-minutes", "300".parse()?);
+    headers.insert("x-codex-credits-has-credits", "true".parse()?);
+    headers.insert("x-codex-credits-unlimited", "false".parse()?);
+    headers.insert("x-codex-credits-balance", "42.50".parse()?);
+    // A live observation arriving during the hosted read is fresh, but the
+    // next refresh without a response must not reuse it.
+    let (reply, ()) = tokio::join!(biased; read(&core, presets), async {
+        auth.observe_response(&url, &headers);
+    });
+    assert_eq!(
+        reply,
+        json!({"providers":[
+            {"provider":stand.preset.name, "windows":[]},
+            {"provider":"ChatGPT", "windows":[{"label":"5h", "remainingPercent":86}],
+             "credits":{"hasCredits":true,"unlimited":false,"balance":"42.50"}}
+        ]})
+    );
+    assert_eq!(
+        read(&core, presets).await["providers"][1],
+        json!({"provider":"ChatGPT", "windows":null, "credits":null})
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let subscription =
+        core.state
+            .phone_feed
+            .subscribe(&core.state.store.lock(), tx, "local".into())?;
+    subscription.watch(true);
+    session.invalidate_after_reset(generation, &account).await?;
+    let changed =
+        json!({"type":"event","host":"local","event":"river-pilot-limits-changed","payload":{}});
+    assert_eq!(serde_json::from_str::<Value>(&rx.try_recv()?)?, changed);
+    assert_eq!(
+        read(&core, presets).await["providers"][1]["windows"],
+        Value::Null
+    );
+    session.replace_test_account("replacement", "another-token");
+    assert_eq!(serde_json::from_str::<Value>(&rx.try_recv()?)?, changed);
+    auth.observe_response(&url, &headers);
+    assert_eq!(
+        read(&core, &[]).await,
+        json!({"providers":[{"provider":"ChatGPT", "windows":null,"credits":null}]})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn reads_percentage_windows_normalizes_timestamps_and_refreshes_expired_token() {
     let root = tempfile::tempdir().unwrap();
     let stand = stand().await;

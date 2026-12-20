@@ -106,6 +106,16 @@ private fun LazyListScope.dashboardAvailability(
     }
 }
 
+/** A refresh can fail or recover without changing any cached PR fields. */
+@Composable
+internal fun AppModel.dashboardRows(): List<HostedPR> {
+    val hosts by store.hosts.collectAsStateWithLifecycle()
+    val snapshots by dashboard.snapshots.collectAsStateWithLifecycle()
+    val generations by dashboard.currentGenerations.collectAsStateWithLifecycle()
+    val errors by dashboard.errors.collectAsStateWithLifecycle()
+    return remember(hosts, snapshots, generations, errors) { dashboard.pullRequests(store) }
+}
+
 @Composable
 fun PullRequestsScreen(model: AppModel, bottomClearance: Dp, onHeaderScrolled: (Boolean) -> Unit) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
@@ -114,7 +124,8 @@ fun PullRequestsScreen(model: AppModel, bottomClearance: Dp, onHeaderScrolled: (
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val loaded = hosts.isNotEmpty() && hosts.all { it.id in boards && it.id !in errors }
 
-    val groups = remember(hosts, boards) { model.dashboard.pullRequests(model.store).groupBy { it.pr.stage } }
+    val rows = model.dashboardRows()
+    val groups = remember(rows) { rows.groupBy { it.pr.stage } }
     val scope = rememberCoroutineScope()
     PullRequestsContent(
         groups, dashboardActions(model), bottomClearance, onHeaderScrolled, loaded,
@@ -213,7 +224,7 @@ fun SearchScreen(
         }
 
     val locale = LocalConfiguration.current.locales[0]
-    val prs = remember(hosts, boards) { model.dashboard.pullRequests(model.store) }
+    val prs = model.dashboardRows()
     val history = remember(hosts, boards) {
         HostedHistory.merged(hosts.flatMap { host ->
             model.dashboard.snapshot(host, model.store)?.history.orEmpty().map { HostedHistory(host.id, it) }
@@ -291,15 +302,7 @@ internal fun SearchContent(
     val dismissOnScroll = rememberDismissKeyboardOnScroll()
     Refreshable(onRefresh) {
         LazyColumn(Modifier.fillMaxSize().nestedScroll(dismissOnScroll), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
-            item {
-                val count = results?.count
-                LibraryHeading(
-                    if (querying && count != null) pluralStringResource(R.plurals.search_results, count, count)
-                    else stringResource(R.string.tab_search),
-                    Modifier.testTag(if (querying) "search-results" else "search-recent"),
-                )
-            }
-            item {
+            item(key = "search-field") {
                 RiverPilotTextField(
                     value = query, onValueChange = { query = it },
                     placeholder = stringResource(if (hosts.none { it.snapshot?.capabilities?.documents == true }) R.string.search_detail else R.string.search_scope),
@@ -309,6 +312,12 @@ internal fun SearchContent(
                         { IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.search_clear), modifier = Modifier.size(18.dp)) } }
                     },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                )
+            }
+            if (querying && results != null) item(key = "search-results") {
+                LibraryHeading(
+                    pluralStringResource(R.plurals.search_results, results.count, results.count),
+                    Modifier.testTag("search-results"),
                 )
             }
             availability()

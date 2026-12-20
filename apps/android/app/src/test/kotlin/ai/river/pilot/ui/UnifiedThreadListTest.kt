@@ -443,7 +443,7 @@ class UnifiedThreadListTest {
                 .fetchSemanticsNode()
                 .config[SemanticsProperties.StateDescription]
         assertEquals("Offline", state("thread-t-vm"))
-        assertEquals("Working", state("thread-t-mac"))
+        assertEquals("Working, Thinking", state("thread-t-mac"))
         compose
             .onNodeWithContentDescription("1 Working", useUnmergedTree = true)
             .assertIsDisplayed()
@@ -1156,7 +1156,10 @@ class UnifiedThreadListTest {
         compose.waitForIdle()
         compose.onNodeWithText("Studio Mac (+ Build VM)").assertIsDisplayed()
         compose.onNodeWithText("2 running").assertIsDisplayed()
-        compose.onNodeWithText("Build VM").assertIsDisplayed()
+        compose
+            .onNodeWithTag("stop-all-host-$vmId")
+            .assertIsDisplayed()
+            .assertTextContains("Build VM")
         compose.onNodeWithText("1 running").assertIsDisplayed()
         compose.onNodeWithText("Build VM (+", substring = true).assertDoesNotExist()
         compose.onNodeWithText("Build VM and linked", substring = true).assertDoesNotExist()

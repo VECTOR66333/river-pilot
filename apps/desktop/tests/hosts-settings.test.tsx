@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
 import { hostsSnapshot, setHostsForTest } from '../src/hosts';
 import { HostsSettings } from '../src/HostsSettings';
+import { DaemonCapabilities } from '../src/hooks';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
@@ -52,6 +53,62 @@ const selects = () =>
     select.getAttribute('aria-label'),
     select.value,
   ]);
+
+it('checks GitHub separately for local and supported personal computers, not older or shared peers', async () => {
+  const capabilities = ['github_cli_status'];
+  const linked = { state: 'connected' as const, inbound: true, daemon: { capabilities } };
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio' },
+    hosts: [
+      { ...linked, id: 'vm', name: 'VM' },
+      { ...linked, id: 'shared', name: 'shared', shared: true },
+      { ...linked, id: 'old', name: 'old', daemon: { capabilities: [] } },
+    ],
+  });
+  let finish!: (result: unknown) => void;
+  const pending = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const checks: unknown[] = [];
+  vi.mocked(backend).mockImplementation(async (method, params) => {
+    if (method !== 'github_cli_status') return { hosts: [] };
+    checks.push(params);
+    if ('host' in params) return { state: 'signedOut' };
+    if (checks.length === 1) return { state: 'notFound' };
+    return pending;
+  });
+  await act(async () =>
+    root.render(
+      <DaemonCapabilities.Provider value={capabilities}>
+        <HostsSettings fail={fail} setAccess={vi.fn()} />
+      </DaemonCapabilities.Provider>,
+    ),
+  );
+  expect(checks).toEqual([{}, { host: 'vm' }]);
+  const [local, remote] = container.querySelectorAll('.github-status');
+  expect(local.textContent).toContain('PATH');
+  expect(remote.textContent).toContain('gh auth login');
+  const button = local.querySelector('button')!;
+  await act(async () => button.click());
+  expect(checks.at(-1)).toEqual({});
+  expect(button.disabled).toBe(true);
+  expect(local.textContent).not.toContain('PATH');
+  await act(async () =>
+    finish({
+      state: 'connected',
+      login: 'octo-cat',
+      version: '2.88.1',
+      path: '/opt/homebrew/bin/gh',
+      checkedAt: '2026-12-20T08:30:00Z',
+      lastSyncAt: '2026-12-19T08:30:00Z',
+    }),
+  );
+  expect(local.textContent).toContain('Connected as octo-cat');
+  expect(local.textContent).toContain('/opt/homebrew/bin/gh');
+  expect(local.textContent).not.toContain('Not recorded');
+  expect(button.disabled).toBe(false);
+  expect(remote.textContent).toContain('Not signed in');
+});
 
 it('sets whether each linked host may run commands here, by its id', async () => {
   const setAccess = vi.fn();

@@ -25,7 +25,17 @@ import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.WarpSection
 import ai.river.pilot.kit.placementActions
 import ai.river.pilot.kit.placementConfirmation
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.State
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.layout
+import kotlin.math.roundToInt
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -35,11 +45,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.AnchoredDraggableState
-import androidx.compose.foundation.gestures.DraggableAnchors
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.anchoredDraggable
-import androidx.compose.foundation.gestures.animateTo
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,25 +56,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,9 +77,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,7 +86,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -99,10 +95,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -110,25 +108,21 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.time.Instant
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -363,9 +357,8 @@ fun ThreadListScreen(
     }
     val moves by model.store.placementUndo.moves.collectAsStateWithLifecycle()
     val busy = remember(moves) { moves.filter { it.pending || it.undoing }.mapTo(HashSet()) { it.key } }
-    val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
-    val errors by model.dashboard.errors.collectAsStateWithLifecycle()
-    val pullRequests = remember(hosts, boards, errors) { openThreadPRs(model.dashboard.pullRequests(model.store), errors.keys) }
+    val dashboardRows = model.dashboardRows()
+    val pullRequests = remember(dashboardRows) { openThreadPRs(dashboardRows) }
     if (placement == Placement.Retired) {
         RetiredThreads(model, computers, bottomClearance, onShowActive, rows, busy, pullRequests)
         return
@@ -493,16 +486,28 @@ internal fun ThreadListContent(
         else host?.let { ThreadTriage.sections(hosts, it.id, placement, pairedHostNames = pairedNames, liveHosts = computers.liveHosts) }.orEmpty()
     }
     val showHost = remember(sections) { sections.asSequence().flatMap { it.rows.asSequence() }.map { it.hostId }.toSet().size > 1 }
-    val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
-    var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
-    val folds = remember(sections, foldIdle, expandedVersion) {
+    var expanded by remember(selected, placement) { mutableStateOf(emptySet<String>()) }
+    val moving = key(selected, placement) { rememberReveals { it !in collapsed } }
+    val quietMoving = key(selected, placement, foldIdle) { rememberReveals { it in expanded } }
+    // Only the animating group needs a single clip. Measure at most one screen of its rows.
+    val windowHeight = LocalWindowInfo.current.containerSize.height
+    val visibleRows = with(LocalDensity.current) { windowHeight / threadRowHeight.roundToPx() + 2 }
+    val folds = remember(sections, foldIdle) {
         val now = Instant.now()
-        sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, foldIdle = foldIdle) }
+        sections.associate { it.id to ThreadTriage.fold(it.rows, false, now, foldIdle = foldIdle) }
+    }
+    // LazyColumn may remeasure before this composable runs again. Use one snapshot for
+    // the expanded rows and their clip so a closing list never gets a frame without its clip.
+    val quietReveals = quietMoving.toMap()
+    val unfolded = expanded + quietReveals.keys
+    val fullMembers = remember(sections, folds, unfolded) {
+        val now = Instant.now()
+        sections.filter { it.id in unfolded && folds.getValue(it.id).quiet > 0 }
+            .associate { it.id to ThreadTriage.fold(it.rows, true, now, foldIdle = false).members }
     }
     val owners = remember(hosts) { hosts.associateBy { it.id } }
     val liveHosts = computers.liveHosts
     val fullRowIds = remember(hosts) { hosts.associate { h -> h.id to h.snapshot?.threads.orEmpty().mapTo(HashSet()) { it.id } } }
-    val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
     val emptyState = remember(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId) {
         resolveThreadListEmptyState(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId)
     }
@@ -551,10 +556,14 @@ internal fun ThreadListContent(
                 for (section in sections) {
                     val fold = folds.getValue(section.id)
                     if (fold.members.isEmpty()) continue
+                    val members = fullMembers[section.id] ?: fold.members
+                    val hiddenCount = section.rows.size - fold.members.size
+                    val showAll = section.id in expanded
                     val project = section.warpId != null
                     val closed = project && section.id in collapsed
+                    val reveal = moving[section.id]?.asState()
                     item(key = "space/${section.id}") { Spacer(Modifier.height(12.dp)) }
-                    if (project) item(key = section.id) {
+                    val header: @Composable () -> Unit = {
                         val editor = owners[section.hostId]
                         val available = editor != null && editor.hasCurrentSnapshot && isHostConnected(editor, connection, hostConnections, pairingStatuses)
                         val capabilities = editor?.snapshot?.capabilities
@@ -564,22 +573,23 @@ internal fun ThreadListContent(
                             placement == Placement.Active &&
                                 ownsWarp &&
                                 capabilities?.newThreads == true
-                        SectionSurface(section.color, first = true, last = closed, dividerStart = rowTextInset) {
-                            ProjectHeader(
-                                section, liveHosts = liveHosts, collapsed = closed, onToggle = { onToggle(section.id) },
-                                needs = if (!closed) 0 else ThreadTriage.branchNeeds(section.rows, rows.selected()) { row ->
-                                    owners[row.hostId]?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0
-                                },
-                                canArrange = available && capabilities?.warpEdits == true,
-                                onStart = if (canStart) ({ onStart(section.hostId, section.warpId) }) else null,
-                                onRename = if (ownsWarp) ({ onArrange(section.hostId, section.warpId) }) else null,
-                                initialMenu = initialWarpMenu == section.warpId,
-                                arrange = { onArrange(section.hostId, null) },
-                            )
-                        }
+                        ProjectHeader(
+                            section, liveHosts = liveHosts, collapsed = closed,
+                            onToggle = {
+                                moving.getOrPut(section.id) { Animatable(if (closed) 0f else 1f) }
+                                onToggle(section.id)
+                            },
+                            needs = if (!closed) 0 else ThreadTriage.branchNeeds(section.rows, rows.selected()) { row ->
+                                owners[row.hostId]?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0
+                            },
+                            canArrange = available && capabilities?.warpEdits == true,
+                            onStart = if (canStart) ({ onStart(section.hostId, section.warpId) }) else null,
+                            onRename = if (ownsWarp) ({ onArrange(section.hostId, section.warpId) }) else null,
+                            initialMenu = initialWarpMenu == section.warpId,
+                            arrange = { onArrange(section.hostId, null) },
+                        )
                     }
-                    if (closed) continue
-                    itemsIndexed(fold.members, key = { _, member -> "${section.id}/${member.row.id}" }) { index, member ->
+                    val memberContent: @Composable (ThreadTriage.Member) -> Unit = { member ->
                         val row = member.row
                         val owner = owners[row.hostId]
                         val online = row.hostId in liveHosts
@@ -591,54 +601,73 @@ internal fun ThreadListContent(
                         val reversible = capabilities?.placementUndo == true
                         val canEditPlacement = online && hasFullRow && row.key !in busy && owner?.hasCurrentSnapshot == true &&
                             (reversible || capabilities?.placementEdits == true)
-                        SectionSurface(
-                            section.color, first = !project && index == 0,
-                            last = index == fold.members.lastIndex && fold.quiet == 0,
-                            dividerStart = rowTextInset + threadIndent(member.depth),
-                        ) {
-                            ThreadRowView(
-                                row = row,
-                                isSelected = rows.selected() == row.key,
-                                initialMenu = initialRowMenu == row.key,
-                                placement = placement,
-                                silentSince = computers.silentSince[row.hostId],
-                                connectionLabel = when {
-                                    owner?.hubCopy == true -> stringResource(R.string.connection_hub_copy)
-                                    online -> null
-                                    owner == null && row.hostId !in pairedNames -> stringResource(R.string.conversation_host_not_paired_title)
-                                    owner?.error != null -> stringResource(R.string.sync_banner_error)
-                                    owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses) -> stringResource(R.string.connection_syncing)
-                                    effectiveHostConnection(row.hostId, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting &&
-                                        !isBackgroundRetrying(row.hostId, hostConnections, pairingStatuses) -> stringResource(R.string.connection_connecting)
-                                    else -> stringResource(R.string.connection_offline)
-                                },
-                                pullRequests = pullRequests[row.key].orEmpty(),
-                                waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
-                                waitingOn = owner?.snapshot?.waitingOn?.get(row.thread.id),
-                                syncing = owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses),
-                                compact = project && fold.members.size > 4,
-                                onPeek = { rows.peek(row.key) },
-                                onNotifications = if (row.hostId in pairedNames) ({ rows.notifications(row.key) }) else null,
-                                onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ rows.rename(row.key) }) else null,
-                                depth = member.depth,
-                                showHost = showHost,
-                                online = online,
-                                canEditPlacement = canEditPlacement,
-                                pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
-                                onOpen = { rows.open(row.key) },
-                                onAction = { onAction(row.hostId, it) },
-                                onSetPlacement = { onSetPlacement(row, it, reversible) },
-                            )
+                        ThreadRowView(
+                            row = row,
+                            isSelected = rows.selected() == row.key,
+                            initialMenu = initialRowMenu == row.key,
+                            placement = placement,
+                            silentSince = computers.silentSince[row.hostId],
+                            connectionLabel = when {
+                                owner?.hubCopy == true -> stringResource(R.string.connection_hub_copy)
+                                online -> null
+                                owner == null && row.hostId !in pairedNames -> stringResource(R.string.conversation_host_not_paired_title)
+                                owner?.error != null -> stringResource(R.string.sync_banner_error)
+                                owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses) -> stringResource(R.string.connection_syncing)
+                                effectiveHostConnection(row.hostId, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting &&
+                                    !isBackgroundRetrying(row.hostId, hostConnections, pairingStatuses) -> stringResource(R.string.connection_connecting)
+                                else -> stringResource(R.string.connection_offline)
+                            },
+                            pullRequests = pullRequests[row.key].orEmpty(),
+                            waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
+                            waitingOn = owner?.snapshot?.waitingOn?.get(row.thread.id),
+                            syncing = owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses),
+                            onPeek = { rows.peek(row.key) },
+                            onNotifications = if (row.hostId in pairedNames) ({ rows.notifications(row.key) }) else null,
+                            onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ rows.rename(row.key) }) else null,
+                            depth = member.depth,
+                            showHost = showHost,
+                            online = online,
+                            canEditPlacement = canEditPlacement,
+                            pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
+                            onOpen = { rows.open(row.key) },
+                            onAction = { onAction(row.hostId, it) },
+                            onSetPlacement = { onSetPlacement(row, it, reversible) },
+                        )
+                    }
+                    val quietButton: @Composable () -> Unit = {
+                        QuietThreadsButton(section.id, hiddenCount, showAll) {
+                            quietMoving.getOrPut(section.id) { Animatable(if (showAll) 1f else 0f) }
+                            expanded = if (showAll) expanded - section.id else expanded + section.id
                         }
                     }
-                    if (fold.quiet > 0) item(key = "fold/${section.id}") {
-                        SectionSurface(section.color, first = false, last = true) {
-                            TextButton(
-                                onClick = { expanded[section.id] = expanded[section.id] != true; expandedVersion++ },
-                                modifier = Modifier.testTag("fold-quiet-${section.id}"),
-                            ) {
-                                Text(if (expanded[section.id] == true) "Hide quiet threads" else "Show ${fold.quiet} quiet families")
+                    if (project) item(key = section.id) {
+                        // One outline encloses the header and reveal, even at zero row height.
+                        SectionSurface(section.color, first = true, last = closed || reveal != null) {
+                            Column {
+                                header()
+                                if (reveal != null) Column(Modifier.warpReveal(reveal)) {
+                                    for (member in members.take(visibleRows)) {
+                                        key(member.row.id) { memberContent(member) }
+                                    }
+                                    if (hiddenCount > 0 && members.size <= visibleRows) quietButton()
+                                }
                             }
+                        }
+                    }
+                    if (!closed && reveal == null) {
+                        val quietReveal = quietReveals[section.id]?.asState()
+                        if (quietReveal != null && hiddenCount > 0) {
+                            revealQuietRows(section, members, fold.members, quietReveal, visibleRows, memberContent)
+                        } else {
+                            itemsIndexed(members, key = { _, member -> "${section.id}/${member.row.id}" }) { index, member ->
+                                SectionSurface(
+                                    section.color, first = !project && index == 0,
+                                    last = index == members.lastIndex && hiddenCount == 0,
+                                ) { memberContent(member) }
+                            }
+                        }
+                        if (hiddenCount > 0) item(key = "fold/${section.id}") {
+                            SectionSurface(section.color, first = false, last = true, content = quietButton)
                         }
                     }
                 }
@@ -647,20 +676,82 @@ internal fun ThreadListContent(
     }
 }
 
-private val listInset = 16.dp
-private val rowGap = 10.dp
-private fun threadIndent(depth: Int) = 22.dp * depth.coerceIn(0, 4)
+// Animate only explicit toggles. A second tap reverses from the current height.
+@Composable
+private fun rememberReveals(isOpen: (String) -> Boolean): MutableMap<String, Animatable<Float, AnimationVector1D>> {
+    val moving = remember { mutableStateMapOf<String, Animatable<Float, AnimationVector1D>>() }
+    for ((id, reveal) in moving) key(id) {
+        val open = isOpen(id)
+        LaunchedEffect(reveal, open) {
+            reveal.animateTo(if (open) 1f else 0f, tween(230))
+            moving.remove(id)
+        }
+    }
+    return moving
+}
+
+private fun LazyListScope.revealQuietRows(
+    section: WarpSection,
+    members: List<ThreadTriage.Member>,
+    retained: List<ThreadTriage.Member>,
+    progress: State<Float>,
+    visibleRows: Int,
+    content: @Composable (ThreadTriage.Member) -> Unit,
+) {
+    val kept = retained.mapTo(hashSetOf()) { it.row.key }
+    var index = 0
+    while (index < members.size) {
+        val first = index
+        val member = members[index++]
+        val quiet = member.row.key !in kept
+        if (quiet) while (index < members.size && members[index].row.key !in kept) index++
+        val end = minOf(index, first + visibleRows)
+        item(key = "${section.id}/${member.row.id}") {
+            SectionSurface(section.color, first = section.warpId == null && first == 0, last = false) {
+                if (!quiet) content(member)
+                else Column(Modifier.warpReveal(progress)) {
+                    for (i in first until end) key(members[i].row.id) { content(members[i]) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuietThreadsButton(id: String, count: Int, expanded: Boolean, toggle: () -> Unit) {
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(230), label = "Quiet threads")
+    val titleInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
+    Row(
+        Modifier.fillMaxWidth().testTag("fold-quiet-$id")
+            .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = toggle)
+            .heightIn(min = RiverPilotMetrics.touchTarget).padding(start = titleInset, end = listInset),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            if (expanded) stringResource(R.string.thread_show_fewer) else pluralStringResource(R.plurals.thread_quiet_count, count, count),
+            modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodySmall,
+            color = RiverPilotPalette.muted,
+        )
+        Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(16.dp).graphicsLayer { rotationZ = rotation }, tint = RiverPilotPalette.muted)
+    }
+}
+
+private val threadRowHeight = 41.dp
+private val listInset = 14.dp
+private val rowGap = 8.dp
+private fun threadIndent(depth: Int) = 18.dp * depth.coerceIn(0, 4)
 
 /** Paint the lazy items as one inset card so long projects still compose only their visible rows. */
 @Composable
 private fun SectionSurface(
-    color: Int?, first: Boolean, last: Boolean, dividerStart: Dp = listInset, content: @Composable () -> Unit,
+    color: Int?, first: Boolean, last: Boolean, content: @Composable () -> Unit,
 ) {
     val card = RiverPilotPalette.card
     val tint = color?.let { StatusColors.warp(it) }
-    val fill = tint?.let { lerp(card, it, .08f) } ?: card
-    val edge = tint?.copy(alpha = .32f) ?: RiverPilotPalette.border
-    val radius = 18.dp
+    val fill = tint?.let { lerp(card, it, .06f) } ?: card
+    val edge = tint?.copy(alpha = .26f) ?: RiverPilotPalette.border
+    val radius = 14.dp
     val top = if (first) radius else 0.dp
     val foot = if (last) radius else 0.dp
     Surface(
@@ -681,15 +772,18 @@ private fun SectionSurface(
         color = fill, contentColor = RiverPilotPalette.primaryText,
         shape = RoundedCornerShape(topStart = top, topEnd = top, bottomStart = foot, bottomEnd = foot),
     ) {
-        Box {
-            content()
-            if (!last) HorizontalDivider(
-                Modifier.align(Alignment.BottomStart).padding(start = dividerStart, end = listInset),
-                thickness = .5.dp, color = RiverPilotPalette.border,
-            )
-        }
+        content()
     }
 }
+
+/** The rows stay at their final positions. Only the bottom edge of the card moves. */
+private fun Modifier.warpReveal(progress: State<Float>) = clipToBounds().layout { measurable, constraints ->
+    val rows = measurable.measure(constraints)
+    val height = (rows.height * progress.value).roundToInt().coerceIn(constraints.minHeight, constraints.maxHeight)
+    layout(rows.width, height) { rows.place(0, 0) }
+}
+
+private data class ProjectCount(val mark: ThreadMark, val count: Int)
 
 @Composable
 internal fun ProjectHeader(
@@ -704,98 +798,221 @@ internal fun ProjectHeader(
     initialMenu: Boolean = false,
     arrange: () -> Unit,
 ) {
-    val counts = remember(section.rows, liveHosts) {
-        // Warp totals count turns, not every finer state a row can display.
-        section.rows.asSequence().filter { it.thread.delegation != "finished" && it.thread.placement != Placement.Retired }
-            .mapNotNull { row ->
-                when (row.thread.status) {
-                    ThreadStatus.Running -> ThreadMark.Running.takeIf { row.hostId in liveHosts }
-                    ThreadStatus.Waiting -> ThreadMark.Waiting
-                    else -> null
-                }
-            }.groupingBy { it }.eachCount()
+    val counts = remember(section.rows, liveHosts, collapsed) {
+        var running = 0
+        var waiting = 0
+        var failed = 0
+        var disconnected = 0
+        var unread = 0
+        for (row in section.rows) {
+            if (row.thread.delegation == "finished" || row.thread.placement == Placement.Retired) continue
+            when (row.thread.status) {
+                ThreadStatus.Running -> if (row.hostId in liveHosts) running++
+                ThreadStatus.Waiting -> waiting++
+                ThreadStatus.Failed -> failed++
+                ThreadStatus.Disconnected -> disconnected++
+                else -> if (collapsed && row.thread.unread) unread++
+            }
+        }
+        buildList {
+            if (running > 0) add(ProjectCount(ThreadMark.Running, running))
+            if (waiting > 0) add(ProjectCount(ThreadMark.Waiting, waiting))
+            if (failed > 0) add(ProjectCount(ThreadMark.Failed, failed))
+            if (disconnected > 0) add(ProjectCount(ThreadMark.Disconnected, disconnected))
+            if (unread > 0) add(ProjectCount(ThreadMark.Unread, unread))
+        }
     }
-    val largeType = LocalDensity.current.fontScale > 1.3f || (needs > 0 && counts.size > 1)
-    val ink = RiverPilotPalette.ink
-    val titleColor = section.color?.let { lerp(ink, StatusColors.warp(it), .55f) } ?: ink
+    val largeType = LocalDensity.current.fontScale > 1.3f
+    val titleColor = section.color?.let { StatusColors.warp(it) } ?: RiverPilotPalette.muted
+    val card = RiverPilotPalette.card
+    val tint = section.color?.let { StatusColors.warp(it) }
+    val previewFill = tint?.let { lerp(card, it, .06f) } ?: card
+    val previewBorder = tint?.copy(alpha = .26f) ?: RiverPilotPalette.border
+    val renameLabel = stringResource(R.string.thread_warp_rename)
+    val arrangeLabel = stringResource(R.string.thread_warp_arrange)
+    val startLabel = "New thread in ${section.title}"
+    val hasMenu = canArrange || onStart != null
+    val haptics = LocalHapticFeedback.current
+    var menu by remember(section.id, section.hostId, hasMenu) { mutableStateOf(initialMenu && hasMenu) }
+    var anchor by remember(section.id, section.hostId) { mutableStateOf<HoldOverlayAnchor?>(null) }
+    Box(Modifier.fillMaxWidth()) {
+        ProjectHeaderContent(
+            section = section,
+            counts = counts,
+            needs = needs,
+            collapsed = collapsed,
+            largeType = largeType,
+            titleColor = titleColor,
+            onStart = onStart,
+            startLabel = startLabel,
+            modifier =
+                Modifier.fillMaxWidth()
+                    .captureHoldAnchor { anchor = it }
+                    .graphicsLayer { alpha = if (hasMenu && menu) 0f else 1f }
+                    .testTag("collapse-${section.warpId}")
+                    .semantics {
+                        stateDescription = if (collapsed) "Collapsed" else "Expanded"
+                        customActions = buildList {
+                            if (onStart != null) add(CustomAccessibilityAction(startLabel) { onStart(); true })
+                            if (canArrange && onRename != null) add(CustomAccessibilityAction(renameLabel) { onRename(); true })
+                            if (canArrange) add(CustomAccessibilityAction(arrangeLabel) { arrange(); true })
+                        }
+                    }
+                    .combinedClickable(
+                        interactionSource = null, indication = null,
+                        role = Role.Button,
+                        onClickLabel = if (collapsed) "Expand warp" else "Collapse warp",
+                        onClick = onToggle,
+                        onLongClickLabel = if (hasMenu) stringResource(R.string.thread_warp_options, section.title) else null,
+                        onLongClick =
+                            if (hasMenu) ({
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                menu = true
+                            })
+                            else null,
+                    ),
+        )
+        if (hasMenu) {
+            ThreadHoldOverlay(
+                overlayKey = "${section.hostId}/${section.id}",
+                page = ThreadMenuPage.Actions.takeIf { menu },
+                anchor = if (menu) anchor else null,
+                navigate = { if (it == null) menu = false },
+                previewFill = previewFill,
+                previewBorder = previewBorder,
+                preview = {
+                    ProjectHeaderContent(
+                        section = section,
+                        counts = counts,
+                        needs = needs,
+                        collapsed = collapsed,
+                        largeType = largeType,
+                        titleColor = titleColor,
+                        onStart = onStart,
+                        startLabel = startLabel,
+                        interactive = false,
+                    )
+                },
+            ) { _, runAndDismiss ->
+                if (onStart != null) {
+                    PilotMenuItem(
+                        ThreadGlyph.Add,
+                        "$startLabel…",
+                        modifier = Modifier.testTag("warp-new-${section.warpId}"),
+                    ) {
+                        runAndDismiss(onStart)
+                    }
+                }
+                if (canArrange && onRename != null) {
+                    PilotMenuItem(
+                        ThreadGlyph.Rename,
+                        renameLabel,
+                        modifier = Modifier.testTag("warp-rename-${section.warpId}"),
+                    ) {
+                        runAndDismiss(onRename)
+                    }
+                }
+                if (canArrange) {
+                    PilotMenuItem(
+                        ThreadGlyph.Arrange,
+                        arrangeLabel,
+                        modifier = Modifier.testTag("warp-arrange-${section.warpId}"),
+                    ) {
+                        runAndDismiss(arrange)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProjectHeaderContent(
+    section: WarpSection,
+    counts: List<ProjectCount>,
+    needs: Int,
+    collapsed: Boolean,
+    largeType: Boolean,
+    titleColor: Color,
+    onStart: (() -> Unit)?,
+    startLabel: String,
+    modifier: Modifier = Modifier,
+    interactive: Boolean = true,
+) {
+    val rotation by animateFloatAsState(if (collapsed) -90f else 0f, tween(230), label = "Warp chevron")
     Column(
-        Modifier.fillMaxWidth().testTag("collapse-${section.warpId}")
-            .semantics { stateDescription = if (collapsed) "Collapsed" else "Expanded" }
-            .clickable(role = Role.Button, onClickLabel = if (collapsed) "Expand warp" else "Collapse warp", onClick = onToggle)
-            .heightIn(min = RiverPilotMetrics.touchTarget)
-            .padding(start = listInset, end = if (canArrange || onStart != null) 0.dp else listInset),
+        modifier
+            .animateContentSize(tween(230))
+            .heightIn(min = 40.dp)
+            .padding(start = listInset, end = if (onStart != null) 0.dp else listInset),
         verticalArrangement = Arrangement.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp).graphicsLayer { rotationZ = if (collapsed) -90f else 0f }, tint = titleColor)
+            Icon(
+                Icons.Filled.KeyboardArrowDown,
+                null,
+                Modifier.size(16.dp).graphicsLayer { rotationZ = rotation },
+                tint = titleColor,
+            )
             Text(
-                section.title, Modifier.weight(1f).semantics { heading() },
-                style = MaterialTheme.typography.titleMedium, color = titleColor,
-                maxLines = if (largeType) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                section.title,
+                Modifier.weight(1f).then(if (interactive) Modifier.semantics { heading() } else Modifier),
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = titleColor,
+                maxLines = if (largeType) Int.MAX_VALUE else 1,
+                overflow = TextOverflow.Ellipsis,
             )
             if (needs > 0) {
                 val label = pluralStringResource(R.plurals.threads_waiting, needs, needs)
                 Box(Modifier.semantics { contentDescription = label }) { ThreadBadges(null, needs) }
             }
             if (!largeType && counts.isNotEmpty()) ProjectCounts(counts)
-            if (canArrange)
-                Box {
-                    var menu by remember(section.id, section.hostId) { mutableStateOf(initialMenu) }
+            if (onStart != null) {
+                if (interactive) {
                     IconButton(
-                        onClick = { if (onRename == null) arrange() else menu = true },
-                        modifier =
-                            Modifier.size(RiverPilotMetrics.touchTarget)
-                                .testTag("arrange-${section.warpId}"),
+                        onClick = onStart,
+                        modifier = Modifier.size(width = 44.dp, height = 40.dp).testTag("new-in-${section.warpId}"),
                     ) {
-                        Icon(
-                            Icons.Default.MoreVert,
-                            stringResource(R.string.thread_warp_options, section.title),
-                            Modifier.size(18.dp),
-                            tint = RiverPilotPalette.muted,
-                        )
+                        Icon(Icons.Default.Add, startLabel, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
                     }
-                    DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                        if (onRename != null)
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.thread_warp_rename)) },
-                                modifier = Modifier.testTag("warp-rename-${section.warpId}"),
-                                onClick = {
-                                    menu = false
-                                    onRename()
-                                },
-                            )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.thread_warp_arrange)) },
-                            onClick = {
-                                menu = false
-                                arrange()
-                            },
-                        )
+                } else {
+                    Box(Modifier.size(width = 44.dp, height = 40.dp), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Add, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
                     }
                 }
-            if (onStart != null) IconButton(onClick = onStart, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-in-${section.warpId}")) {
-                Icon(Icons.Default.Add, "New thread in ${section.title}", Modifier.size(20.dp), tint = RiverPilotPalette.muted)
             }
         }
         if (largeType && counts.isNotEmpty()) {
-            ProjectCounts(counts, Modifier.padding(start = 26.dp, bottom = 8.dp))
+            ProjectCounts(counts, Modifier.padding(start = 24.dp, bottom = 8.dp))
         }
     }
 }
 
 @Composable
-private fun ProjectCounts(counts: Map<ThreadMark, Int>, modifier: Modifier = Modifier) {
-    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        for (mark in ThreadMark.entries) {
-            val count = counts[mark] ?: continue
+private fun ProjectCounts(counts: List<ProjectCount>, modifier: Modifier = Modifier) {
+    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        for ((mark, count) in counts) {
+            val tint = when (mark) {
+                ThreadMark.Running -> RiverPilotPalette.muted
+                ThreadMark.Waiting -> RiverPilotPalette.needsYouMark
+                ThreadMark.Failed, ThreadMark.Disconnected -> RiverPilotPalette.error
+                ThreadMark.Unread -> RiverPilotPalette.unread
+                else -> RiverPilotPalette.muted
+            }
             val description = stringResource(R.string.thread_mark_count, count, mark.localizedLabel())
             Row(
                 Modifier.semantics(mergeDescendants = true) { contentDescription = description },
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(1.dp),
             ) {
-                StateMark(mark, dimension = 13.sp)
-                Text(count.toString(), style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    fontWeight = FontWeight.Medium, color = RiverPilotPalette.muted)
+                StateMark(mark, dimension = 13.sp, color = tint, spins = false)
+                Text(
+                    count.toString(),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.Medium,
+                    color = tint,
+                )
             }
         }
     }
@@ -921,11 +1138,6 @@ internal fun PlacementConfirmDialog(
     }
 }
 
-private val basicMarks = setOf(
-    ThreadMark.Running, ThreadMark.Waiting, ThreadMark.Unread, ThreadMark.Quiet,
-    ThreadMark.Failed, ThreadMark.Disconnected, ThreadMark.Stopped,
-)
-
 @Composable
 internal fun ThreadRowView(
     row: ThreadRow,
@@ -946,31 +1158,24 @@ internal fun ThreadRowView(
     onPeek: (() -> Unit)? = null,
     onRename: (() -> Unit)? = null,
     onNotifications: (() -> ThreadNotificationOptions?)? = null,
-    compact: Boolean = false,
     initialMenu: Boolean = false,
     placement: Placement = row.thread.placement,
     silentSince: String? = null,
 ) {
     val thread = row.thread
+    val haptics = LocalHapticFeedback.current
     var menu by remember(row.key) { mutableStateOf(ThreadMenuPage.Actions.takeIf { initialMenu }) }
-    var actionWidth by remember { mutableIntStateOf(0) }
-    val swipe = remember(row.key, online, thread.unread, thread.isRunning) { AnchoredDraggableState(false) }
-    val anchors = remember(actionWidth) { DraggableAnchors { false at 0f; if (actionWidth > 0) true at -actionWidth.toFloat() } }
-    SideEffect { swipe.updateAnchors(anchors) }
-    val scope = rememberCoroutineScope()
-    fun closeActions() { scope.launch { swipe.animateTo(false) } }
+    var anchor by remember(row.key) { mutableStateOf<HoldOverlayAnchor?>(null) }
     fun choose(action: () -> Unit) {
         menu = null
-        closeActions()
         action()
     }
     val peekLabel = stringResource(R.string.thread_peek_latest)
     val renameLabel = stringResource(R.string.thread_rename)
     val notificationLabel = stringResource(R.string.thread_alerts)
     val readLabel = if (thread.unread) "Mark as read" else "Mark as unread"
-    val changeRead = { choose { onAction(Action.SetUnread(thread.id, !thread.unread)) } }
-    val stop = { choose { onAction(Action.Stop(thread.id)) } }
-    fun choosePlacement(target: Placement) = choose { onSetPlacement?.invoke(target) }
+    val changeRead = { onAction(Action.SetUnread(thread.id, !thread.unread)) }
+    val stop = { onAction(Action.Stop(thread.id)) }
     val moves = remember(thread, canEditPlacement, pendingApproval, onSetPlacement != null) {
         if (onSetPlacement == null) emptyList() else placementActions(thread, canEditPlacement, pendingApproval)
     }
@@ -984,56 +1189,38 @@ internal fun ThreadRowView(
         connectionLabel.takeUnless { mark == ThreadMark.Cached },
         label,
         thread.badgeLabels(),
+        if (live) row.activity else null,
         pullRequest?.description,
         if (waiting > 0) pluralStringResource(R.plurals.threads_waiting, waiting, waiting) else null,
     ).joinToString(", ")
     val inlineTime = with(LocalDensity.current) { windowWidth.toDp() - indent >= 300.dp && fontScale <= 1.3f }
-    val dense = compact && inlineTime
-    val verticalInset = if (dense) 5.dp else 12.dp
     val time = when {
         placement != Placement.Active -> null
-        thread.status != ThreadStatus.Idle && !thread.status.isBusy -> null
         thread.delegation == "finished" -> stringResource(R.string.conversation_finished)
-        thread.status == ThreadStatus.Idle && thread.indicator?.sleepUntil == null -> messageAge(thread.lastUsedAt, sidebar = true)
-        else -> null
-    }
-    val activity = when {
-        thread.indicator?.let { it.reminderAt != null || it.pending || it.hold != null || it.persistent } == true -> label
-        thread.isPersistent || thread.waitingOnTools == true -> label
-        mark == ThreadMark.Waiting && row.alerts > 0 -> label
-        mark in basicMarks -> row.activity
-        else -> label
+        else -> messageAge(thread.lastUsedAt, relative = true)
     }
     val detail = listOfNotNull(
-        connectionLabel ?: activity,
+        connectionLabel,
         if (thread.role?.kind == "reviewer") stringResource(R.string.thread_reviewer) else null,
         row.hostName.takeIf { showHost && it.isNotEmpty() },
         time.takeUnless { inlineTime },
     ).joinToString(" · ")
-    Box(Modifier.fillMaxWidth().clipToBounds().anchoredDraggable(swipe, Orientation.Horizontal, enabled = online)) {
-        if (online) {
-            // Slide the actions in with the thread. Even a full swipe only reveals them.
-            val revealed = swipe.settledValue
-            Row(Modifier.align(Alignment.CenterEnd).offset {
-                IntOffset(actionWidth + swipe.requireOffset().roundToInt(), 0)
-            }.onSizeChanged { actionWidth = it.width }
-                .then(if (revealed) Modifier else Modifier.clearAndSetSemantics {})) {
-                TextButton(enabled = revealed, onClick = changeRead, modifier = Modifier.testTag("row-read")) {
-                    Text(if (thread.unread) "Read" else "Unread")
-                }
-                if (thread.isRunning) TextButton(enabled = revealed, onClick = stop, modifier = Modifier.testTag("row-stop")) {
-                    Text("Stop", color = MaterialTheme.colorScheme.error)
-                }
-            }
-        }
+    Box(Modifier.fillMaxWidth()) {
         Box(
-            Modifier.fillMaxWidth().offset { IntOffset(swipe.requireOffset().roundToInt(), 0) }
-                .then(if (menu != null) Modifier.background(RiverPilotPalette.card, RoundedCornerShape(20.dp)) else Modifier)
+            Modifier.fillMaxWidth()
+                .captureHoldAnchor { anchor = it }
+                .graphicsLayer { alpha = if (menu != null) 0f else 1f }
                 .then(if (isSelected) Modifier.background(RiverPilotPalette.ink.copy(alpha = 0.08f)).semantics { selected = true } else Modifier)
-                .combinedClickable(role = Role.Button, onClick = { if (swipe.settledValue) closeActions() else onOpen() },
+                .combinedClickable(
+                    interactionSource = null, indication = null,
+                    role = Role.Button,
+                    onClick = onOpen,
                     onLongClickLabel = "Thread actions",
                     onLongClick =
-                        if (online || onPeek != null || onNotifications != null) ({ menu = ThreadMenuPage.Actions })
+                        if (online || onPeek != null || onNotifications != null) ({
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            menu = ThreadMenuPage.Actions
+                        })
                         else null,
                 )
                 .testTag("thread-${thread.id}").semantics {
@@ -1043,83 +1230,143 @@ internal fun ThreadRowView(
                         if (onNotifications != null)
                             add(
                                 CustomAccessibilityAction(notificationLabel) {
-                                    closeActions()
                                     menu = ThreadMenuPage.Notifications
                                     true
                                 }
                             )
                         if (!online) return@buildList
                         if (onRename != null) add(CustomAccessibilityAction(renameLabel) { choose(onRename); true })
-                        add(CustomAccessibilityAction(readLabel) { changeRead(); true })
-                        if (thread.isRunning) add(CustomAccessibilityAction("Stop") { stop(); true })
+                        add(CustomAccessibilityAction(readLabel) { choose(changeRead); true })
+                        if (thread.isRunning) add(CustomAccessibilityAction("Stop") { choose(stop); true })
                         for (move in moves) {
-                            if (move.enabled) add(CustomAccessibilityAction(placementLabel(move.placement)) { choosePlacement(move.placement); true })
+                            if (move.enabled) add(CustomAccessibilityAction(placementLabel(move.placement)) { choose { onSetPlacement?.invoke(move.placement) }; true })
                         }
                     }
                 }
-                .heightIn(
-                    min = if (dense || detail.isEmpty()) RiverPilotMetrics.touchTarget else 67.dp
-                )
+                .heightIn(min = threadRowHeight)
                 .padding(
                     start = listInset + indent,
                     end = listInset,
-                    top = verticalInset,
-                    bottom = verticalInset,
+                    top = 6.dp,
+                    bottom = 6.dp,
                 ),
             contentAlignment = Alignment.CenterStart,
         ) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(rowGap), verticalAlignment = Alignment.Top) {
-                if (placement == Placement.Active) StateMark(mark, Modifier.padding(top = 2.dp), unread = thread.unread)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        ThreadFlags(thread)
-                        Text(
-                            thread.title.ifEmpty { "Untitled" },
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = RiverPilotPalette.primaryText,
-                            fontWeight =
-                                if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = if (dense) 1 else 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (detail.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (showHost || !live) ComputerMark(row.hostName, live, syncing)
-                        Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted,
-                            maxLines = if (inlineTime) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
-                    }
-                    if (!inlineTime) ThreadBadges(pullRequest, waiting)
-                }
-                if (inlineTime) ThreadBadges(pullRequest, waiting, time)
-            }
+            ThreadRowBody(
+                thread = thread,
+                mark = mark.takeIf { placement == Placement.Active },
+                online = online,
+                computer = row.hostName.takeIf { showHost || !live },
+                syncing = syncing,
+                detail = detail,
+                inlineTime = inlineTime,
+                pullRequest = pullRequest,
+                waiting = waiting,
+                time = time,
+            )
         }
-        ThreadPopup(menu, onNotifications, { menu = it }) { choice ->
-            if (onPeek != null) ThreadMenuItem(ThreadGlyph.Peek, peekLabel) { choose(onPeek) }
+        ThreadHoldOverlay(
+            overlayKey = row.key,
+            page = menu,
+            anchor = if (menu != null) anchor else null,
+            notifications = onNotifications,
+            navigate = { menu = it },
+            preview = {
+                Box(
+                    Modifier.fillMaxWidth()
+                        .heightIn(min = threadRowHeight)
+                        .padding(start = listInset + indent, end = listInset, top = 6.dp, bottom = 6.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    ThreadRowBody(
+                        thread = thread,
+                        mark = mark.takeIf { placement == Placement.Active },
+                        online = online,
+                        computer = row.hostName.takeIf { showHost || !live },
+                        syncing = syncing,
+                        detail = detail,
+                        inlineTime = inlineTime,
+                        pullRequest = pullRequest,
+                        waiting = waiting,
+                        time = time,
+                    )
+                }
+            },
+        ) { choice, runAndDismiss ->
+            if (onPeek != null) PilotMenuItem(ThreadGlyph.Peek, peekLabel) { runAndDismiss(onPeek) }
             if (online) {
-                ThreadMenuItem(if (thread.unread) ThreadGlyph.Read else ThreadGlyph.Unread, readLabel, onClick = changeRead)
-                if (thread.isRunning) ThreadMenuItem(ThreadGlyph.Stop, "Stop", onClick = stop)
+                PilotMenuItem(if (thread.unread) ThreadGlyph.Read else ThreadGlyph.Unread, readLabel) {
+                    runAndDismiss(changeRead)
+                }
+                if (thread.isRunning) PilotMenuItem(ThreadGlyph.Stop, "Stop") { runAndDismiss(stop) }
             }
             if (choice != null || online && onRename != null) {
-                if (online || onPeek != null) ThreadMenuDivider()
+                if (online || onPeek != null) PilotMenuDivider()
                 if (choice != null) ThreadNotificationMenuItem(choice, "row-thread-alerts") {
-                    closeActions()
                     menu = ThreadMenuPage.Notifications
                 }
-                if (online && onRename != null) RenameThreadMenuItem { choose(onRename) }
+                if (online && onRename != null) RenameThreadMenuItem { runAndDismiss(onRename) }
             }
             if (online && moves.isNotEmpty()) {
-                ThreadMenuDivider()
+                PilotMenuDivider()
                 for (move in moves) {
-                    val glyph = when (move.placement) {
-                        Placement.Active -> ThreadGlyph.Active
-                        Placement.Backlog -> ThreadGlyph.Backlog
-                        Placement.Retired -> ThreadGlyph.Retire
+                    PilotMenuItem(move.placement.menuGlyph, placementLabel(move.placement), enabled = move.enabled,
+                        destructive = move.placement == Placement.Retired) {
+                        runAndDismiss { onSetPlacement?.invoke(move.placement) }
                     }
-                    ThreadMenuItem(glyph, placementLabel(move.placement), enabled = move.enabled,
-                        destructive = move.placement == Placement.Retired) { choosePlacement(move.placement) }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ThreadRowBody(
+    thread: RiverPilotThread,
+    mark: ThreadMark?,
+    online: Boolean,
+    detail: String,
+    inlineTime: Boolean,
+    pullRequest: ThreadPRBadge?,
+    computer: String?,
+    syncing: Boolean,
+    waiting: Int,
+    time: String?,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(rowGap),
+        verticalAlignment = if (detail.isEmpty() && inlineTime) Alignment.CenterVertically else Alignment.Top,
+    ) {
+        if (mark != null) StateMark(
+            mark,
+            if (detail.isEmpty() && inlineTime) Modifier else Modifier.padding(top = 2.dp),
+            unread = thread.unread && mark != ThreadMark.Waiting,
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    thread.title.ifEmpty { "Untitled" },
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = RiverPilotPalette.primaryText.copy(alpha = if (online) 1f else 0.6f),
+                    fontWeight = if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = if (inlineTime) 1 else 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                ThreadFlags(thread)
+            }
+            if (detail.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                if (computer != null) ComputerMark(computer, online, syncing)
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted,
+                    maxLines = if (inlineTime) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
+            }
+            if (!inlineTime) ThreadBadges(pullRequest, waiting)
+        }
+        if (inlineTime) ThreadBadges(pullRequest, waiting, time)
     }
 }
 
@@ -1136,11 +1383,11 @@ private fun markColor(mark: ThreadMark): Color = when (mark.tone) {
 @Composable
 internal fun StateMark(
     mark: ThreadMark, modifier: Modifier = Modifier, dimension: TextUnit = 16.sp,
-    color: Color = markColor(mark), unread: Boolean = false,
+    color: Color = markColor(mark), unread: Boolean = false, spins: Boolean = true,
 ) {
     val unreadInk = RiverPilotPalette.unread
     val markSize = with(LocalDensity.current) { dimension.toDp() }
-    val spin = if (mark == ThreadMark.Running) {
+    val spin = if (mark == ThreadMark.Running && spins) {
         val angle by rememberInfiniteTransition(label = "Running thread").animateFloat(
             initialValue = 0f,
             targetValue = 360f,

@@ -5,6 +5,7 @@ import java.time.ZoneId
 import java.util.Locale
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 
 class DashboardPresentationTest {
     private val pr = DashboardPR(
@@ -21,6 +22,23 @@ class DashboardPresentationTest {
         assertEquals(PullRequestStage.InFlight, pr.copy(mergeQueue = "queued", checks = "failed").stage)
         assertEquals(PullRequestStage.InFlight, pr.copy(autoMerge = true, reviewDecision = "CHANGES_REQUESTED").stage)
         assertEquals(PullRequestStage.InFlight, pr.copy(reviewDecision = "REVIEW_REQUIRED", checks = "passed").stage)
+    }
+
+    @Test
+    fun missingMergeabilityKeepsLegacyBehaviorButUnavailableAndConflictingRowsBlockMerge() {
+        val legacy = RiverPilotJson.parseToJsonElement(
+            """{"id":"pr","url":"https://github.com/acme/app/pull/42","threadId":"console","threadTitle":"Console","title":"UI","state":"OPEN","autoMerge":false,"checks":"passed"}""",
+        ).decode<DashboardPR>()
+        assertEquals(PullRequestStage.Ready, legacy.stage)
+        assertEquals(null, legacy.mergeObstacle)
+        for ((row, expected) in listOf(
+            legacy.copy(checkUnavailable = true) to PullRequestBadge.Unavailable,
+            legacy.copy(mergeable = "CONFLICTING") to PullRequestBadge.Conflicts,
+        )) {
+            assertEquals(PullRequestStage.Blocked, row.stage)
+            assertEquals(expected, row.badges.first())
+            assertNotNull(row.mergeObstacle)
+        }
     }
 
     @Test

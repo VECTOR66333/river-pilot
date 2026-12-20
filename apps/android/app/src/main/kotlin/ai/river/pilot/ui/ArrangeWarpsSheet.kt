@@ -522,18 +522,20 @@ private fun WarpEditor(
                 ) {
                     Icon(Icons.Default.Menu, description, tint = colors.onSurfaceVariant)
                 }
-                DropdownMenu(expanded = menu && movable, onDismissRequest = { menu = false }) {
+                PilotMenu(menu && movable, { menu = false }) {
                     if (index > 0)
-                        DropdownMenuItem(
-                            text = { Text(up) },
+                        PilotMenuItem(
+                            ThreadGlyph.Up,
+                            up,
                             onClick = {
                                 menu = false
                                 move(index - 1)
                             },
                         )
                     if (index + 1 < count)
-                        DropdownMenuItem(
-                            text = { Text(down) },
+                        PilotMenuItem(
+                            ThreadGlyph.Down,
+                            down,
                             onClick = {
                                 menu = false
                                 move(index + 1)

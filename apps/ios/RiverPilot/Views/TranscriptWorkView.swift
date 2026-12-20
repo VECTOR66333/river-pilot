@@ -786,6 +786,7 @@ struct PeerMessageCard: View {
             .accessibilityIdentifier("peer-\(item.id)")
             if open {
                 MarkdownView(text: item.text)
+                MessageAttachmentsView(attachments: item.attachments ?? [], text: item.text, received: true)
             } else {
                 Text(item.text.prefix(240).split(whereSeparator: \.isNewline).joined(separator: " "))
                     .lineLimit(2)

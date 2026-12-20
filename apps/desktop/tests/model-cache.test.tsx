@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
+import { modelEfforts } from '../src/models';
 import { Palette, retainedWindow, windowChoices } from '../src/Palette';
 import {
   ensureModelCatalog,
@@ -94,6 +95,38 @@ it('reopens with cached choices without waiting for or requesting the backend', 
     });
   }
   expect(samples).toEqual(Array.from({ length: 3 }, () => ({ requests: 1, choices: 2 })));
+});
+
+it('switches a mounted picker to the new stored key before the old listing returns', async () => {
+  const provider = { ...config.providers[0], credential: 'session:key-01234567-work' };
+  config = { ...config, providers: [{ ...provider, tokenId: 'first' }] };
+  const pending = deferred<ModelList>();
+  const shared = { id: 'work/shared', api: 'chat' as const, provider: 'work' };
+  const updated: ModelList = {
+    models: [{ ...shared, efforts: ['high'] }, list.models[0]],
+    errors: [],
+  };
+  vi.mocked(backend).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(updated);
+  await open();
+  config = { ...config, providers: [{ ...provider, tokenId: 'second' }] };
+  await open();
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(backend).toHaveBeenLastCalledWith('models', {});
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(2);
+  // The later catalog supersedes only the overlapping entry.
+  await act(async () =>
+    pending.resolve({
+      models: [
+        { ...shared, efforts: ['low'] },
+        { id: 'other/unique', api: 'chat', efforts: ['medium'] },
+      ],
+      errors: [],
+    }),
+  );
+  expect(modelEfforts('other/unique')).toEqual(['medium']);
+  expect(loadedModels(config)).toEqual(updated);
+  expect(modelEfforts(shared.id)).toEqual(['high']);
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(2);
 });
 
 it('uses newly configured tiers immediately instead of the cached provider default', async () => {

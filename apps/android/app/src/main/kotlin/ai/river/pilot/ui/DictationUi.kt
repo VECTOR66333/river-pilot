@@ -112,7 +112,13 @@ internal fun DictationButton(voice: DictationControls) {
         contentAlignment = Alignment.Center,
     ) {
         if (current == null)
-            Icon(painterResource(R.drawable.ic_dictate), stringResource(R.string.dictation_mic))
+            Icon(
+                painterResource(R.drawable.ic_dictate),
+                stringResource(R.string.dictation_mic),
+                Modifier.size(38.dp)
+                    .background(ConversationColors.control, CircleShape)
+                    .padding(8.dp),
+            )
         else {
             val colors = MaterialTheme.colorScheme
             Icon(

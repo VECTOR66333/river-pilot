@@ -86,6 +86,7 @@ struct DocPreview: Equatable {
     private static func lines(_ block: MarkdownBlock) -> [Line] {
         switch block {
         case .paragraph(_, let inline): [Line(text: plain(inline))]
+        case .picture(_, _, let label): [Line(text: label)]
         case .heading(_, _, let inline): [Line(text: plain(inline), heading: true)]
         case .code(_, _, let text): [Line(text: text)]
         case .quote(_, let blocks): blocks.flatMap(lines)
