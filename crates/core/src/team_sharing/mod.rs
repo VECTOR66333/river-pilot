@@ -1344,12 +1344,41 @@ pub(crate) fn load_sandboxed_git_check_from_conn(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidecarFileState {
+    Absent,
+    Present,
+    Error,
+}
+
+fn sidecar_file_state(path: &Path) -> SidecarFileState {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => SidecarFileState::Present,
+        Ok(_) => SidecarFileState::Error,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SidecarFileState::Absent,
+        Err(_) => SidecarFileState::Error,
+    }
+}
+
+/// O(1) existence check backed strictly by the three disjoint covering partial
+/// indexes on `requests` (`requests_external_team_caller_thread`,
+/// `requests_external_team_resumable`, `requests_external_team_finished_thread`).
+pub(crate) const HAS_ANY_EXTERNAL_TEAM_HISTORY_SQL: &str = "
+    SELECT
+        EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='external_team')
+        OR EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired'))
+        OR EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') IN ('replied','retired'))
+";
+
 /// Registers `thread.cwd` in `harness::environment`'s shared-workspace registry
 /// off the store lock after a thread binds or switches workspace so newly bound
 /// shared checkouts (including descendant threads of shared threads or warps)
 /// take effect immediately without filesystem/sidecar I/O or full-table scans
-/// under `store.lock()`. Fails conservatively by registering `thread.cwd` if
-/// the sidecar or lineage history check cannot be read.
+/// under `store.lock()`. When this daemon root has no team-sharing data at all
+/// (no `team-sharing.sqlite`, no `sandboxed-checkouts.json`, and no external
+/// request history), returns without registering regardless of lineage depth.
+/// Fails conservatively by registering `thread.cwd` if sharing data exists (or
+/// cannot be stat'd) and cannot be read.
 pub(crate) fn refresh_sandboxed_workspaces_for_thread(
     root: &Path,
     store: &crate::store_lock::StoreLock,
@@ -1363,12 +1392,41 @@ pub(crate) fn refresh_sandboxed_workspaces_for_thread(
             crate::machine::expand_home(&thread.cwd),
         ));
     };
-    // 1) Briefly acquire `store.lock()` only for indexed primary-key ancestor
-    //    lookups and a lineage-scoped `requests` check (no filesystem I/O, no
-    //    sidecar open, no full-table scan).
+    // 0) Off `store.lock()`: check whether this daemon root has any
+    //    team-sharing files on disk (`team-sharing.sqlite` or
+    //    `sandboxed-checkouts.json`). Missing files (`NotFound`) are not read
+    //    errors; stat errors and unreadable existing files fail conservatively.
+    let db_state = sidecar_file_state(&db::db_path(root));
+    let checkouts_state = sidecar_file_state(&root.join(SANDBOXED_CHECKOUTS_FILE));
+    if db_state == SidecarFileState::Error || checkouts_state == SidecarFileState::Error {
+        register();
+        return;
+    }
+    let has_sidecar_files =
+        db_state == SidecarFileState::Present || checkouts_state == SidecarFileState::Present;
+    if checkouts_state == SidecarFileState::Present && read_sandboxed_checkouts(root).is_err() {
+        register();
+        return;
+    }
+    // 1) Briefly acquire `store.lock()` only for covering partial-index probes,
+    //    indexed primary-key ancestor lookups, and a lineage-scoped `requests`
+    //    check (no filesystem I/O, no sidecar open, no full-table scan).
     let (lineage, lineage_warps, lineage_complete, has_external_history) = {
         let store = store.lock();
         let conn = &store.conn;
+        if !has_sidecar_files {
+            match conn.query_row(HAS_ANY_EXTERNAL_TEAM_HISTORY_SQL, [], |r| {
+                r.get::<_, bool>(0)
+            }) {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(_) => {
+                    drop(store);
+                    register();
+                    return;
+                }
+            }
+        }
         let mut lineage = BTreeSet::from([thread.id.clone()]);
         let mut lineage_warps: BTreeSet<String> = thread.warp.iter().cloned().collect();
         let mut cur_parent = thread.parent.clone();

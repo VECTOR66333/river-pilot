@@ -2828,20 +2828,17 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
             db.revoke_share(&share.id)?;
         }
         crate::sleep::resume_persistent(&core)?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let outcome = core.state.store.lock().request_status(&tid, &msg.id)?["outcome"]
-                .as_str()
-                .map(str::to_owned);
-            if outcome.as_deref() == Some("canceled") {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "persistent restart notice did not cancel revoked carried external request"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
+        let _delivery_settled = core.state.agent.lock_delivery(&tid).await?;
+        assert_eq!(
+            core.state.store.lock().request_status(&tid, &msg.id)?["outcome"],
+            "canceled",
+            "persistent restart notice did not cancel revoked carried external request"
+        );
+        assert_eq!(
+            core.state.store.lock().thread(&tid)?.status,
+            Status::Idle,
+            "refused persistent restart must unwind Status::Running back to Idle"
+        );
         assert_eq!(
             core.state.agent.admissions(&tid),
             0,
@@ -2915,7 +2912,7 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
             store.save_thread(&t)?;
             let epochs = core.state.agent.epochs(&tid_post);
             drop(store);
-            let (restart_id, _) = crate::queue::submit(
+            let (restart_id, handle) = crate::queue::submit(
                 &core,
                 &tid_post,
                 "Restart notice".into(),
@@ -2930,7 +2927,17 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 },
                 epochs,
             )?;
+            handle.await??;
+            assert_eq!(
+                core.state.agent.admissions(&tid_post),
+                0,
+                "paused persistent thread must not admit a restart notice turn"
+            );
             let mut store = core.state.store.lock();
+            assert!(
+                store.thread(&tid_post)?.queue_paused,
+                "restart notice must not clear queue_paused"
+            );
             let meta = store
                 .external_team_caller_for_request(&tid_post, &restart_id)?
                 .expect("persistent restart notice must inherit Caller::ExternalTeam");
@@ -7607,6 +7614,1050 @@ async fn risky_unshared_linked_worktree_forces_sandboxed_recreate_and_fails_snap
         snap_err_text.contains("risky linked worktree"),
         "unexpected snapshot export error: {snap_err_text}"
     );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_sharer_deep_lineage_does_not_register_shared_workspace() -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::non_sharer_deep_lineage_does_not_register_shared_workspace",
+        "RIVER_PILOT_TEST_NON_SHARER_DEEP_LINEAGE_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    assert!(
+        !river_pilot_harness::environment::has_shared_workspaces(),
+        "isolated child must start with no shared workspaces registered"
+    );
+
+    let dir = tempfile::tempdir()?;
+    let clean_root = dir.path().join("clean-profile");
+    let clean_ws = dir.path().join("clean-ws");
+    fs_err::create_dir_all(&clean_root)?;
+    fs_err::create_dir_all(&clean_ws)?;
+
+    let core = crate::projector_tests::core(&clean_root)?;
+    let (root_tid, leaf) = {
+        let mut store = core.state.store.lock();
+        let mut prev_id: Option<String> = None;
+        let mut first_id = String::new();
+        // Build a 40-hop parent chain (> 32-hop lineage walk cap).
+        for hop in 0..40 {
+            let tid = Uuid::new_v4().to_string();
+            if hop == 0 {
+                first_id = tid.clone();
+            }
+            store.create(&tid, &format!("Hop {hop}"), workspace(&clean_ws))?;
+            if let Some(parent_id) = prev_id.take() {
+                let mut thread = store.thread(&tid)?;
+                thread.parent = Some(parent_id);
+                store.save_thread(&thread)?;
+            }
+            prev_id = Some(tid);
+        }
+        let leaf_id = prev_id.unwrap();
+        let leaf = store.thread(&leaf_id)?;
+        (first_id, leaf)
+    };
+
+    // Verify `HAS_ANY_EXTERNAL_TEAM_HISTORY_SQL` uses all three covering
+    // partial indexes instead of scanning `requests`.
+    {
+        let store = core.state.store.lock();
+        let mut stmt = store.conn.prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::HAS_ANY_EXTERNAL_TEAM_HISTORY_SQL
+        ))?;
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        for expected in [
+            "requests_external_team_caller_thread",
+            "requests_external_team_resumable",
+            "requests_external_team_finished_thread",
+        ] {
+            assert!(
+                plan.iter().any(|line| line.contains(expected)),
+                "HAS_ANY_EXTERNAL_TEAM_HISTORY_SQL must use partial index {expected}: {plan:?}"
+            );
+        }
+    }
+
+    // 1) Non-sharer (no `team-sharing.sqlite`, no `sandboxed-checkouts.json`,
+    //    no external history) with >32-hop lineage MUST stay unshared.
+    assert!(!super::db_path(&clean_root).exists());
+    assert!(!clean_root.join(super::SANDBOXED_CHECKOUTS_FILE).exists());
+    super::refresh_sandboxed_workspaces_for_thread(&clean_root, &core.state.store, &leaf);
+    assert!(
+        !river_pilot_harness::environment::has_shared_workspaces(),
+        "non-sharer with >32-hop lineage must keep has_shared_workspaces() == false"
+    );
+
+    // 2) Missing daemon root / missing sidecar files must not be treated as a
+    //    read error for a non-sharer.
+    let missing_root = dir.path().join("does-not-exist");
+    super::refresh_sandboxed_workspaces_for_thread(&missing_root, &core.state.store, &leaf);
+    assert!(
+        !river_pilot_harness::environment::has_shared_workspaces(),
+        "missing sidecar files must not register thread.cwd for a non-sharer"
+    );
+
+    // 3) Conservative registration MUST stay intact when sharing data exists
+    //    on disk but cannot be read (corrupt `team-sharing.sqlite` or corrupt
+    //    `sandboxed-checkouts.json`), and when sharing data exists on a >32-hop
+    //    lineage.
+    let corrupt_db_root = dir.path().join("corrupt-db-profile");
+    let corrupt_db_ws = dir.path().join("corrupt-db-ws");
+    fs_err::create_dir_all(&corrupt_db_root)?;
+    fs_err::create_dir_all(&corrupt_db_ws)?;
+    fs_err::write(super::db_path(&corrupt_db_root), b"not-a-sqlite-db")?;
+    let mut corrupt_db_thread = leaf.clone();
+    corrupt_db_thread.parent = None;
+    corrupt_db_thread.cwd = corrupt_db_ws.to_string_lossy().into_owned();
+    super::refresh_sandboxed_workspaces_for_thread(
+        &corrupt_db_root,
+        &core.state.store,
+        &corrupt_db_thread,
+    );
+    assert!(
+        river_pilot_harness::environment::is_path_inside_shared_workspace(&corrupt_db_ws).is_some(),
+        "unreadable team-sharing.sqlite must keep conservative workspace registration"
+    );
+
+    let corrupt_json_root = dir.path().join("corrupt-json-profile");
+    let corrupt_json_ws = dir.path().join("corrupt-json-ws");
+    fs_err::create_dir_all(&corrupt_json_root)?;
+    fs_err::create_dir_all(&corrupt_json_ws)?;
+    fs_err::write(
+        corrupt_json_root.join(super::SANDBOXED_CHECKOUTS_FILE),
+        b"{not valid json",
+    )?;
+    let mut corrupt_json_thread = leaf.clone();
+    corrupt_json_thread.parent = None;
+    corrupt_json_thread.cwd = corrupt_json_ws.to_string_lossy().into_owned();
+    super::refresh_sandboxed_workspaces_for_thread(
+        &corrupt_json_root,
+        &core.state.store,
+        &corrupt_json_thread,
+    );
+    assert!(
+        river_pilot_harness::environment::is_path_inside_shared_workspace(&corrupt_json_ws)
+            .is_some(),
+        "unreadable sandboxed-checkouts.json must keep conservative workspace registration"
+    );
+
+    let shared_deep_root = dir.path().join("shared-deep-profile");
+    let shared_deep_ws = dir.path().join("shared-deep-ws");
+    fs_err::create_dir_all(&shared_deep_root)?;
+    fs_err::create_dir_all(&shared_deep_ws)?;
+    let host = core.state.store.lock().host.clone();
+    let _ = TeamSharingDb::open(&shared_deep_root, &host)?.upsert_share(UpsertShareInput {
+        id: Some("deep-share".into()),
+        target_kind: ShareTargetKind::Thread,
+        target_id: root_tid,
+        host_ids: vec![host],
+        audience_kind: AudienceKind::Org,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: Vec::new(),
+    })?;
+    let mut deep_shared_leaf = leaf.clone();
+    deep_shared_leaf.cwd = shared_deep_ws.to_string_lossy().into_owned();
+    super::refresh_sandboxed_workspaces_for_thread(
+        &shared_deep_root,
+        &core.state.store,
+        &deep_shared_leaf,
+    );
+    assert!(
+        river_pilot_harness::environment::is_path_inside_shared_workspace(&shared_deep_ws)
+            .is_some(),
+        "deep >32-hop lineage with existing team-sharing.sqlite must keep conservative registration"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_restart_concurrent_share_revocation_never_admits_caller_user_turn() -> Result<()>
+{
+    let (root, core) = crate::session_tests::core()?;
+    let tid = Uuid::new_v4().to_string();
+    let priv_tid = Uuid::new_v4().to_string();
+    let share = {
+        let mut store = core.state.store.lock();
+        store.create(&tid, "Persistent External Race", workspace(root.path()))?;
+        store.create(
+            &priv_tid,
+            "TOP_SECRET_PRIVATE_TITLE",
+            workspace(root.path()),
+        )?;
+        store.set_flag(&priv_tid, "private", true)?;
+        let mut t = store.thread(&tid)?;
+        t.persistent = Some(crate::model::Persistence {
+            tick_secs: 3600,
+            failures: 0,
+            quiet_ticks: 0,
+            tick_backoff_max_minutes: None,
+            retry_after: None,
+            last_failure: None,
+        });
+        store.save_thread(&t)?;
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![store.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?
+    };
+    {
+        let mut store = core.state.store.lock();
+        let (orig, _) = store.enqueue_request(
+            &tid,
+            "Interrupted external persistent turn".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::ExternalTeam {
+                peer_id: "peer-1".into(),
+                share_id: share.id.clone(),
+                request_id: "ext-persist-revoke-race".into(),
+                email: None,
+                company_domain: None,
+                verified_org: true,
+            },
+            None,
+        )?;
+        store.claim_queued(&tid, Some(&orig.id))?;
+        store.event(&json!({
+            "kind": "modelItem",
+            "threadId": tid,
+            "item": {"type": "message", "id": orig.id, "role": "user", "content": [{"type": "input_text", "text": orig.prompt}]}
+        }))?;
+        store.event(
+            &json!({"kind": "status", "threadId": tid, "status": "running", "turn": true}),
+        )?;
+        let mut t = store.thread(&tid)?;
+        t.status = Status::Disconnected;
+        store.save_thread(&t)?;
+        store.restart = Some(crate::sleep::Restart {
+            at: "2026-12-16T00:00:00Z".into(),
+            down_secs: Some(30),
+            interrupted: vec![
+                crate::sleep::Interrupted {
+                    id: tid.clone(),
+                    title: "Persistent External Race".into(),
+                    requests: 1,
+                    resumed: true,
+                },
+                crate::sleep::Interrupted {
+                    id: priv_tid.clone(),
+                    title: "TOP_SECRET_PRIVATE_TITLE".into(),
+                    requests: 1,
+                    resumed: true,
+                },
+            ],
+        });
+    }
+    let revoke_hook = {
+        let core = core.clone();
+        let share_id = share.id.clone();
+        let runtime = tokio::runtime::Handle::current();
+        move || {
+            std::thread::spawn(move || {
+                runtime.block_on(crate::team_sharing::rpcs::revoke_live(&core, &share_id))
+            })
+            .join()
+            .expect("revoke_live thread")
+            .expect("revoke_live");
+        }
+    };
+    crate::sleep::AFTER_PERSISTENT_COUNTS
+        .with(|hook| *hook.borrow_mut() = Some(Box::new(revoke_hook)));
+    crate::sleep::resume_persistent(&core)?;
+    let _delivery_settled = core.state.agent.lock_delivery(&tid).await?;
+    assert_eq!(
+        core.state.agent.admissions(&tid),
+        0,
+        "concurrent share revocation during resume_persistent must admit 0 turns"
+    );
+    {
+        let store = core.state.store.lock();
+        let t = store.thread(&tid)?;
+        assert_eq!(
+            t.status,
+            Status::Idle,
+            "revoked persistent thread must stay Idle (not wedge in Running): {t:#?}"
+        );
+        assert!(
+            t.queue_paused && t.stopped_by_user,
+            "revocation pause must stand after concurrent resume_persistent: {t:#?}"
+        );
+        let queued = store.queued(Some(&tid))?;
+        assert!(
+            queued.is_empty(),
+            "revoked persistent thread must not receive a restart notice: {queued:?}"
+        );
+        let leaked_count: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM requests WHERE thread_id=?1 AND body LIKE '%TOP_SECRET_PRIVATE_TITLE%'",
+            [&tid],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            leaked_count, 0,
+            "revoked persistent thread must never record an unfiltered owner restart notice"
+        );
+        assert_eq!(
+            user_version(&store)?,
+            3,
+            "team-sharing fence (9) must drop while private-thread fence (3) stands"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_restart_refused_external_unwinds_running_to_idle() -> Result<()> {
+    let (root, core) = crate::session_tests::core()?;
+    let tid = Uuid::new_v4().to_string();
+    let share = {
+        let mut store = core.state.store.lock();
+        store.create(&tid, "Persistent DB Revoke Unwind", workspace(root.path()))?;
+        let mut t = store.thread(&tid)?;
+        t.persistent = Some(crate::model::Persistence {
+            tick_secs: 3600,
+            failures: 0,
+            quiet_ticks: 0,
+            tick_backoff_max_minutes: None,
+            retry_after: None,
+            last_failure: None,
+        });
+        store.save_thread(&t)?;
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![store.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?
+    };
+    let orig = {
+        let mut store = core.state.store.lock();
+        let (orig, _) = store.enqueue_request(
+            &tid,
+            "External work before restart".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::ExternalTeam {
+                peer_id: "peer-1".into(),
+                share_id: share.id.clone(),
+                request_id: "ext-persist-refuse-unwind".into(),
+                email: None,
+                company_domain: None,
+                verified_org: true,
+            },
+            None,
+        )?;
+        store.claim_queued(&tid, Some(&orig.id))?;
+        store.event(&json!({
+            "kind": "modelItem",
+            "threadId": tid,
+            "item": {"type": "message", "id": orig.id, "role": "user", "content": [{"type": "input_text", "text": orig.prompt}]}
+        }))?;
+        store.event(
+            &json!({"kind": "status", "threadId": tid, "status": "running", "turn": true}),
+        )?;
+        let mut t = store.thread(&tid)?;
+        t.status = Status::Disconnected;
+        store.save_thread(&t)?;
+        store.restart = Some(crate::sleep::Restart {
+            at: "2026-12-16T00:00:00Z".into(),
+            down_secs: Some(30),
+            interrupted: vec![crate::sleep::Interrupted {
+                id: tid.clone(),
+                title: t.title.clone(),
+                requests: 1,
+                resumed: true,
+            }],
+        });
+        orig
+    };
+    // DB-only revocation while daemon was down: `resume_persistent` reserves
+    // `Status::Running`, then `admit_turn` refuses (`HandOver::Refused`) and
+    // sets `queue_paused = true` on the persistent thread.
+    {
+        let mut db = TeamSharingDb::open(root.path(), &core.state.host)?;
+        db.revoke_share(&share.id)?;
+    }
+    crate::sleep::resume_persistent(&core)?;
+    let _delivery_settled = core.state.agent.lock_delivery(&tid).await?;
+    assert_eq!(core.state.agent.admissions(&tid), 0);
+    {
+        let store = core.state.store.lock();
+        assert_eq!(store.request_status(&tid, &orig.id)?["outcome"], "canceled");
+        let t = store.thread(&tid)?;
+        assert_eq!(
+            t.status,
+            Status::Idle,
+            "refused persistent external restart must unwind Status::Running back to Idle"
+        );
+        assert!(t.queue_paused);
+        assert!(t.sleep.is_none());
+        assert_eq!(user_version(&store)?, 2);
+    }
+
+    // Sub-case 2: revocation arrives AFTER reservation marked the persistent
+    // thread `Running` and BEFORE `admit_turn`, pausing the queue so `admit_turn`
+    // returns `Held` (`HandOver::Held`) with `stop_epoch` unchanged: `deliver`
+    // must still unwind `Status::Running` -> `Status::Idle` rather than wedging.
+    let tid2 = Uuid::new_v4().to_string();
+    let share2 = {
+        let mut store = core.state.store.lock();
+        store.create(
+            &tid2,
+            "Persistent Reserved Revoke Unwind",
+            workspace(root.path()),
+        )?;
+        let mut t = store.thread(&tid2)?;
+        t.persistent = Some(crate::model::Persistence {
+            tick_secs: 3600,
+            failures: 0,
+            quiet_ticks: 0,
+            tick_backoff_max_minutes: None,
+            retry_after: None,
+            last_failure: None,
+        });
+        store.save_thread(&t)?;
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid2.clone(),
+            host_ids: vec![store.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?
+    };
+    let peer_caller = Uuid::new_v4().to_string();
+    let (orig2, peer_req) = {
+        let mut store = core.state.store.lock();
+        store.create(&peer_caller, "Peer Caller", workspace(root.path()))?;
+        let (peer_req, _) = store.enqueue_request(
+            &tid2,
+            "Open peer caller work".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::Thread {
+                thread: peer_caller.clone(),
+            },
+            None,
+        )?;
+        store.claim_queued(&tid2, Some(&peer_req.id))?;
+        store.event(&json!({
+            "kind": "modelItem",
+            "threadId": tid2,
+            "item": {"type": "message", "id": peer_req.id, "role": "user", "content": [{"type": "input_text", "text": peer_req.prompt}]}
+        }))?;
+        let (orig, _) = store.enqueue_request(
+            &tid2,
+            "External work before reserved revoke".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::ExternalTeam {
+                peer_id: "peer-1".into(),
+                share_id: share2.id.clone(),
+                request_id: "ext-persist-held-unwind".into(),
+                email: None,
+                company_domain: None,
+                verified_org: true,
+            },
+            None,
+        )?;
+        store.claim_queued(&tid2, Some(&orig.id))?;
+        store.event(&json!({
+            "kind": "modelItem",
+            "threadId": tid2,
+            "item": {"type": "message", "id": orig.id, "role": "user", "content": [{"type": "input_text", "text": orig.prompt}]}
+        }))?;
+        store.event(
+            &json!({"kind": "status", "threadId": tid2, "status": "running", "turn": true}),
+        )?;
+        let mut t = store.thread(&tid2)?;
+        t.status = Status::Disconnected;
+        store.save_thread(&t)?;
+        store.restart = Some(crate::sleep::Restart {
+            at: "2026-12-16T00:00:01Z".into(),
+            down_secs: Some(30),
+            interrupted: vec![crate::sleep::Interrupted {
+                id: tid2.clone(),
+                title: t.title.clone(),
+                requests: 1,
+                resumed: true,
+            }],
+        });
+        (orig, peer_req)
+    };
+    {
+        let core_hook = core.clone();
+        let root_path = root.path().to_path_buf();
+        let share2_id = share2.id.clone();
+        crate::agent::gate_hook::install(
+            &tid2,
+            "send",
+            Box::new(move || {
+                let mut store = core_hook.state.store.lock();
+                crate::team_sharing::revoke_share_and_cancel_requests(
+                    &root_path, &mut store, &share2_id,
+                )
+                .expect("revoke_share_and_cancel_requests");
+            }),
+        );
+    }
+    crate::sleep::resume_persistent(&core)?;
+    let _delivery_settled2 = core.state.agent.lock_delivery(&tid2).await?;
+    assert_eq!(core.state.agent.admissions(&tid2), 0);
+    {
+        let store = core.state.store.lock();
+        assert_eq!(
+            store.request_status(&tid2, &orig2.id)?["outcome"],
+            "canceled"
+        );
+        assert_eq!(
+            store.request_status(&tid2, &peer_req.id)?["state"],
+            "active",
+            "unwinding a refused/held reservation must not settle unrelated open requests"
+        );
+        let t = store.thread(&tid2)?;
+        assert_eq!(
+            t.status,
+            Status::Idle,
+            "revocation after reservation (HandOver::Held) must unwind Status::Running back to Idle"
+        );
+        assert!(!t.active_turn);
+        assert!(t.queue_paused);
+        assert!(t.sleep.is_none());
+        assert_eq!(user_version(&store)?, 2);
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_notice_submit_respects_all_holds_and_never_clears_or_admits() -> Result<()> {
+    let (root, core) = crate::session_tests::core()?;
+    for hold_kind in [
+        "queue_paused",
+        "stopped_by_user",
+        "stopped_by_all",
+        "memory_hold",
+    ] {
+        let tid = Uuid::new_v4().to_string();
+        {
+            let mut store = core.state.store.lock();
+            store.create(&tid, hold_kind, workspace(root.path()))?;
+            let mut t = store.thread(&tid)?;
+            t.status = Status::Disconnected;
+            t.persistent = Some(crate::model::Persistence {
+                tick_secs: 3600,
+                failures: 0,
+                quiet_ticks: 0,
+                tick_backoff_max_minutes: None,
+                retry_after: None,
+                last_failure: None,
+            });
+            match hold_kind {
+                "queue_paused" => t.queue_paused = true,
+                "stopped_by_user" => t.stopped_by_user = true,
+                "stopped_by_all" => t.stopped_by_all = true,
+                "memory_hold" => t.memory_hold = true,
+                _ => unreachable!(),
+            }
+            store.save_thread(&t)?;
+        }
+        let epochs = core.state.agent.epochs(&tid);
+        let (_, handle) = crate::queue::submit(
+            &core,
+            &tid,
+            "Restart notice".into(),
+            Vec::new(),
+            Vec::new(),
+            crate::queue::Delivery::Queue,
+            crate::queue::RequestOrigin::Scheduled {
+                notice: crate::message::Notice::Restart {
+                    text: "Restart notice".into(),
+                },
+                request: None,
+            },
+            epochs,
+        )?;
+        handle.await??;
+        let _delivery_settled = core.state.agent.lock_delivery(&tid).await?;
+        assert_eq!(
+            core.state.agent.admissions(&tid),
+            0,
+            "Notice::Restart must admit 0 turns while {hold_kind} holds"
+        );
+        let store = core.state.store.lock();
+        let t = store.thread(&tid)?;
+        let still_held = match hold_kind {
+            "queue_paused" => t.queue_paused,
+            "stopped_by_user" => t.stopped_by_user,
+            "stopped_by_all" => t.stopped_by_all,
+            "memory_hold" => t.memory_hold,
+            _ => unreachable!(),
+        };
+        assert!(
+            still_held,
+            "Notice::Restart must never clear {hold_kind}: {t:#?}"
+        );
+        assert_eq!(
+            t.status,
+            Status::Disconnected,
+            "Notice::Restart must not flip held ({hold_kind}) thread to Running"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persistent_restart_without_hold_resumes_interrupted_thread() -> Result<()> {
+    let (root, core) = crate::session_tests::core()?;
+    let tid = Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        store.create(&tid, "Ordinary Persistent Thread", workspace(root.path()))?;
+        let mut t = store.thread(&tid)?;
+        t.persistent = Some(crate::model::Persistence {
+            tick_secs: 3600,
+            failures: 0,
+            quiet_ticks: 0,
+            tick_backoff_max_minutes: None,
+            retry_after: None,
+            last_failure: None,
+        });
+        store.save_thread(&t)?;
+        let (orig, _) = store.enqueue_request(
+            &tid,
+            "Interrupted owner work".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::User,
+            None,
+        )?;
+        store.claim_queued(&tid, Some(&orig.id))?;
+        store.event(&json!({
+            "kind": "modelItem",
+            "threadId": tid,
+            "item": {"type": "message", "id": orig.id, "role": "user", "content": [{"type": "input_text", "text": orig.prompt}]}
+        }))?;
+        store.event(
+            &json!({"kind": "status", "threadId": tid, "status": "running", "turn": true}),
+        )?;
+        let mut t = store.thread(&tid)?;
+        t.status = Status::Disconnected;
+        store.save_thread(&t)?;
+        store.restart = Some(crate::sleep::Restart {
+            at: "2026-12-16T00:00:00Z".into(),
+            down_secs: Some(30),
+            interrupted: vec![crate::sleep::Interrupted {
+                id: tid.clone(),
+                title: t.title.clone(),
+                requests: 1,
+                resumed: true,
+            }],
+        });
+    }
+    crate::sleep::resume_persistent(&core)?;
+    let _delivery_settled = core.state.agent.lock_delivery(&tid).await?;
+    assert_eq!(
+        core.state.agent.admissions(&tid),
+        1,
+        "ordinary interrupted persistent thread with no hold must resume through admit_turn"
+    );
+    {
+        let store = core.state.store.lock();
+        let t = store.thread(&tid)?;
+        assert_eq!(t.restart_notice_at.as_deref(), Some("2026-12-16T00:00:00Z"));
+        assert!(!t.queue_paused);
+    }
+
+    // Also verify a brand-new (non-rewritten) unrevoked external persistent
+    // restart notice built through the single-lock `submit_restart_notice` path
+    // inherits `Caller::ExternalTeam` and filters private/unshared titles.
+    let ext_tid = Uuid::new_v4().to_string();
+    let priv_tid = Uuid::new_v4().to_string();
+    let ext_share = {
+        let mut store = core.state.store.lock();
+        store.create(&ext_tid, "Unrevoked External", workspace(root.path()))?;
+        store.create(&priv_tid, "SECRET_PRIVATE_FRESH", workspace(root.path()))?;
+        store.set_flag(&priv_tid, "private", true)?;
+        let mut t = store.thread(&ext_tid)?;
+        t.persistent = Some(crate::model::Persistence {
+            tick_secs: 3600,
+            failures: 0,
+            quiet_ticks: 0,
+            tick_backoff_max_minutes: None,
+            retry_after: None,
+            last_failure: None,
+        });
+        store.save_thread(&t)?;
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: ext_tid.clone(),
+            host_ids: vec![store.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?
+    };
+    {
+        let mut store = core.state.store.lock();
+        let (orig_ext, _) = store.enqueue_request(
+            &ext_tid,
+            "Active external turn".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::ExternalTeam {
+                peer_id: "peer-1".into(),
+                share_id: ext_share.id.clone(),
+                request_id: "ext-fresh-notice".into(),
+                email: None,
+                company_domain: None,
+                verified_org: true,
+            },
+            None,
+        )?;
+        store.claim_queued(&ext_tid, Some(&orig_ext.id))?;
+        store.event(&json!({
+            "kind": "modelItem",
+            "threadId": ext_tid,
+            "item": {"type": "message", "id": orig_ext.id, "role": "user", "content": [{"type": "input_text", "text": orig_ext.prompt}]}
+        }))?;
+        // Keep thread Running so `submit_restart_notice` enqueues the fresh
+        // notice into `queued_messages` without claiming it.
+        store.event(
+            &json!({"kind": "status", "threadId": ext_tid, "status": "running", "turn": true}),
+        )?;
+        store.restart = Some(crate::sleep::Restart {
+            at: "2026-12-16T00:00:05Z".into(),
+            down_secs: Some(15),
+            interrupted: vec![
+                crate::sleep::Interrupted {
+                    id: ext_tid.clone(),
+                    title: "Unrevoked External".into(),
+                    requests: 1,
+                    resumed: true,
+                },
+                crate::sleep::Interrupted {
+                    id: priv_tid.clone(),
+                    title: "SECRET_PRIVATE_FRESH".into(),
+                    requests: 1,
+                    resumed: true,
+                },
+            ],
+        });
+    }
+    crate::sleep::resume_persistent(&core)?;
+    {
+        let store = core.state.store.lock();
+        let queued = store.queued(Some(&ext_tid))?;
+        assert_eq!(queued.len(), 1);
+        assert!(
+            !queued[0].prompt.contains("SECRET_PRIVATE_FRESH")
+                && !queued[0].prompt.contains(&priv_tid),
+            "fresh external restart notice leaked private thread: {}",
+            queued[0].prompt
+        );
+        let meta = store
+            .external_team_caller_for_request(&ext_tid, &queued[0].id)?
+            .expect("fresh external restart notice must inherit Caller::ExternalTeam");
+        assert_eq!(meta.caller.share_id, ext_share.id);
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_reservation_with_cached_idle_session_unwinds_and_admits_owner_message()
+-> Result<()> {
+    let (root, core) = crate::session_tests::core()?;
+    let tid = Uuid::new_v4().to_string();
+    let share = {
+        let mut store = core.state.store.lock();
+        store.create(&tid, "Cached Idle Session Thread", workspace(root.path()))?;
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![store.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?
+    };
+    // Cache an idle session handle on `tid`, as remains after any completed turn.
+    {
+        let thread = core.state.store.lock().thread(&tid)?;
+        core.state.agent.session(&core, &thread, None)?;
+        assert!(core.state.agent.has_session(&tid));
+    }
+    // Queue an external request ahead of an owner send, then revoke its share
+    // in the DB before the owner sends a queued message.
+    let ext = {
+        let mut store = core.state.store.lock();
+        let (ext, _) = store.enqueue_request(
+            &tid,
+            "Stale external request".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::ExternalTeam {
+                peer_id: "peer-1".into(),
+                share_id: share.id.clone(),
+                request_id: "ext-cached-idle-session".into(),
+                email: None,
+                company_domain: None,
+                verified_org: true,
+            },
+            None,
+        )?;
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.revoke_share(&share.id)?;
+        ext
+    };
+    let epochs = core.state.agent.epochs(&tid);
+    let (_, handle) = crate::queue::submit(
+        &core,
+        &tid,
+        "Owner message behind revoked external request".into(),
+        Vec::new(),
+        Vec::new(),
+        crate::queue::Delivery::Queue,
+        crate::queue::RequestOrigin::Send {
+            request: None,
+            from: None,
+        },
+        epochs,
+    )?;
+    // Delivery reserves `ext` (`Status::Running`), `admit_turn` refuses `ext`,
+    // `unwind_reserved_running` restores `Idle` despite the cached idle session,
+    // and `deliver` claims and admits the owner message.
+    let _ = handle.await?;
+    let _delivery_settled = core.state.agent.lock_delivery(&tid).await?;
+    assert_eq!(
+        core.state.store.lock().request_status(&tid, &ext.id)?["outcome"],
+        "canceled"
+    );
+    assert_eq!(
+        core.state.agent.admissions(&tid),
+        1,
+        "cached idle session must not prevent unwinding refused reservation and admitting the queued owner message"
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_reservation_unwind_rearms_persistent_tick_and_preserves_delegating() -> Result<()>
+{
+    let (root, core) = crate::session_tests::core()?;
+
+    // 1. Unpaused persistent thread with an armed tick: reserving an external
+    //    request marks it Running (dropping the tick); revoking before
+    //    `admit_turn` refuses the turn and must restore `Idle` AND re-arm the
+    //    persistent tick so the thread does not go permanently silent.
+    let ptid = Uuid::new_v4().to_string();
+    let pshare = {
+        let mut store = core.state.store.lock();
+        store.create(&ptid, "Persistent Armed Tick", workspace(root.path()))?;
+        let mut t = store.thread(&ptid)?;
+        t.persistent = Some(crate::model::Persistence {
+            tick_secs: 60,
+            failures: 0,
+            quiet_ticks: 0,
+            tick_backoff_max_minutes: None,
+            retry_after: None,
+            last_failure: None,
+        });
+        store.arm_tick(&mut t)?;
+        store.save_thread(&t)?;
+        assert!(
+            t.armed_tick(),
+            "sanity check: persistent tick must be armed"
+        );
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: ptid.clone(),
+            host_ids: vec![store.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?
+    };
+    {
+        let root_path = root.path().to_path_buf();
+        let host = core.state.host.clone();
+        let share_id = pshare.id.clone();
+        crate::agent::gate_hook::install(
+            &ptid,
+            "send",
+            Box::new(move || {
+                let mut db = TeamSharingDb::open(&root_path, &host).expect("open db");
+                db.revoke_share(&share_id).expect("revoke_share");
+            }),
+        );
+    }
+    let pepochs = core.state.agent.epochs(&ptid);
+    let (pext_id, phandle) = crate::queue::submit(
+        &core,
+        &ptid,
+        "External ask on ticking persistent thread".into(),
+        Vec::new(),
+        Vec::new(),
+        crate::queue::Delivery::Queue,
+        crate::queue::RequestOrigin::External {
+            caller: Caller::ExternalTeam {
+                peer_id: "peer-1".into(),
+                share_id: pshare.id.clone(),
+                request_id: "ext-tick-rearm".into(),
+                email: None,
+                company_domain: None,
+                verified_org: true,
+            },
+        },
+        pepochs,
+    )?;
+    phandle.await??;
+    let _psettled = core.state.agent.lock_delivery(&ptid).await?;
+    assert_eq!(core.state.agent.admissions(&ptid), 0);
+    {
+        let store = core.state.store.lock();
+        assert_eq!(
+            store.request_status(&ptid, &pext_id)?["outcome"],
+            "canceled"
+        );
+        let t = store.thread(&ptid)?;
+        assert_eq!(t.status, Status::Idle);
+        assert!(!t.queue_paused);
+        assert!(
+            t.armed_tick(),
+            "unwinding a refused reservation on an unpaused persistent thread must re-arm its tick: {t:#?}"
+        );
+    }
+
+    // 2. Delegating thread with an unfinished child and a queued "send after
+    //    turn" owner message: reserving a `Delivery::Steer` external request
+    //    marks it Running; revoking before `admit_turn` must unwind back to
+    //    `Status::Delegating` (NOT `Idle`) so the queued owner message stays
+    //    waiting while the child runs.
+    let dtid = Uuid::new_v4().to_string();
+    let child_tid = Uuid::new_v4().to_string();
+    let dshare = {
+        let mut store = core.state.store.lock();
+        store.create(&dtid, "Delegating Parent", workspace(root.path()))?;
+        store.create(&child_tid, "Delegated Child", workspace(root.path()))?;
+        let mut child = store.thread(&child_tid)?;
+        child.parent = Some(dtid.clone());
+        child.delegation = Some(crate::model::Delegation::Working);
+        store.save_thread(&child)?;
+        store.event(&json!({"kind": "status", "threadId": dtid, "status": "delegating"}))?;
+        let _ = store.enqueue_request(
+            &dtid,
+            "Owner message queued after delegation".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::User,
+            None,
+        )?;
+        let mut db = TeamSharingDb::open(root.path(), &store.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: dtid.clone(),
+            host_ids: vec![store.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: Vec::new(),
+        })?
+    };
+    {
+        let root_path = root.path().to_path_buf();
+        let host = core.state.host.clone();
+        let share_id = dshare.id.clone();
+        crate::agent::gate_hook::install(
+            &dtid,
+            "send",
+            Box::new(move || {
+                let mut db = TeamSharingDb::open(&root_path, &host).expect("open db");
+                db.revoke_share(&share_id).expect("revoke_share");
+            }),
+        );
+    }
+    let depochs = core.state.agent.epochs(&dtid);
+    let (dext_id, dhandle) = crate::queue::submit(
+        &core,
+        &dtid,
+        "External steer on delegating thread".into(),
+        Vec::new(),
+        Vec::new(),
+        crate::queue::Delivery::Steer,
+        crate::queue::RequestOrigin::External {
+            caller: Caller::ExternalTeam {
+                peer_id: "peer-1".into(),
+                share_id: dshare.id.clone(),
+                request_id: "ext-delegating-unwind".into(),
+                email: None,
+                company_domain: None,
+                verified_org: true,
+            },
+        },
+        depochs,
+    )?;
+    dhandle.await??;
+    let _dsettled = core.state.agent.lock_delivery(&dtid).await?;
+    assert_eq!(
+        core.state.agent.admissions(&dtid),
+        0,
+        "queued owner message must not start while delegating thread still has unfinished children"
+    );
+    {
+        let store = core.state.store.lock();
+        assert_eq!(
+            store.request_status(&dtid, &dext_id)?["outcome"],
+            "canceled"
+        );
+        let t = store.thread(&dtid)?;
+        assert_eq!(
+            t.status,
+            Status::Delegating,
+            "unwinding a refused reservation on a delegating thread must restore Status::Delegating: {t:#?}"
+        );
+        assert_eq!(store.queued(Some(&dtid))?.len(), 1);
+    }
 
     core.state.agent.shutdown();
     Ok(())

@@ -224,6 +224,17 @@ pub(crate) fn submit_as(
             ..
         }
     );
+    // A restart notice (`Notice::Restart`) is also scheduled by River Pilot,
+    // never the user's hand: it must respect holds (`queue_paused`,
+    // `stopped_by_user`, `stopped_by_all`, `memory_hold`) and never clear them.
+    let is_restart_notice = matches!(
+        &origin,
+        RequestOrigin::Scheduled {
+            notice: crate::message::Notice::Restart { .. },
+            ..
+        }
+    );
+    let respects_hold = automatic || is_restart_notice;
     #[cfg(test)]
     BEFORE_RESERVING.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
@@ -243,7 +254,7 @@ pub(crate) fn submit_as(
     let mut admission = state.agent.admit_unless_draining(id);
     let mut deferred = false;
     let team_cfg = state.config.lock().team_sharing;
-    let (message, dismissed_alerts, pick) = {
+    let (message, dismissed_alerts, pick, held) = {
         let mut store = state.store.lock();
         store.writable(id)?;
         let status = store.thread(id)?.status;
@@ -278,10 +289,15 @@ pub(crate) fn submit_as(
                 (message, alerts)
             }
             RequestOrigin::Scheduled { notice, request } => {
-                // River Pilot's own ask never reopens a thread the user retired:
-                // checked under the lock the enqueue takes, so a retirement
-                // a moment before does not race it.
-                if request.is_some() && store.thread(id)?.placement == Placement::Retired {
+                // River Pilot's own ask or restart notice never reopens a thread
+                // the user retired: checked under the lock the enqueue takes, so
+                // a retirement a moment before does not race it.
+                if (request.is_some() || is_restart_notice)
+                    && store.thread(id)?.placement == Placement::Retired
+                {
+                    return Ok((String::new(), core.runtime().spawn(async { Ok(()) })));
+                }
+                if is_restart_notice && store.current_request_is_canceled_external_team(id)? {
                     return Ok((String::new(), core.runtime().spawn(async { Ok(()) })));
                 }
                 // One ask per request id, for good: queued, delivered, or
@@ -392,11 +408,11 @@ pub(crate) fn submit_as(
         let pick = match delivery {
             Delivery::Queue | Delivery::QueueAfterTurn => Pick::Next,
             Delivery::Steer if from_user => Pick::Steer,
-            Delivery::Steer | Delivery::Now if automatic => Pick::Automatic(message.id.clone()),
+            Delivery::Steer | Delivery::Now if respects_hold => Pick::Automatic(message.id.clone()),
             Delivery::Steer | Delivery::Now => Pick::Request(message.id.clone()),
         };
         let held = store.held(id)?;
-        if (!automatic || !held)
+        if (!respects_hold || !held)
             && (!status.busy() || (status == Status::Delegating && delivery != Delivery::Queue))
         {
             let guard = state.agent.try_lock_delivery(id);
@@ -420,7 +436,7 @@ pub(crate) fn submit_as(
                 }
             }
         }
-        (message, dismissed_alerts, pick)
+        (message, dismissed_alerts, pick, held)
     };
     for item in dismissed_alerts {
         core.emit(
@@ -457,10 +473,189 @@ pub(crate) fn submit_as(
             hook();
         }
     });
+    if respects_hold && held {
+        return Ok((message.id, core.runtime().spawn(async { Ok(()) })));
+    }
     let delivered = deliver(
         core, id, pick, delivery, reserved, deferred, by_user, epochs,
     );
     Ok((message.id, delivered))
+}
+
+fn persistent_thread_eligible_locked(
+    store: &Store,
+    agent: &crate::agent::Agent,
+    id: &str,
+    host: &str,
+    epochs: crate::agent::Epochs,
+) -> Result<Option<crate::model::Thread>> {
+    let Some(current) = store.find_thread(id)? else {
+        return Ok(None);
+    };
+    if !store.owns(&current)
+        || current.deleted
+        || current.moved_to.is_some()
+        || current.host != host
+        || current.placement == Placement::Retired
+        || store.held(id)?
+        || agent.stop_epoch(id) != epochs.stops
+        || agent.kill_epoch(id) != epochs.kills
+    {
+        return Ok(None);
+    }
+    Ok(Some(current))
+}
+
+/// Checks under the store lock whether persistent thread `id` is still unheld
+/// and unstopped (used when `resume_persistent` runs without a restart notice).
+pub(crate) fn persistent_thread_eligible(
+    core: &Core,
+    id: &str,
+    host: &str,
+    epochs: crate::agent::Epochs,
+) -> Result<bool> {
+    let store = core.state.store.lock();
+    Ok(persistent_thread_eligible_locked(&store, &core.state.agent, id, host, epochs)?.is_some())
+}
+
+/// Submits or rewrites a persistent thread's restart notice in a single store
+/// critical section: re-reads the live thread, holds, and carried external
+/// caller under the store lock; skips held, stopped, retired, or moved threads
+/// without clearing holds or building an unfiltered owner notice; skips the
+/// notice itself if the thread's current request is a canceled external-team
+/// request (avoiding unfiltered owner fallback without permanently blocking
+/// later owner `advance`/`wake_peer` once the user releases the hold); and
+/// otherwise rewrites an unread restart notice or enqueues and reserves the
+/// new one.
+///
+/// Returns `Ok(true)` when the thread remained eligible (so `resume_persistent`
+/// may proceed with `advance` and `wake_peer`), or `Ok(false)` when skipped.
+pub(crate) fn submit_restart_notice(
+    core: &Core,
+    id: &str,
+    host: &str,
+    restart_at: &str,
+    should_send: impl FnOnce(&crate::model::Thread) -> bool,
+    build_text: impl FnOnce(&Store, bool) -> Result<String>,
+    epochs: crate::agent::Epochs,
+) -> Result<bool> {
+    let state = &core.state;
+    let mut admission = state.agent.admit_unless_draining(id);
+    let mut reserved = None;
+    let mut deferred = false;
+    let dismissed_alerts = {
+        let mut store = state.store.lock();
+        let Some(current) =
+            persistent_thread_eligible_locked(&store, &state.agent, id, host, epochs)?
+        else {
+            return Ok(false);
+        };
+        if store.current_request_is_canceled_external_team(id)? {
+            return Ok(true);
+        }
+        let unread = store.queued(Some(id))?.into_iter().find(|message| {
+            message.state == QueueState::Queued
+                && matches!(
+                    message.message,
+                    Some(crate::message::Message::Notice {
+                        notice: crate::message::Notice::Restart { .. }
+                    })
+                )
+        });
+        if let Some(mut message) = unread {
+            let is_external = store.carried_external_team_caller(id)?.is_some()
+                || store
+                    .external_team_caller_for_request(id, &message.id)?
+                    .is_some();
+            let text = build_text(&store, is_external)?;
+            message.prompt = text.clone();
+            message.message = Some(crate::message::Message::Notice {
+                notice: crate::message::Notice::Restart { text },
+            });
+            store.atomically("rewrite_restart_notice", |store| {
+                store.save_queued(&message)?;
+                let mut woken = store.thread(id)?;
+                if woken.armed_tick() {
+                    woken.sleep = None;
+                }
+                woken.restart_notice_at = Some(restart_at.to_owned());
+                store.save_thread(&woken)?;
+                Ok(())
+            })?;
+            return Ok(true);
+        }
+        if !should_send(&current) {
+            return Ok(true);
+        }
+        store.writable(id)?;
+        let carried_external = store.carried_external_team_caller(id)?;
+        let text = build_text(&store, carried_external.is_some())?;
+        let (_, mut dismissed_alerts) = store.enqueue_request_with(
+            id,
+            text.clone(),
+            Vec::new(),
+            Vec::new(),
+            carried_external.unwrap_or(crate::delegation::Caller::User),
+            None,
+            EnqueueFields {
+                scheduled: true,
+                message: Some(crate::message::Message::Notice {
+                    notice: crate::message::Notice::Restart { text },
+                }),
+                ..Default::default()
+            },
+        )?;
+        for item in &mut dismissed_alerts {
+            store.set_item_seq(item)?;
+        }
+        let mut noticed = store.thread(id)?;
+        noticed.restart_notice_at = Some(restart_at.to_owned());
+        store.save_thread(&noticed)?;
+        if !current.status.busy() {
+            let guard = state.agent.try_lock_delivery(id);
+            match admission.take() {
+                Some(taken) => {
+                    if let Some(guard) = guard
+                        && let Some(next) = store.claim(id, &Pick::Next)?
+                    {
+                        reserved = Some((next, guard, taken, state.agent.admissions(id)));
+                    }
+                }
+                None => deferred = true,
+            }
+        }
+        dismissed_alerts
+    };
+    for item in dismissed_alerts {
+        core.emit(
+            "river-pilot-event",
+            json!({"kind":"item","threadId":id,"item":item}),
+        )?;
+    }
+    if reserved.is_some() {
+        crate::agent::emit_unless_stopped(
+            core,
+            id,
+            epochs.stops,
+            RuntimeEvent::Status {
+                status: Status::Running,
+                turn: true,
+                failed_on: None,
+            },
+        );
+    }
+    emit(core, id)?;
+    drop(deliver(
+        core,
+        id,
+        Pick::Next,
+        Delivery::Queue,
+        reserved,
+        deferred,
+        false,
+        epochs,
+    ));
+    Ok(true)
 }
 
 /// The `/name` mentions in a peer request, resolved the way the composer
@@ -1004,24 +1199,23 @@ fn deliver(
                 match hand_over(&core, &message, stop_first, epochs).await? {
                     HandOver::Accepted => {}
                     HandOver::Refused => {
-                        // A revoked external request was dropped without pausing
-                        // the queue. If a reservation marked the thread Running
-                        // before delivery and no turn ran, unwind that Running
-                        // state back to Idle BEFORE claiming the next queued
-                        // message (since `claim(Pick::Next)` skips busy threads).
+                        // A revoked external request was dropped (and on a
+                        // persistent thread its queue was paused so the
+                        // eventual Idle does not arm a Caller::User tick). If a
+                        // reservation marked the thread Running before delivery
+                        // and no turn ran, unwind Running -> Idle BEFORE
+                        // claiming the next queued message (since
+                        // `claim(Pick::Next)` skips busy threads).
                         if let Some(at) = reserved_at.take()
                             && state.agent.admissions(&id) == at
                         {
-                            crate::agent::emit_unless_stopped(
+                            state.agent.unwind_reserved_running(
                                 &core,
                                 &id,
                                 epochs.stops,
-                                crate::model::RuntimeEvent::Status {
-                                    status: Status::Idle,
-                                    turn: false,
-                                    failed_on: None,
-                                },
-                            );
+                                at,
+                                &guard,
+                            )?;
                         }
                         if stopped() {
                             break;
@@ -1045,14 +1239,31 @@ fn deliver(
                         // turn admitted in between (a peer wake's) keeps the
                         // mark; it is that turn's. Under the store's lock, where
                         // the gate counts admissions.
-                        if let Some(at) = reserved_at
-                            && state.agent.stop_epoch(&id) != epochs.stops
-                        {
-                            let store = state.store.lock();
-                            let mut thread = store.thread(&id)?;
-                            if thread.interrupted_by_all && state.agent.admissions(&id) == at {
-                                thread.interrupted_by_all = false;
-                                store.save_thread(&thread)?;
+                        if let Some(at) = reserved_at {
+                            if state.agent.stop_epoch(&id) != epochs.stops {
+                                let store = state.store.lock();
+                                let mut thread = store.thread(&id)?;
+                                if thread.interrupted_by_all && state.agent.admissions(&id) == at {
+                                    thread.interrupted_by_all = false;
+                                    store.save_thread(&thread)?;
+                                }
+                            } else if state.agent.admissions(&id) == at
+                                && state
+                                    .store
+                                    .lock()
+                                    .current_request_is_canceled_external_team(&id)?
+                            {
+                                // Concurrent revocation paused a persistent
+                                // thread after reservation marked it Running:
+                                // no Stop is coming to settle it, so unwind
+                                // Running -> Idle.
+                                state.agent.unwind_reserved_running(
+                                    &core,
+                                    &id,
+                                    epochs.stops,
+                                    at,
+                                    &guard,
+                                )?;
                             }
                         }
                         break;
@@ -1105,8 +1316,8 @@ enum HandOver {
 
 /// Hands one claimed message to the thread's session, returning `Accepted`
 /// once the session took it, `Refused` when an external-team request was
-/// dropped without pausing the queue, or `Held` after returning the message to
-/// the queue and pausing it.
+/// dropped (pausing the queue on persistent threads), or `Held` after
+/// returning the message to the queue and pausing it.
 async fn hand_over(
     core: &Core,
     message: &QueuedMessage,

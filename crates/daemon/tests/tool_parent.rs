@@ -765,28 +765,64 @@ fn pending(pid: i32) -> u64 {
         .fold(0, |all, mask| all | mask)
 }
 
-/// Proves the production Linux `posix_spawn` helper (`river-pilot-daemon
-/// --river-pilot-no-exec-sandbox`) applies Landlock `LANDLOCK_ACCESS_FS_EXECUTE`
-/// in-place without forking the daemon, letting unshared `git` run while
-/// denying execution inside a registered shared workspace with EACCES.
+/// Proves the Linux cached-ruleset `pre_exec` path applies Landlock
+/// `LANDLOCK_ACCESS_FS_EXECUTE` directly on the pinned target (even when
+/// `tool_parent::set_program` is active), denies execution inside a registered
+/// shared workspace with EACCES, rebuilds when a new sibling executable is
+/// created directly beside the shared workspace after the first spawn, and
+/// lets unshared `git` run.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn linux_no_exec_helper_blocks_shared_exec_via_posix_spawn() -> Result<()> {
+async fn linux_cached_landlock_ruleset_blocks_shared_exec_and_rebuilds_on_new_sibling() -> Result<()>
+{
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
+
+    const CHILD_ENV: &str = "RIVER_PILOT_TEST_TOOL_PARENT_LANDLOCK_CHILD";
 
     if river_pilot_harness::environment::kernel_no_exec_supported().is_err() {
         return Ok(());
     }
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // Isolate `XDG_RUNTIME_DIR` / `RIVER_PILOT_TEST_USER_RUNTIME_DIR` in a
+        // fresh child so this test never contends on the live user's
+        // `/run/user/<uid>/river-pilot-landlock.lock`.
+        let rt = tempfile::tempdir()?;
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "linux_cached_landlock_ruleset_blocks_shared_exec_and_rebuilds_on_new_sibling",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("XDG_RUNTIME_DIR", rt.path())
+                .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", rt.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed;"),
+            "isolated Landlock child failed or matched 0 tests:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
+
     let daemon = PathBuf::from(env!("CARGO_BIN_EXE_river-pilot-daemon"));
     river_pilot_harness::tool_parent::set_program(daemon);
 
     let dir = tempfile::tempdir()?;
     let shared_ws = dir.path().join("shared-ws");
     let wrapper_dir = dir.path().join("wrapper-dir");
+    let compat_runtime = dir.path().join("compat-runtime");
     let marker = dir.path().join("marker");
     fs_err::create_dir_all(&shared_ws)?;
     fs_err::create_dir_all(&wrapper_dir)?;
+    fs_err::create_dir_all(&compat_runtime)?;
     river_pilot_harness::environment::register_shared_workspace(&shared_ws);
 
     let payload = shared_ws.join("payload");
@@ -802,24 +838,25 @@ async fn linux_no_exec_helper_blocks_shared_exec_via_posix_spawn() -> Result<()>
     let mut blocked = river_pilot_harness::environment::grouped(&wrapper_git).await?;
     assert_eq!(
         blocked.as_std_mut().get_program(),
-        PathBuf::from(env!("CARGO_BIN_EXE_river-pilot-daemon")).as_os_str(),
-        "production daemon path must launch via tool_parent posix_spawn helper"
+        wrapper_git.as_os_str(),
+        "Linux no-exec confinement must run the pinned target directly via cached-ruleset pre_exec"
     );
     let out = blocked
         .arg(&payload)
         .output(None, river_pilot_harness::environment::Leftovers::Kill)
         .await?;
-    assert!(!out.status.success(), "helper must block shared payload");
+    assert!(!out.status.success(), "sandbox must block shared payload");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("Permission denied") || out.status.code() == Some(126),
-        "expected EACCES via Landlock helper, got status={} stderr={stderr}",
+        "expected EACCES via cached Landlock ruleset, got status={} stderr={stderr}",
         out.status
     );
     assert!(!marker.exists(), "shared payload must never run");
 
-    // Regular-file executable sitting directly beside `shared_ws` in its
-    // parent directory must stay executable through the `posix_spawn` helper.
+    // Regular-file executable created directly beside `shared_ws` AFTER the
+    // first spawn must trigger a cache rebuild on ancestor mtime/entry change
+    // and execute cleanly.
     let sibling_exec = dir.path().join("sibling-exec");
     fs_err::write(&sibling_exec, "#!/bin/sh\necho sibling-ok\n")?;
     fs_err::set_permissions(&sibling_exec, std::fs::Permissions::from_mode(0o755))?;
@@ -831,7 +868,7 @@ async fn linux_no_exec_helper_blocks_shared_exec_via_posix_spawn() -> Result<()>
     assert!(
         sibling_out.status.success()
             && String::from_utf8_lossy(&sibling_out.stdout).trim() == "sibling-ok",
-        "regular-file executable directly beside shared ws must run via helper: {}",
+        "regular-file executable created beside shared ws after first spawn must run: {}",
         String::from_utf8_lossy(&sibling_out.stderr)
     );
 
@@ -843,8 +880,54 @@ async fn linux_no_exec_helper_blocks_shared_exec_via_posix_spawn() -> Result<()>
         .await?;
     assert!(
         ok.status.success(),
-        "git --version must succeed via Landlock helper: {}",
+        "git --version must succeed via cached Landlock ruleset: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
+
+    // Upgrade compatibility: an already-running pre-upgrade Linux daemon that
+    // invokes `--river-pilot-no-exec-sandbox` on the updated binary must still
+    // block shared payloads and fail closed when the Landlock lock is unusable.
+    let compat_blocked = tokio::process::Command::new(env!("CARGO_BIN_EXE_river-pilot-daemon"))
+        .arg(river_pilot_harness::tool_parent::NO_EXEC_FLAG)
+        .arg("--")
+        .arg(&wrapper_git)
+        .arg(&payload)
+        .env("RIVER_PILOT_NO_EXEC_DENY_COUNT", "1")
+        .env("RIVER_PILOT_NO_EXEC_DENY_0", &shared_ws)
+        .env("XDG_RUNTIME_DIR", &compat_runtime)
+        .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", &compat_runtime)
+        .output()
+        .await?;
+    assert!(
+        !compat_blocked.status.success() && !marker.exists(),
+        "legacy --river-pilot-no-exec-sandbox compat handler must block shared payload"
+    );
+    let bad_runtime = dir.path().join("bad-runtime");
+    fs_err::create_dir_all(&bad_runtime)?;
+    fs_err::create_dir(bad_runtime.join("river-pilot-landlock.lock"))?;
+    let compat_marker = dir.path().join("compat-fail-closed-marker");
+    let compat_probe = dir.path().join("compat-probe");
+    fs_err::write(
+        &compat_probe,
+        format!("#!/bin/sh\ntouch '{}'\n", compat_marker.display()),
+    )?;
+    fs_err::set_permissions(&compat_probe, std::fs::Permissions::from_mode(0o755))?;
+    let compat_fail = tokio::process::Command::new(env!("CARGO_BIN_EXE_river-pilot-daemon"))
+        .arg(river_pilot_harness::tool_parent::NO_EXEC_FLAG)
+        .arg("--")
+        .arg(&compat_probe)
+        .env("RIVER_PILOT_NO_EXEC_DENY_COUNT", "1")
+        .env("RIVER_PILOT_NO_EXEC_DENY_0", &shared_ws)
+        .env("XDG_RUNTIME_DIR", &bad_runtime)
+        .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", &bad_runtime)
+        .output()
+        .await?;
+    assert_eq!(
+        compat_fail.status.code(),
+        Some(126),
+        "legacy compat handler must fail closed when lock cannot be opened: {}",
+        String::from_utf8_lossy(&compat_fail.stderr)
+    );
+    assert!(!compat_marker.exists());
     Ok(())
 }

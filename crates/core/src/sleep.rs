@@ -1023,7 +1023,7 @@ pub fn check_due(core: &Core) {
     }
 }
 
-/// Wakes every unpaused persistent thread once after a launch: the restart
+/// Wakes every unheld persistent thread once after a launch: the restart
 /// notice starts its turn, and the queued requests and peer events that
 /// reached it before the restart ride along.
 pub fn resume_persistent(core: &Core) -> Result<()> {
@@ -1061,100 +1061,55 @@ pub fn resume_persistent(core: &Core) -> Result<()> {
     {
         let id = &thread.id;
         let epochs = counts[id];
-        if let Some(restart) = &restart {
-            let mid_turn = restart.interrupted.iter().any(|thread| &thread.id == id);
-            let is_external = state
-                .store
-                .lock()
-                .carried_external_team_caller(id)?
-                .is_some();
-            let text = if is_external {
-                // Filter BOTH restricted AND unrelated unshared threads out of
-                // external restart notices using the recipient's exact external
-                // read scope (`external_team_readable_threads`).
-                let store = state.store.lock();
-                let allowed = store.external_team_readable_threads(id)?;
-                let visible_persistent: Vec<Thread> = persistent
-                    .iter()
-                    .filter(|t| allowed.contains(&t.id))
-                    .cloned()
-                    .collect();
-                let filtered_restart = Restart {
-                    at: restart.at.clone(),
-                    down_secs: restart.down_secs,
-                    interrupted: restart
-                        .interrupted
-                        .iter()
-                        .filter(|item| allowed.contains(&item.id))
-                        .cloned()
-                        .collect(),
-                };
-                restart_notice(&filtered_restart, &visible_persistent, id)
-            } else {
-                restart_notice(restart, &persistent, id)
-            };
-            let rewritten = {
-                let mut store = state.store.lock();
-                let unread = store.queued(Some(id))?.into_iter().find(|message| {
-                    message.state == crate::queue::QueueState::Queued
-                        && matches!(
-                            message.message,
-                            Some(Message::Notice {
-                                notice: Notice::Restart { .. }
-                            })
-                        )
-                });
-                match unread {
-                    Some(mut message) => {
-                        message.prompt = text.clone();
-                        message.message = Some(Message::Notice {
-                            notice: Notice::Restart { text: text.clone() },
-                        });
-                        store.atomically("rewrite_restart_notice", |store| {
-                            store.save_queued(&message)?;
-                            let mut woken = store.thread(id)?;
-                            if woken.armed_tick() {
-                                woken.sleep = None;
-                                store.save_thread(&woken)?;
-                            }
-                            Ok(())
-                        })?;
-                        true
+        let eligible = if let Some(restart) = &restart {
+            crate::queue::submit_restart_notice(
+                core,
+                id,
+                &host,
+                &restart.at,
+                |current| {
+                    let mid_turn = restart.interrupted.iter().any(|item| &item.id == id);
+                    mid_turn || !recently_noticed(current.restart_notice_at.as_deref(), &restart.at)
+                },
+                |store, is_external| {
+                    if is_external {
+                        // Filter BOTH restricted AND unrelated unshared threads
+                        // out of external restart notices using the recipient's
+                        // exact external read scope (`external_team_readable_threads`).
+                        let allowed = store.external_team_readable_threads(id)?;
+                        let visible_persistent: Vec<Thread> = persistent
+                            .iter()
+                            .filter(|t| allowed.contains(&t.id))
+                            .cloned()
+                            .collect();
+                        let filtered_restart = Restart {
+                            at: restart.at.clone(),
+                            down_secs: restart.down_secs,
+                            interrupted: restart
+                                .interrupted
+                                .iter()
+                                .filter(|item| allowed.contains(&item.id))
+                                .cloned()
+                                .collect(),
+                        };
+                        Ok(restart_notice(&filtered_restart, &visible_persistent, id))
+                    } else {
+                        Ok(restart_notice(restart, &persistent, id))
                     }
-                    None => false,
-                }
-            };
-            let send = !rewritten
-                && (mid_turn
-                    || !recently_noticed(thread.restart_notice_at.as_deref(), &restart.at));
-            if send {
-                crate::queue::submit(
-                    core,
-                    id,
-                    text.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    crate::queue::Delivery::Queue,
-                    crate::queue::RequestOrigin::Scheduled {
-                        notice: Notice::Restart { text },
-                        request: None,
-                    },
-                    epochs,
-                )
-                .with_context(|| format!("Sending persistent thread {id} the restart notice"))?;
-            }
-            if rewritten || send {
-                let store = state.store.lock();
-                let mut noticed = store.thread(id)?;
-                noticed.restart_notice_at = Some(restart.at.clone());
-                store.save_thread(&noticed)?;
-            }
+                },
+                epochs,
+            )
+            .with_context(|| format!("Sending persistent thread {id} the restart notice"))?
+        } else {
+            crate::queue::persistent_thread_eligible(core, id, &host, epochs)?
+        };
+        if eligible {
+            crate::queue::advance(core, id, None, crate::queue::Delivery::Queue, epochs);
+            state
+                .agent
+                .wake_peer(core, id)
+                .with_context(|| format!("Waking persistent thread {id} after restart"))?;
         }
-        crate::queue::advance(core, id, None, crate::queue::Delivery::Queue, epochs);
-        state
-            .agent
-            .wake_peer(core, id)
-            .with_context(|| format!("Waking persistent thread {id} after restart"))?;
         #[cfg(test)]
         AFTER_PERSISTENT_THREAD.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {

@@ -42,18 +42,19 @@ use nix::{
 /// The argument that starts an executable as a tool parent.
 pub const FLAG: &str = "--river-pilot-tool-parent";
 
-/// Linux-only helper mode: applies Landlock `EXECUTE | REFER` rules on the
-/// filesystem complement of the shared-workspace deny roots named in
-/// `NO_EXEC_DENY_ENV` and `exec`s the target command, letting the daemon launch
-/// sandboxed `git`/`gh`/`ssh` via `posix_spawn` instead of `fork` + `pre_exec`.
+/// Legacy Linux upgrade compatibility flag for an already-running daemon
+/// started before cached-ruleset `pre_exec` replaced per-spawn helper launches
+/// (`installer/src/bundle.rs` can replace the executable on disk while a Linux
+/// daemon is still running). New launches never invoke this flag; remove one
+/// release after the Linux installer restarts the running daemon on upgrade.
 #[cfg(target_os = "linux")]
 pub const NO_EXEC_FLAG: &str = "--river-pilot-no-exec-sandbox";
 #[cfg(target_os = "linux")]
-pub(crate) const NO_EXEC_DENY_COUNT_ENV: &str = "RIVER_PILOT_NO_EXEC_DENY_COUNT";
+const NO_EXEC_DENY_COUNT_ENV: &str = "RIVER_PILOT_NO_EXEC_DENY_COUNT";
 #[cfg(target_os = "linux")]
-pub(crate) const NO_EXEC_DENY_ENV: &str = "RIVER_PILOT_NO_EXEC_DENY_";
+const NO_EXEC_DENY_ENV: &str = "RIVER_PILOT_NO_EXEC_DENY_";
 #[cfg(target_os = "linux")]
-pub(crate) const NO_EXEC_ARG0_ENV: &str = "RIVER_PILOT_NO_EXEC_ARG0";
+const NO_EXEC_ARG0_ENV: &str = "RIVER_PILOT_NO_EXEC_ARG0";
 
 /// How many arguments the command the parent runs has, and the prefix of
 /// the variable that holds each, numbered from 0: in the environment rather
@@ -97,7 +98,7 @@ static PENDING: AtomicI32 = AtomicI32::new(0);
 pub fn run_or_enable() {
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(NO_EXEC_FLAG)) {
-        std::process::exit(run_no_exec_sandbox());
+        std::process::exit(run_no_exec_sandbox_compat());
     }
     if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(FLAG)) {
         std::process::exit(parent());
@@ -107,8 +108,11 @@ pub fn run_or_enable() {
     }
 }
 
+/// Legacy Linux upgrade compatibility handler for `--river-pilot-no-exec-sandbox`.
+/// Remove one release after the Linux installer restarts the running daemon on
+/// upgrade.
 #[cfg(target_os = "linux")]
-fn run_no_exec_sandbox() -> i32 {
+fn run_no_exec_sandbox_compat() -> i32 {
     use std::os::unix::process::CommandExt as _;
     let args: Vec<OsString> = std::env::args_os().collect();
     if args.len() < 4 || args[2] != "--" {
@@ -131,13 +135,13 @@ fn run_no_exec_sandbox() -> i32 {
         denies.push(PathBuf::from(path));
     }
     let arg0 = std::env::var_os(NO_EXEC_ARG0_ENV);
-    if let Err(err) = crate::environment::apply_linux_landlock_no_exec_denies(&denies) {
+    if let Err(err) = crate::environment::apply_linux_landlock_no_exec_denies_compat(&denies) {
         eprintln!("river-pilot no-exec sandbox: failed to apply Landlock rules: {err}");
         return 126;
     }
     #[expect(
         clippy::disallowed_methods,
-        reason = "tool machinery: no-exec sandbox helper execs the validated target binary"
+        reason = "tool machinery: legacy no-exec upgrade-compat helper execs the validated target binary"
     )]
     let mut cmd = std::process::Command::new(&args[3]);
     if let Some(name) = arg0 {
