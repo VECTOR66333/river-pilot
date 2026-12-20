@@ -1092,6 +1092,46 @@ pub fn presets() -> &'static [Preset] {
     &PRESETS
 }
 
+/// Whether `url` targets a built-in preset's hosted HTTPS service origin
+/// (derived from the shipped presets' service endpoints so no host is
+/// hard-coded in Rust and third-party user-configured endpoints never receive
+/// the client `User-Agent`).
+pub(crate) fn is_preset_service_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || parsed.port().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    presets().iter().any(|preset| {
+        [
+            preset.oauth.as_ref().map(|oauth| oauth.issuer.as_str()),
+            preset.offer.as_ref().map(|offer| offer.url.as_str()),
+            preset.sharing.as_ref().map(|sharing| sharing.url.as_str()),
+            preset.limits.as_ref().map(|limits| limits.url.as_str()),
+            preset
+                .billing
+                .as_ref()
+                .map(|billing| billing.account_url.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|candidate| !candidate.is_empty())
+        .filter_map(|candidate| reqwest::Url::parse(candidate).ok())
+        .any(|preset_url| {
+            preset_url.scheme() == "https"
+                && preset_url.port().is_none()
+                && preset_url.host_str().is_some_and(|preset_host| {
+                    host.eq_ignore_ascii_case(preset_host.trim_end_matches('.'))
+                })
+        })
+    })
+}
+
 pub fn preset(id: &str) -> Option<&'static Preset> {
     presets().iter().find(|preset| preset.id == id)
 }

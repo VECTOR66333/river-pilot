@@ -59,7 +59,8 @@ private struct FoundResults: View {
         }
         let results = SearchResults(
             query, threads: Fleet.threads(
-                hosts: store.hosts, backlog: true, orderingHost: model.orderingHost, preferredOrderingHost: model.unifiedOrderingHost),
+                hosts: store.hosts, backlog: true, orderingHost: model.orderingHost,
+                preferredOrderingHost: model.unifiedOrderingHost, liveHosts: ThreadIndicators.liveHosts(store)),
             documents: model.documents.documents(store: store), pullRequests: model.dashboard.pullRequests(store: store), history: history)
         VStack(alignment: .leading, spacing: 0) {
             if results.isEmpty {
@@ -71,7 +72,11 @@ private struct FoundResults: View {
             }
             section("Threads", results.threads) { thread in
                 Button { model.push(.thread(thread.key)) } label: {
-                    FleetRow(thread: thread, detail: detail(thread), chevron: true, plain: true)
+                    let connection = ThreadIndicators.connectionLabel(store: store, host: thread.hostId)
+                    AtDeadline(date: store.silentAt[thread.hostId]) { silent in
+                        let mark = ThreadMark(thread.thread, alerts: thread.alerts, children: thread.childWork, silent: silent, live: connection == nil)
+                        FleetRow(thread: thread, detail: detail(thread, connection: connection), chevron: true, plain: true, mark: mark)
+                    }
                 }
                 .buttonStyle(.plain)
             }
@@ -115,9 +120,9 @@ private struct FoundResults: View {
     private func matches(_ text: String?) -> Bool { SearchResults.matches(text, query) }
 
     /// Its warp and what it is doing, and the folder when only that matched.
-    private func detail(_ thread: FleetThread) -> String {
+    private func detail(_ thread: FleetThread, connection: String?) -> String {
         let folder = matches(thread.thread.title) || matches(thread.warpName) ? nil : thread.folder
-        return [thread.warpName, folder, thread.activity.label ?? (thread.thread.placement == .backlog ? "In the backlog" : nil)]
+        return [thread.warpName, folder, connection ?? thread.activity.label ?? (thread.thread.placement == .backlog ? "In the backlog" : nil)]
             .compactMap { $0 }.joined(separator: " · ")
     }
 

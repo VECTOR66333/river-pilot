@@ -197,6 +197,9 @@ public final class ThreadStore {
     public private(set) var connection: ConnectionState = .connecting
     public private(set) var hostConnections: [String: ConnectionState] = [:]
     public private(set) var hosts: [HostState] = []
+    /// Live route information only. The phone being offline says nothing
+    /// about whether a computer is responding to its peers.
+    public private(set) var silentAt: [String: Date] = [:]
     /// Hosts whose initial or refreshed snapshot call is currently in flight.
     public private(set) var syncingHosts: Set<String> = []
     public private(set) var transcripts: [ThreadKey: TranscriptState] = [:]
@@ -434,6 +437,7 @@ public final class ThreadStore {
 
     public func stop() {
         stopped = true
+        silentAt.removeAll()
         pump?.cancel()
         pump = nil
         hostConnectionPump?.cancel()
@@ -489,6 +493,7 @@ public final class ThreadStore {
             hubCopies.removeValue(forKey: id)
             syncingHosts.remove(id)
             hostConnections.removeValue(forKey: id)
+            silentAt[id] = nil
             let nextGen = cacheGenerations[id, default: 0] + 1
             cacheGenerations[id] = nextGen
             targetGenerations[id] = nextGen
@@ -613,6 +618,7 @@ public final class ThreadStore {
     func apply(_ update: RelayUpdate) {
         switch update {
         case .state(let state):
+            if state != .open { silentAt.removeAll() }
             if connection == .open, state != .open {
                 let at = now()
                 for index in hosts.indices where hosts[index].online {
@@ -634,6 +640,9 @@ public final class ThreadStore {
             let onlineIds = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let away = Dictionary(
                 listed.filter { $0.isAway && onlineIds[$0.id] == nil }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            silentAt = onlineIds.merging(away) { current, _ in current }.compactMapValues {
+                ISODate.parse($0.silentSince)?.addingTimeInterval(15)
+            }
             let known = Set(hosts.map(\.id))
             let at = now()
             for index in hosts.indices {

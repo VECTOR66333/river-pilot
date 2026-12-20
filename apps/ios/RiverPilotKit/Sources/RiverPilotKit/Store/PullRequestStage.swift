@@ -24,7 +24,7 @@ public struct PullRequestBadge: Hashable, Sendable {
 extension DashboardPR {
     /// The checks' result: the host's word (`Pr::checks_word`), or the one
     /// its PR index fixtures and the fake host use for the same result.
-    private var checksResult: String? {
+    public var checksResult: String? {
         switch checks {
         case "passing": "passed"
         case "failing": "failed"

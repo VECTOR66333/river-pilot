@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { backend } from './api';
-import { useSignIn } from './ChatgptControls';
+import { ChatgptUsageLink, useSignIn } from './ChatgptControls';
 import { openWebUrl } from './openLink';
 import {
   clearPendingSavedCardCharge,
@@ -824,7 +824,6 @@ export function ProviderWalletCard({
   savedCardPollMs?: number;
   checkoutPollMs?: number;
 }) {
-  const [refreshing, setRefreshing] = useState(false);
   const [addingCredits, setAddingCredits] = useState(false);
   const tone = walletTone(wallet);
   const balance = formatMicroUsd(wallet.availableMicroUsd);
@@ -840,17 +839,6 @@ export function ProviderWalletCard({
           <span className="provider-limits-card-title">{wallet.walletLabel}</span>
           {wallet.isTeam && <span className="wallet-team-badge">Team</span>}
         </div>
-        <button
-          type="button"
-          className="provider-limits-refresh"
-          disabled={refreshing}
-          onClick={() => {
-            setRefreshing(true);
-            void refreshProviderWallets(true).finally(() => setRefreshing(false));
-          }}
-        >
-          {refreshing ? 'Refreshing…' : 'Refresh'}
-        </button>
       </div>
 
       <div className="wallet-balance-row">
@@ -949,7 +937,7 @@ function recoveryActions(text: string) {
   if (brace < 0) return;
   try {
     const { error } = JSON.parse(raw.slice(brace)) as {
-      error?: { code?: unknown; type?: unknown };
+      error?: { code?: unknown; type?: unknown; resets_at?: unknown; reset_at?: unknown };
     };
     if (!error) return;
     const status = /\bHTTP (\d{3})\b/.exec(raw.slice(0, brace))?.[1];
@@ -959,9 +947,33 @@ function recoveryActions(text: string) {
     const overflow = [error.code, error.type].some(
       (code) => code === 'quota_exhausted' || code === 'insufficient_quota',
     );
-    if (billing || overflow) return { billing, overflow };
+    const planLimit =
+      (status === '429' || raw.startsWith('stream error:')) &&
+      [error.code, error.type].includes('usage_limit_reached');
+    if (billing || overflow || planLimit)
+      return { billing, overflow, planLimit, reset: error.reset_at ?? error.resets_at };
   } catch {
     return;
+  }
+}
+
+/** As in core's parse_reset_timestamp: Unix seconds or an RFC 3339 time. */
+function reportedReset(raw: unknown) {
+  const value = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+  if (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value > 0 &&
+    value * 1000 < Date.UTC(10000, 0)
+  ) {
+    return new Date(value * 1000);
+  }
+  if (
+    typeof value === 'string' &&
+    /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value) &&
+    Number.isFinite(Date.parse(value))
+  ) {
+    return new Date(value);
   }
 }
 
@@ -1276,6 +1288,25 @@ export function InlineRecovery({
   const preset = presets.find((entry) => entry.id === provider.preset);
   if (!preset) return null;
   const account = provider.credential.slice('session:'.length);
+  if (
+    actions.planLimit &&
+    account === 'chatgpt' &&
+    preset.signIn === 'chatgpt' &&
+    preset.providers.some((p) => p.baseUrl === provider.baseUrl && p.api === provider.api)
+  ) {
+    // The failed request can predate a sign-in change. Its reported reset
+    // belongs to this turn, never to the current account's live meters.
+    const reset = reportedReset(actions.reset);
+    return (
+      <div className="error-overflow-actions">
+        <span>
+          This request reached a ChatGPT usage limit.
+          {reset && ` Reported reset: ${reset.toLocaleString()}.`}
+        </span>{' '}
+        <ChatgptUsageLink />
+      </div>
+    );
+  }
   const manage =
     actions.billing &&
     openBilling &&

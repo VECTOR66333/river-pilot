@@ -2,6 +2,7 @@ import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useS
 import { createPortal } from 'react-dom';
 import { listen } from '@tauri-apps/api/event';
 import { backend as callBackend, workflow } from './api';
+import { readyChatgpt, type ChatgptAccount } from './ChatgptControls';
 import { ContextMenu } from './ContextMenu';
 import { useDismiss } from './hooks';
 import { isLinkError } from './linkError';
@@ -11,7 +12,7 @@ import { HostChip, manageHosts } from './HostChip';
 import { HostsBlock } from './HostsBlock';
 import { fileHost, hostEpoch, hostOf, hostReady, useHosts } from './hosts';
 import { linkReturns } from './linkEpoch';
-import { useAsksHost } from './model-catalog';
+import { useAsksHost, useModelChanges } from './model-catalog';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { groupLead } from './providerGroups';
 import { usePresets } from './ProviderSettings';
@@ -24,6 +25,7 @@ import { useStatusUnreachable } from './StatusBoard';
 import { StatusUpdate } from './StatusUpdate';
 import { CopyValue } from './ThreadHeader';
 import { isRunning } from './threadStatus';
+import { markPreset } from './ProviderIcon';
 import type { Config, ProviderConfig, StatusBarConfig, Thread, ThreadDetails } from './types';
 import type { Updates } from './UpdateControls';
 import { activeUpdateChannel, type UpdateChannel, type UpdateStatus } from './updateInstall';
@@ -263,7 +265,6 @@ function ModelBackendWidget({
   useDismiss(open, inside, close);
   useEffect(() => {
     if (!open) return;
-    popover.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
     // Focus starts in the popover; `close` says where it went if it left.
     refocus.current = true;
     const chip = button.current;
@@ -328,6 +329,7 @@ function ModelBackendWidget({
             y={anchor.top - 6}
             end
             className="backend-menu"
+            focusOnOpen
             label="Model backend"
           >
             <div className="backend-popover-body">
@@ -387,13 +389,14 @@ function useModelRoute(
   active = true,
   epoch = 0,
   capabilities = '',
-): { route?: ModelRoute; error?: string; pending?: boolean } {
+): { route?: ModelRoute; error?: string; pending?: boolean; account?: string | null } {
   const enabled = active && !!model && (!!host || !providerOf(config, model));
   const key = JSON.stringify(host ? [model, host] : [model, config.providers, enabled]);
   const [resync, setResync] = useState(0);
   // Any link drop, reconnect, capability change, or resync invalidates a prior
   // route error immediately on render while keeping a valid resolved route.
-  const errorGen = JSON.stringify([up, epoch, capabilities, resync]);
+  const modelChanges = useModelChanges(host);
+  const errorGen = JSON.stringify([up, epoch, capabilities, resync, modelChanges]);
   const [current, setCurrent] = useState<{
     key: string;
     route?: ModelRoute;
@@ -429,7 +432,7 @@ function useModelRoute(
       .then((route) => {
         if (disposed) return;
         rememberRoute(key, route);
-        setCurrent({ key, route });
+        setCurrent({ key, route, errorGen });
       })
       .catch((error: unknown) => {
         // A dead link is not a routing failure: keep showing whatever the
@@ -446,7 +449,11 @@ function useModelRoute(
   const staleError = current?.error !== undefined && (!up || current.errorGen !== errorGen);
   const value: { route?: ModelRoute; error?: string } =
     current?.key === key && !staleError ? current : { route: routes.get(key) };
-  return enabled ? { ...value, pending: !value.route && !value.error } : {};
+  // A cached route can label the backend, but only a fresh resolution
+  // identifies the account whose allowance belongs to this thread.
+  const account =
+    current?.key === key && current.errorGen === errorGen ? current.route?.account : undefined;
+  return enabled ? { ...value, account, pending: !value.route && !value.error } : {};
 }
 
 function channelLabel(channel: UpdateChannel): string {
@@ -475,6 +482,7 @@ export function buildBadge(status: UpdateStatus): { label: string; title: string
 }
 
 export function StatusBar({
+  chatgpt,
   attach,
   refreshAll,
   thread,
@@ -488,6 +496,7 @@ export function StatusBar({
   chooseFolder,
   updates,
 }: {
+  chatgpt?: ChatgptAccount;
   attach: AttachState;
   refreshAll(): void;
   openHosts(): void;
@@ -498,7 +507,7 @@ export function StatusBar({
   config: Config;
   home: string;
   fail(error: unknown): void;
-  openEndpoints(): void;
+  openEndpoints(providerId?: string): void;
   /** Opens the Change Workspace dialog for a parked thread. */
   chooseFolder?(threadId: string): void;
   /** The client app's own updates (`useUpdates`), never an attached daemon's. */
@@ -541,10 +550,10 @@ export function StatusBar({
   // match a linked remote host's account ID against this computer's limits.
   const activeAccount = useMemo(() => {
     if (linkedHost) return null;
-    if (resolution.route?.account) return resolution.route.account;
+    if (resolution.account) return resolution.account;
     const cred = model ? providerOf(config, model)?.credential : undefined;
     return cred?.startsWith('session:') ? cred.slice('session:'.length) : null;
-  }, [linkedHost, resolution.route?.account, model, config]);
+  }, [linkedHost, resolution.account, model, config]);
   const presets = usePresets(() => {});
   const sharingOffers = useSharingOffers();
   const walletSnapshot = useWalletSnapshot();
@@ -680,10 +689,31 @@ export function StatusBar({
           />
         );
       }
-      case 'usage_limits':
-        return linkedHost ? null : (
-          <StatusLimitsWidget activeAccount={activeAccount} openEndpoints={openEndpoints} />
+      case 'usage_limits': {
+        if (linkedHost || !attachUp || !activeAccount) return null;
+        const status = activeAccount === 'chatgpt' && chatgpt ? readyChatgpt(chatgpt) : undefined;
+        if (activeAccount === 'chatgpt' && !status) return null;
+        return (
+          <StatusLimitsWidget
+            activeAccount={activeAccount}
+            besideBackend={previous === 'backend'}
+            chatgptPlan={status?.plan}
+            markFor={(account) => {
+              const provider = config.providers.find(
+                (entry) => entry.credential === `session:${account}`,
+              );
+              return provider && markPreset(provider, presets);
+            }}
+            openEndpoints={(account) =>
+              openEndpoints(
+                resolution.route?.provider ??
+                  providerOf(config, model)?.id ??
+                  config.providers.find((entry) => entry.credential === `session:${account}`)?.id,
+              )
+            }
+          />
         );
+      }
       case 'host':
         return (
           <HostChip attach={attach} thread={thread} refreshAll={refreshAll} openHosts={openHosts}>

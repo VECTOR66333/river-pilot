@@ -1922,7 +1922,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=9 => return Ok(()),
+            2..=10 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -2759,6 +2759,9 @@ impl Store {
                     WHEN json_extract(body,'$.placement')='retired'
                          AND coalesce(json_extract(body,'$.unread'), 0) = 0
                          AND json_extract(body,'$.setup') IS NULL
+                         AND coalesce(json_extract(body,'$.delegate'), 0) = 0
+                         AND json_extract(body,'$.publication') IS NULL
+                         AND coalesce(json_array_length(body,'$.flags'), 0) = 0
                          AND id NOT IN (SELECT value FROM json_each(?1))
                     THEN NULL
                     ELSE body
@@ -5487,7 +5490,7 @@ impl Store {
             if event.get("status").is_some() {
                 let current_ver: i64 =
                     conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-                if current_ver == 6 || current_ver == 9 {
+                if matches!(current_ver, 6 | 9 | 10) {
                     sync_flag_schema_version_conn(conn)?;
                 }
             }
@@ -6211,7 +6214,7 @@ pub(crate) fn sync_flag_schema_version_for_change(
         return sync_flag_schema_version_conn(conn);
     }
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current == 6 || current == 9 {
+    if matches!(current, 6 | 9 | 10) {
         return sync_flag_schema_version_conn(conn);
     }
     Ok(())

@@ -191,6 +191,9 @@ internal object RiverPilotPalette {
     val unread: Color
         @Composable get() = colors.unread
 
+    val needsYouMark: Color
+        @Composable get() = if (dark) needsYou else Color(0xFFB07200)
+
     val needsYou = Color(0xFFEEB02E)
     val needsYouInk = Color(0xFF3A2600)
 }

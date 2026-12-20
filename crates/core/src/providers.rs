@@ -76,6 +76,11 @@ pub trait Account: SessionAuth {
     fn excludes_fixed_model(&self, _: &str) -> bool {
         false
     }
+    /// Rebuild a cached response observer after an account-side change that
+    /// leaves the sign-in and the shared retry budget intact.
+    fn observation_epoch(&self) -> u64 {
+        0
+    }
     /// Whether `pinned` can pin this account: whether Tab suggestions
     /// (`crate::next_message`) may use it. An account that cannot is never
     /// offered for them.
@@ -565,6 +570,7 @@ struct EpochSession {
 
 impl SessionAuth for EpochSession {
     fn observe_response(&self, url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
+        self.inner.observe_response(url, headers);
         if let Some(advice) = &self.advice {
             advice.observe(url, headers);
         }
@@ -2605,7 +2611,8 @@ struct CachedClient {
     settings: WindowOverride,
     header_policy: HeaderPolicy,
     thread_flags: std::collections::BTreeSet<String>,
-    raw_session: Option<Arc<dyn SessionAuth>>,
+    raw_session: Option<Arc<dyn Account>>,
+    observation_epoch: u64,
     scope_key: String,
     epoch: u64,
     provider_name: String,
@@ -2613,7 +2620,7 @@ struct CachedClient {
     client: Arc<dyn ResponsesClient>,
 }
 
-fn same_session(left: &Option<Arc<dyn SessionAuth>>, right: &Option<Arc<dyn SessionAuth>>) -> bool {
+fn same_session(left: &Option<Arc<dyn Account>>, right: &Option<Arc<dyn Account>>) -> bool {
     match (left, right) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         (None, None) => true,
@@ -2811,7 +2818,11 @@ impl RoutedClient {
             unreachable_window: config.harness.connect_retry_window(),
             ..RetryPolicy::default()
         };
-        let raw_session = state.catalog.accounts.session(&route.provider);
+        let raw_session = route
+            .provider
+            .account()
+            .and_then(|id| state.catalog.accounts.get(id));
+        let observation_epoch = raw_session.as_ref().map_or(0, |s| s.observation_epoch());
         let provider_name = self.group_name(&route.provider);
         {
             let cached = self.cached.lock();
@@ -2822,6 +2833,7 @@ impl RoutedClient {
                 && entry.header_policy == header_policy
                 && entry.thread_flags == thread_flags
                 && same_session(&entry.raw_session, &raw_session)
+                && entry.observation_epoch == observation_epoch
                 && entry.scope_key == scope_key
                 && entry.epoch == epoch
                 && Arc::ptr_eq(&entry.backoff, &backoff)
@@ -2860,6 +2872,7 @@ impl RoutedClient {
                     header_policy,
                     thread_flags,
                     raw_session,
+                    observation_epoch,
                     scope_key: scope_key.clone(),
                     epoch,
                     provider_name,

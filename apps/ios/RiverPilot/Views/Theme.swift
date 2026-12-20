@@ -258,12 +258,12 @@ extension View {
 extension ThreadMark.Tone {
     var color: Color {
         switch self {
-        case .text: .primary
+        case .text: Theme.threadInk
         case .unread: Theme.Palette.unread
-        case .needsYou: Theme.Palette.needsYouMark
+        case .needsYou: Theme.threadWarning
         case .error: Theme.Palette.error
-        case .muted: Theme.Palette.muted
-        case .subtle: Theme.Palette.subtle
+        case .muted: Theme.threadMuted
+        case .subtle: Theme.threadSubtle
         }
     }
 }
@@ -297,8 +297,9 @@ extension FleetState {
 /// state in words to VoiceOver.
 struct StatusMark: View {
     let mark: ThreadMark
-    /// A working arc turns. Only the thread list asks for it: a still mark is the same in every picture.
+    /// Only the sidebar and open thread animate the working arc.
     var spins = false
+    var inHeader = false
     @ScaledMetric(relativeTo: .body) private var unit: CGFloat = 1
 
     var body: some View {
@@ -307,8 +308,8 @@ struct StatusMark: View {
             case .arc:
                 WorkingArc(unit: unit, spins: spins, colour: mark.tone.color)
             case .diamond:
-                RoundedRectangle(cornerRadius: unit)
-                    .frame(width: 7.5 * unit, height: 7.5 * unit)
+                Rectangle().fill().stroke(.foreground, style: StrokeStyle(lineWidth: unit, lineJoin: .round))
+                    .frame(width: 7.071 * unit, height: 7.071 * unit)
                     .rotationEffect(.degrees(45))
             case .dashedRing:
                 Circle()
@@ -322,12 +323,14 @@ struct StatusMark: View {
                 RoundedRectangle(cornerRadius: 2 * unit).frame(width: 10 * unit, height: 10 * unit)
             }
         }
-        .foregroundStyle(mark.tone.color)
+        .foregroundStyle(inHeader && mark.tone == .needsYou ? Theme.Palette.warning : mark.tone.color)
         .frame(width: 16 * unit, height: 16 * unit)
         .overlay(alignment: mark.unreadCentre ? .center : .topTrailing) {
             if mark.unreadBadge || mark.unreadCentre {
                 Circle().fill(Theme.Palette.unread)
                     .frame(width: (mark.unreadCentre ? 6 : 5) * unit, height: (mark.unreadCentre ? 6 : 5) * unit)
+                    .overlay(Circle().stroke(Theme.Palette.card, lineWidth: mark.unreadCentre ? 0 : 1.5 * unit))
+                    .offset(x: mark.unreadCentre ? 0 : -0.5 * unit, y: mark.unreadCentre ? 0 : 0.5 * unit)
             }
         }
         .accessibilityHidden(true)
@@ -348,8 +351,8 @@ private struct WorkingArc: View {
 
     var body: some View {
         if spins && !still {
-            SpinningArc(side: 10 * unit, lineWidth: 2 * unit, colour: colour, turning: phase == .active)
-                .frame(width: 10 * unit, height: 10 * unit)
+            SpinningArc(side: 12 * unit, lineWidth: 2 * unit, colour: colour, turning: phase == .active)
+                .frame(width: 12 * unit, height: 12 * unit)
         } else {
             Circle().trim(from: 0, to: 0.75)
                 .stroke(style: StrokeStyle(lineWidth: 2 * unit, lineCap: .round))
@@ -548,14 +551,23 @@ struct DelegateMark: View {
 struct HostGlyph: View {
     let name: String
     var online = true
-    /// Tells a third computer and later ones apart.
     var tint: Color?
+    var remote = false
     /// The phone is loading this computer's threads: the glyph pulses.
     var syncing = false
     @ScaledMetric(relativeTo: .caption) private var side: CGFloat = 12
 
     static func isLaptop(_ name: String) -> Bool {
         ["mac", "book", "studio"].contains { name.localizedCaseInsensitiveContains($0) }
+    }
+
+    /// Every thread runs remotely from the phone. HostGlyph.tsx uses the
+    /// display name for the hue and HSL 55% / 45% for every peer.
+    static func thread(_ name: String, online: Bool, syncing: Bool) -> HostGlyph {
+        let hash = name.unicodeScalars.reduce(0) { ($0 * 31 + Int($1.utf16.first!)) % 360 }
+        let hue = Double((hash + 25) % 360) / 360
+        let tint = Color(hue: hue, saturation: 1.1 / 1.55, brightness: 0.45 * 1.55)
+        return HostGlyph(name: name, online: online || syncing, tint: !online && syncing ? Theme.Palette.unread : tint, remote: true, syncing: syncing)
     }
 
     /// A computer's own muted colour, the same on every launch.
@@ -572,7 +584,7 @@ struct HostGlyph: View {
             }
             let corner = CGSize(width: unit, height: unit)
             var lines = Path()
-            if Self.isLaptop(name) {
+            if !remote && Self.isLaptop(name) {
                 lines.addRoundedRect(in: box(2.5, 3.5, 11, 7), cornerSize: corner)
                 lines.move(to: CGPoint(x: unit, y: 12.5 * unit))
                 lines.addLine(to: CGPoint(x: 15 * unit, y: 12.5 * unit))
@@ -588,7 +600,7 @@ struct HostGlyph: View {
             }
             context.stroke(lines, with: .foreground, style: StrokeStyle(lineWidth: 1.3 * unit, lineCap: .round))
         }
-        .foregroundStyle(online ? (tint ?? Theme.Palette.muted).opacity(tint == nil ? (syncing ? 0.9 : 0.6) : 0.85) : Theme.Palette.error)
+        .foregroundStyle(online ? (tint ?? Theme.Palette.muted).opacity(remote ? 1 : (tint == nil ? 0.6 : 0.85)) : Theme.Palette.error)
         .frame(width: side, height: side)
         .modifier(SyncPulse(active: syncing && online))
         .accessibilityHidden(true)

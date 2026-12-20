@@ -171,6 +171,74 @@ fn phone_orders_reviewers_and_finished_children_from_snapshots_and_live_events()
 }
 
 #[test]
+fn phone_indicators_survive_snapshots_and_events_without_sending_private_bodies() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = thread(&mut store, root.path(), "Scheduled")?;
+    let mut t = store.thread(&id)?;
+    let until = "2030-01-01T12:00:00Z";
+    t.draft = "unsent body".into();
+    t.flags.insert("private".into());
+    t.hold = "Waiting for review".into();
+    t.queue_paused = true;
+    t.sleep = Some(serde_json::from_value(
+        json!({"until":until,"reminder":"reminder body","pending":false,"tick":true}),
+    )?);
+    t.persistent = Some(crate::model::Persistence::new(60));
+    t.nudge = Some(serde_json::from_value(json!({"task":"task body"}))?);
+    store.save_thread(&t)?;
+    let event = crate::warps::thread_event(&store, &t)?;
+    let live = for_phone("river-pilot-event", &event);
+    let sidebar =
+        crate::remote_control::sidebar_thread(&event["thread"], &Default::default()).unwrap();
+    let expected = json!({"sleepUntil":until,"tick":true,"persistent":true,"queuePaused":true,
+        "privateThread":true,"hasDraft":true,"openTask":true,"hold":"Waiting for review"});
+    for snapshot in [
+        snapshot(&store)?,
+        phone_snapshot(&store, serde_json::from_value(json!({"retired":false}))?)?,
+    ] {
+        for row in [
+            &snapshot["threads"][0],
+            &snapshot["sidebarThreads"][0],
+            &live["thread"],
+            &sidebar,
+        ] {
+            assert_eq!(row["indicator"], expected);
+            assert_eq!(row["sidebarPending"], true);
+            assert!(!row.to_string().contains("body"));
+        }
+    }
+    store.patch(json!({"id": id, "placement": "retired"}))?;
+    let archived = phone_snapshot(&store, serde_json::from_value(json!({"retired":false}))?)?;
+    assert_eq!(archived["threads"][0]["indicator"]["privateThread"], true);
+    Ok(())
+}
+
+#[test]
+fn a_ready_result_always_reports_whether_the_parent_accepted_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = thread(&mut store, root.path(), "Review")?;
+    let mut child = store.thread(&id)?;
+    child.parent = Some("caller".into());
+    child.delegation = Some(crate::model::Delegation::ResultReady);
+    for accepted in [false, true] {
+        child.acknowledged = accepted.then(|| "delivery".into());
+        let event = crate::warps::thread_event(&store, &child)?;
+        let live = for_phone("river-pilot-event", &event);
+        let compact =
+            crate::remote_control::sidebar_thread(&event["thread"], &Default::default()).unwrap();
+        for row in [&live["thread"], &compact] {
+            assert_eq!(
+                row["indicator"],
+                json!({"acknowledged":accepted,"conversation":false})
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_thread_event_reaches_a_phone_with_only_the_fields_it_decodes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
@@ -594,6 +662,9 @@ fn a_retired_thread_is_a_title_only_when_nothing_about_it_is_open() {
     for (field, value) in [
         ("placement", json!("active")),
         ("unread", json!(true)),
+        ("delegate", json!(true)),
+        ("publication", json!({})),
+        ("flags", json!(["private"])),
         (
             "setup",
             json!({"state": "preparing", "detail": "Copying history"}),
@@ -1890,6 +1961,30 @@ impl crate::peers::Session for TestPeerSession {
     fn is_shared(&self) -> bool {
         self.shared
     }
+}
+
+#[test]
+fn advertised_silence_uses_only_the_active_peer_link_clock() -> Result<()> {
+    use crate::remote_control::{AdvertisedHost, owner_silence};
+    let old = json!({"id":"a","name":"hub","protocol":1,"version":"1",
+        "online":true,"synced":true,"directPair":false});
+    let mut host: AdvertisedHost = serde_json::from_value(old.clone())?;
+    assert_eq!(serde_json::to_value(&host)?, old);
+    let since = "2026-01-01T00:00:00Z";
+    for state in ["connected", "reconnecting"] {
+        let link = json!({"state":state,"quietSince":since,"since":"2026-01-01T00:00:03Z"});
+        host.silent_since = owner_silence(&link);
+        let field = if state == "connected" {
+            "quietSince"
+        } else {
+            "since"
+        };
+        assert_eq!(serde_json::to_value(&host)?["silentSince"], link[field]);
+    }
+    for state in ["connected", "offline", "incompatible", "connecting"] {
+        assert!(owner_silence(&json!({"state":state,"since":since})).is_none());
+    }
+    Ok(())
 }
 
 #[tokio::test]

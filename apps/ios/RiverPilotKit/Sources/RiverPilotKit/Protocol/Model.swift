@@ -26,6 +26,14 @@ public struct ThreadRole: Codable, Hashable, Sendable {
     public var author: String?
 }
 
+/// Child rows include `conversation` and deliveries include `acknowledged`
+/// even when false. Older hosts omit the indicator, so both are unknown.
+public struct ThreadIndicator: Codable, Hashable, Sendable {
+    public var sleepUntil, reminderAt, hold: String?
+    public var pending, tick, persistent, cooldown, queuePaused: Bool?
+    public var hasDraft, openTask, acknowledged, conversation, published, privateThread: Bool?
+}
+
 public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var title: String
@@ -53,6 +61,7 @@ public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     public var retry: RetryState?
     public var delegate: Bool?
     public var persistent: JSONValue?
+    public var indicator: ThreadIndicator?
     public var setup: ThreadSetup?
 
     public init(

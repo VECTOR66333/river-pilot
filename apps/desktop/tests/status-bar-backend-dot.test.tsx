@@ -27,7 +27,8 @@ vi.mock('@tauri-apps/api/event', () => ({
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
 vi.mock('../src/api', () => ({ backend: vi.fn(), workflow: vi.fn(), act: vi.fn() }));
 // This computer's daemon asks a linked host its routes.
-vi.mock('../src/model-catalog', () => ({ useAsksHost: () => true }));
+const modelChanges = vi.hoisted(() => vi.fn(() => 0));
+vi.mock('../src/model-catalog', () => ({ useAsksHost: () => true, useModelChanges: modelChanges }));
 
 function emitEvent(event: string, payload: unknown = null) {
   for (const handler of eventListeners.get(event) ?? []) {
@@ -71,11 +72,13 @@ async function renderBar(
   config: Config = defaultConfig,
   host = 'mac',
   attach: Parameters<typeof StatusBar>[0]['attach'] = { state: 'local' },
+  chatgpt?: Parameters<typeof StatusBar>[0]['chatgpt'],
 ) {
   const thread = { id: 't', host, model, status: 'idle', placement: 'active' } as Thread;
   await act(async () =>
     root.render(
       <StatusBar
+        chatgpt={chatgpt}
         attach={attach}
         refreshAll={() => {}}
         openHosts={() => {}}
@@ -149,6 +152,65 @@ it('shows a route the host resolved green, and says so', async () => {
   });
   expect(button().textContent).toBe('ChatGPT');
   expect(button().title).toContain('Responses API → relay.example');
+});
+
+it('shows the local ChatGPT plan only for its own ready route, never a linked host', async () => {
+  const account = {
+    status: {
+      signedIn: true,
+      ready: true,
+      requiresReauth: false,
+      email: null,
+      plan: 'plus',
+      pending: false,
+      error: null,
+    },
+    phase: null,
+    error: '',
+    act: vi.fn(),
+  };
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio-mini' },
+    hosts: [{ id: 'vm', name: 'vm-1', state: 'connected', rttMs: 41, synced: true }],
+  });
+  answerRoute = async () => ({
+    provider: 'chatgpt',
+    providerName: 'ChatGPT',
+    model: 'fixture-account',
+    baseUrl: 'https://relay.example/codex',
+    api: 'Responses',
+    auth: 'session:chatgpt',
+    account: 'chatgpt',
+  });
+  const chip = () => container.querySelector('.usage-limits-chip');
+  await renderBar('fixture-account', defaultConfig, 'mac', undefined, account);
+  expect(button().textContent).toBe('ChatGPT');
+  expect(chip()?.textContent).toContain('Plus');
+  expect(chip()?.textContent).not.toContain('ChatGPT');
+  // A sign-in can change which account serves the same unqualified model.
+  const original = answerRoute;
+  let resolve!: (route: ModelRoute) => void;
+  answerRoute = () =>
+    new Promise((done) => {
+      resolve = done;
+    });
+  modelChanges.mockReturnValue(1);
+  await renderBar('fixture-account', defaultConfig, 'mac', undefined, account);
+  expect(chip()).toBeNull();
+  await act(async () => resolve({ ...HOSTED_ROUTE, model: 'fixture-account', account: 'hosted' }));
+  expect(chip()).toBeNull();
+  expect(button().textContent).toBe('Hosted');
+  answerRoute = original;
+  modelChanges.mockReturnValue(0);
+  await renderBar('fixture-account', defaultConfig, 'vm', undefined, account);
+  expect(chip()).toBeNull();
+  await renderBar('fixture-account', defaultConfig, 'mac', undefined, {
+    ...account,
+    phase: 'sign_out',
+  });
+  expect(chip()).toBeNull();
+  await renderBar('fixture-account', defaultConfig, 'mac', undefined, { ...account, status: null });
+  expect(chip()).toBeNull();
 });
 
 it('names a linked host’s grouped provider by its group, as that host names it', async () => {

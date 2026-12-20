@@ -35,6 +35,7 @@ vi.mock('../src/api', () => ({
 
 import { backend } from '../src/api';
 import { rowsStore } from '../src/rows';
+import { DaemonCapabilities, SharedClient } from '../src/hooks';
 import {
   formatLimitReset,
   limitTone,
@@ -45,7 +46,7 @@ import {
   shortWindowLabel,
   windowHeading,
 } from '../src/providerLimits';
-import { ProviderLimitsCard, ProviderLimitsInline, StatusLimitsWidget } from '../src/UsageLimits';
+import { ProviderLimitsInline, ProviderLimitPools, StatusLimitsWidget } from '../src/UsageLimits';
 
 const NOW = Date.parse('2026-12-03T18:30:00Z');
 
@@ -135,17 +136,17 @@ describe('providerLimits helpers', () => {
     expect(windowHeading({ id: 'five_hour', label: '5-hour' })).toBe('5-hour limit');
     expect(windowHeading({ id: 'seven_day', label: 'Weekly limit' })).toBe('Weekly limit');
 
-    expect(formatLimitReset(null, NOW, 'en-US')).toBeNull();
-    expect(formatLimitReset('2026-12-03T18:29:00Z', NOW, 'en-US')).toBe('Resets soon');
-    expect(formatLimitReset('2026-12-03T18:30:30Z', NOW, 'en-US')).toBe('Resets in <1m');
-    expect(formatLimitReset('2026-12-03T19:12:00Z', NOW, 'en-US')).toBe('Resets in 42m');
-    expect(formatLimitReset('2026-12-03T21:42:00Z', NOW, 'en-US')).toBe('Resets in 3h 12m');
-    expect(formatLimitReset('2026-12-03T20:30:00Z', NOW, 'en-US')).toBe('Resets in 2h');
-    expect(formatLimitReset('2026-12-07T14:00:00Z', NOW, 'en-US')).toMatch(/^Resets /);
-    expect(formatLimitReset('2027-01-01T00:00:00Z', NOW, 'en-US')).toMatch(/^Resets /);
+    expect(formatLimitReset(null, NOW)).toBeNull();
+    expect(formatLimitReset('2026-12-03T18:29:00Z', NOW)).toBe('Resets soon');
+    expect(formatLimitReset('2026-12-03T18:30:30Z', NOW)).toBe('Resets in <1m');
+    expect(formatLimitReset('2026-12-03T19:12:00Z', NOW)).toBe('Resets in 42m');
+    expect(formatLimitReset('2026-12-03T21:42:00Z', NOW)).toBe('Resets in 3h 12m');
+    expect(formatLimitReset('2026-12-03T20:30:00Z', NOW)).toBe('Resets in 2h');
+    expect(formatLimitReset('2026-12-07T14:00:00Z', NOW)).toBe('Resets in 3d 20h');
+    expect(formatLimitReset('2027-01-01T18:30:00Z', NOW)).toBe('Resets in 29d');
   });
 
-  it('prefers the active thread account, otherwise chooses the tightest provider', () => {
+  it('uses the tightest provider only for the overview, not for an unmetered account', () => {
     const other: ProviderLimits = {
       ...SAMPLE,
       account: 'other',
@@ -153,12 +154,13 @@ describe('providerLimits helpers', () => {
       windows: [{ ...SAMPLE.windows[0], usedPercent: 90, remainingPercent: 10 }],
     };
     expect(selectPrimaryLimits([SAMPLE, other], 'hosted')?.account).toBe('hosted');
-    expect(selectPrimaryLimits([SAMPLE, other], 'unmetered')?.account).toBe('other');
+    expect(selectPrimaryLimits([SAMPLE, other], 'unmetered')).toBeUndefined();
+    expect(selectPrimaryLimits([SAMPLE, other])?.account).toBe('other');
     expect(selectPrimaryLimits([], 'hosted')).toBeUndefined();
   });
 });
 
-describe('StatusLimitsWidget and ProviderLimitsCard', () => {
+describe('StatusLimitsWidget and inline usage', () => {
   beforeEach(() => {
     listeners.clear();
     vi.mocked(backend).mockReset();
@@ -195,6 +197,26 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
     expect(older.textContent).toBe('');
   });
 
+  it('opts into usage separately from redemption and falls back to legacy reads on rollback', async () => {
+    mockLimits({ accounts: ['hosted'], limits: [SAMPLE] });
+    const view = (capabilities: string[]) => (
+      <DaemonCapabilities value={capabilities}>
+        <StatusLimitsWidget activeAccount="hosted" openEndpoints={vi.fn()} />
+      </DaemonCapabilities>
+    );
+    await mount(view(['chatgpt_usage']));
+    expect(backend).toHaveBeenCalledWith('provider_limits', { chatgpt: 'read' });
+    await act(async () => refreshProviderLimits(true));
+    expect(backend).toHaveBeenCalledWith('provider_limits', { chatgpt: 'refresh' });
+    vi.mocked(backend).mockClear();
+    await act(async () => roots[0].root.render(view(['chatgpt_resets'])));
+    expect(backend).toHaveBeenCalledWith('provider_limits', {});
+    expect(backend).not.toHaveBeenCalledWith(
+      'provider_limits',
+      expect.objectContaining({ chatgpt: expect.anything() }),
+    );
+  });
+
   it('renders 5h and 7d bars, opens popover, refreshes, navigates, and never renders dollar amounts', async () => {
     mockLimits({ accounts: ['hosted'], limits: [SAMPLE] });
     const openEndpoints = vi.fn();
@@ -215,6 +237,7 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
       chip!.click();
     });
     await settle();
+    expect(document.querySelectorAll('.usage-limits-section')).toHaveLength(1);
     expect(document.body.textContent).toContain('5-hour limit');
     expect(document.body.textContent).toContain('Weekly limit');
     expect(document.body.textContent).toContain('72% left');
@@ -227,9 +250,20 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
     const buttons = [
       ...document.body.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'),
     ];
-    const refreshBtn = buttons.find((button) => button.textContent?.includes('Refresh limits'));
-    const manageBtn = buttons.find((button) => button.textContent?.includes('Manage providers'));
-    expect(refreshBtn).toBeTruthy();
+    const refreshBtn = buttons.find(
+      (button) => button.getAttribute('aria-label') === 'Refresh limits',
+    );
+    const manageBtn = buttons.find((button) => button.textContent?.includes('Provider settings'));
+    expect(refreshBtn?.closest('.usage-limits-section-head')).toBeTruthy();
+    expect(refreshBtn?.textContent).toBe('');
+    const meters = document.querySelectorAll('.usage-limits-menu .limit-meter');
+    expect(meters).toHaveLength(SAMPLE.windows.length);
+    meters.forEach((meter, i) => {
+      expect(meter.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe(
+        String(SAMPLE.windows[i].remainingPercent),
+      );
+      expect(meter.querySelector('time')?.dateTime).toBe(SAMPLE.windows[i].resetsAt);
+    });
     expect(manageBtn).toBeTruthy();
 
     await act(async () => {
@@ -238,13 +272,196 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
     await settle();
     expect(vi.mocked(backend).mock.calls.length).toBeGreaterThan(callsBefore);
 
-    // Manage providers closes popover and navigates
+    // Provider settings closes popover and navigates
     await act(async () => {
       manageBtn!.click();
     });
     await settle();
-    expect(openEndpoints).toHaveBeenCalledTimes(1);
+    expect(openEndpoints).toHaveBeenCalledWith('hosted');
     expect(document.body.querySelector('.usage-limits-menu')).toBeNull();
+  });
+
+  it('discards in-flight ChatGPT readings on its dedicated sign-in event, even with other meters', async () => {
+    const chatgpt = {
+      ...SAMPLE,
+      account: 'chatgpt',
+      name: 'ChatGPT',
+      credits: { balance: '59073.5396690000', hasCredits: true, unlimited: false },
+    };
+    const answer = { accounts: ['hosted', 'chatgpt'], limits: [SAMPLE, chatgpt] };
+    mockLimits(answer);
+    const host = await mount(
+      <StatusLimitsWidget
+        activeAccount="chatgpt"
+        chatgptPlan="pro"
+        defaultOpen
+        openEndpoints={vi.fn()}
+        nowOverride={NOW}
+      />,
+    );
+    expect(host.textContent).toContain('72%');
+    const section = document.querySelector(
+      '[aria-label="ChatGPT usage limits"].usage-limits-section',
+    );
+    expect(document.querySelector('.usage-limits-section')).toBe(section);
+    expect(section?.textContent).toContain('Resets in 3h 12m');
+    expect(
+      document.querySelector('.usage-limits-footer time.muted')?.getAttribute('datetime'),
+    ).toBe(chatgpt.checkedAt);
+    expect(section?.querySelector('.limit-meter-reset time')?.getAttribute('datetime')).toBe(
+      SAMPLE.windows[0].resetsAt,
+    );
+    expect(document.querySelectorAll('.usage-limits-section')).toHaveLength(1);
+    const balance = section?.querySelector('strong[title]');
+    expect(balance?.textContent).toBe((59073.54).toLocaleString());
+    expect(balance?.getAttribute('title')).toBe('59073.5396690000');
+    expect(host.textContent).toContain('ChatGPT Pro');
+
+    let resolveSlow!: (value: ProviderLimitsList) => void;
+    const slow = new Promise<ProviderLimitsList>((resolve) => {
+      resolveSlow = resolve;
+    });
+    mockLimits({ accounts: ['hosted'], limits: [SAMPLE] });
+    vi.mocked(backend).mockReturnValueOnce(slow);
+    const pending = refreshProviderLimits();
+    await act(async () => {
+      for (const handler of listeners.get('river-pilot-chatgpt')!) handler({ payload: null });
+    });
+    expect(host.textContent).not.toContain('%');
+    expect(document.querySelector('.usage-limits-menu')?.textContent).not.toContain('%');
+    await act(async () => {
+      resolveSlow(answer);
+      await pending;
+    });
+    expect(host.textContent).not.toContain('%');
+    expect(host.textContent).toContain('No usage reading yet');
+  });
+
+  it('shows all windows for just the active account, including long labels and extra windows', async () => {
+    const tier = {
+      ...SAMPLE,
+      name: 'Team',
+      account: 'team',
+      windows: [
+        { ...SAMPLE.windows[0], id: 'session', label: 'Session allowance', resetsAt: null },
+        { ...SAMPLE.windows[1], id: 'daily', label: 'Daily' },
+        { ...SAMPLE.windows[1], id: 'monthly', label: 'Monthly' },
+      ],
+    };
+    const chat = { ...SAMPLE, account: 'chatgpt', name: 'ChatGPT' };
+    await mount(
+      <StatusLimitsWidget
+        limitsOverride={[SAMPLE, chat, tier]}
+        activeAccount="team"
+        defaultOpen
+        openEndpoints={vi.fn()}
+      />,
+    );
+    const menu = document.querySelector('.usage-limits-menu')!;
+    expect(menu.textContent).not.toContain('ChatGPT');
+    expect(menu.querySelectorAll('.usage-limits-section')).toHaveLength(1);
+    expect(menu.textContent).toContain('Session allowance');
+    expect(menu.textContent).not.toContain(SAMPLE.name);
+    expect(menu.querySelectorAll('[role="progressbar"]')).toHaveLength(3);
+    const rows = menu.querySelectorAll('.limit-meter');
+    expect(rows).toHaveLength(3);
+    expect(rows[0].querySelector('.limit-meter-label')?.textContent).toContain('Session allowance');
+    expect(rows[0].querySelector('time')).toBeNull();
+    expect(rows[1].querySelector('time')?.dateTime).toBe(tier.windows[1].resetsAt);
+    expect(menu.textContent).toContain('Monthly limit');
+  });
+
+  it('reviews a saved reset only on demand and never retries an uncertain redemption', async () => {
+    const reads = vi.mocked(backend);
+    reads.mockImplementation(async (method) => {
+      if (method === 'chatgpt_resets')
+        return [{ choice: 'review-1', title: 'Saved week', expiresAtMs: NOW + 86400000 }];
+      if (method === 'chatgpt_use_reset') throw new Error('Lost reply');
+      return { accounts: [], limits: [] };
+    });
+    const display = (shared: boolean, activeAccount: string) => (
+      <DaemonCapabilities value={['chatgpt_resets']}>
+        <SharedClient value={shared}>
+          <StatusLimitsWidget
+            activeAccount={activeAccount}
+            defaultOpen
+            chatgptPlan="pro"
+            openEndpoints={vi.fn()}
+            limitsOverride={[SAMPLE]}
+          />
+        </SharedClient>
+      </DaemonCapabilities>
+    );
+    await mount(display(true, 'chatgpt'));
+    expect(document.querySelector('.reset-link')).toBeNull();
+    await act(async () => roots[0].root.render(display(false, 'hosted')));
+    expect(document.querySelector('.reset-link')).toBeNull();
+    await act(async () => roots[0].root.render(display(false, 'chatgpt')));
+    expect(reads).not.toHaveBeenCalledWith('chatgpt_resets', {});
+    const click = async (selector: string) =>
+      act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+    await click('.reset-link');
+    expect(document.querySelector('.reset-option')?.textContent).toContain('Saved week');
+    await click('.reset-option button');
+    expect(document.activeElement?.textContent).toBe('Cancel');
+    await click('.reset-review button:not(.primary)');
+    expect(document.activeElement).toBe(document.querySelector('.reset-option button'));
+    await click('.reset-option button');
+    expect(reads.mock.calls.some(([m]) => m === 'chatgpt_use_reset')).toBe(false);
+    await click('.reset-review button.primary');
+    expect(reads.mock.calls.filter(([m]) => m === 'chatgpt_use_reset')).toEqual([
+      ['chatgpt_use_reset', { choice: 'review-1' }],
+    ]);
+    expect(document.querySelector('dialog')?.textContent).toContain('Could not confirm');
+    expect(document.activeElement?.textContent).toContain('Could not confirm');
+    expect(document.querySelector('.reset-option')).toBeNull();
+    await act(async () => roots[0].root.render(display(false, 'hosted')));
+    expect(document.querySelector('dialog')).toBeNull();
+  });
+
+  it('handles credit-only responses without treating flags as a balance or as plan allowance', async () => {
+    const answer = (hasCredits: boolean, unlimited: boolean, balance?: string) => ({
+      accounts: ['chatgpt'],
+      limits: [
+        {
+          ...SAMPLE,
+          account: 'chatgpt',
+          name: 'ChatGPT',
+          windows: [],
+          credits: { hasCredits, unlimited, balance },
+        },
+      ],
+    });
+    mockLimits(answer(true, false, '9.75'));
+    const host = await mount(
+      <StatusLimitsWidget
+        activeAccount="chatgpt"
+        chatgptPlan="plus"
+        defaultOpen
+        openEndpoints={vi.fn()}
+      />,
+    );
+    expect(host.textContent).toContain('9.75 credits left');
+    expect(document.querySelector('.usage-limits-section')?.textContent).toContain(
+      'Plan limits not reported',
+    );
+    expect(document.querySelector('[role="progressbar"]')).toBeNull();
+    mockLimits(answer(true, true, '0'));
+    await act(async () => {
+      await refreshProviderLimits();
+    });
+    expect(host.textContent).toContain('Unlimited credits');
+    mockLimits(answer(false, false));
+    await act(async () => {
+      await refreshProviderLimits();
+    });
+    expect(host.textContent).toContain('No credits available');
+    mockLimits(answer(true, false, '$100'));
+    await act(async () => {
+      await refreshProviderLimits();
+    });
+    expect(host.textContent).toContain('Credits available');
+    expect(host.textContent).not.toMatch(/\$|%/);
   });
 
   it('preserves last reading on transient errors for the same sign-in epoch and clears on sign-out or new sign-in', async () => {
@@ -466,7 +683,7 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
     }
   });
 
-  it('renders warning and exhausted states in ProviderLimitsCard and ProviderLimitsInline', async () => {
+  it('keeps warning and exhausted states in the compact badge and full usage menu', async () => {
     const exhausted: ProviderLimits = {
       ...SAMPLE,
       windows: [
@@ -489,14 +706,21 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
       ],
     };
 
-    const host = await mount(
-      <>
-        <ProviderLimitsInline limits={exhausted} />
-        <ProviderLimitsCard limits={exhausted} nowOverride={NOW} />
-      </>,
+    const badge = await mount(<ProviderLimitsInline limits={exhausted} />);
+    expect(badge.textContent).toBe('5h 0% · 7d 15%');
+    expect(badge.querySelector('.provider-limits-inline')?.getAttribute('data-tone')).toBe(
+      'exhausted',
     );
-
-    expect(host.textContent).toContain('5h 0% · 7d 15%');
+    await mount(
+      <StatusLimitsWidget
+        limitsOverride={[exhausted]}
+        nowOverride={NOW}
+        defaultOpen
+        openEndpoints={vi.fn()}
+      />,
+    );
+    const host = document.querySelector('.usage-limits-menu')!;
+    expect(host.querySelectorAll('[role="progressbar"]')).toHaveLength(2);
     expect(host.textContent).toContain('Limit reached');
     expect(host.textContent).toContain('0% left');
     expect(host.textContent).toContain('15% left');
@@ -519,7 +743,28 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
         chip!.click();
       });
       await settle();
-      expect(document.activeElement?.getAttribute('role')).toBe('menuitem');
+      const refresh = document.activeElement!;
+      expect(refresh.getAttribute('role')).toBe('menuitem');
+      const arrow = (key: string) =>
+        act(() => {
+          document.activeElement!.dispatchEvent(
+            new KeyboardEvent('keydown', { key, bubbles: true }),
+          );
+        });
+      await arrow('ArrowUp');
+      expect(document.activeElement?.textContent).toContain('Provider settings');
+      await arrow('ArrowDown');
+      expect(document.activeElement).toBe(refresh);
+      await arrow('ArrowDown');
+      const reset = document.querySelector<HTMLButtonElement>('button.limit-meter-reset')!;
+      expect(document.activeElement).toBe(reset);
+      await arrow('ArrowUp');
+      expect(document.activeElement).toBe(refresh);
+      await arrow('ArrowDown');
+      expect(document.activeElement).toBe(reset);
+      await act(async () => reset.click());
+      expect(reset.textContent).toContain(new Date(SAMPLE.windows[0].resetsAt!).toLocaleString());
+      await act(async () => reset.click());
       expect(document.body.textContent).toContain('Resets in 3h 12m');
 
       // 2. Close popover, advance wall clock by 2 hours, reopen WITHOUT nowOverride -> immediately shows 1h 12m (not stale 3h 12m).
@@ -759,7 +1004,7 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
 
     // 1. Explicit `primaryPoolKey`: top-level `windows` mirrors `promo_tier`, so only the two named pools render.
     const host1 = await mount(
-      <ProviderLimitsCard
+      <ProviderLimitPools
         nowOverride={now}
         limits={{
           account: 'hosted',
@@ -813,9 +1058,7 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
     expect(host1.textContent).toContain('Fast models');
     expect(host1.textContent).not.toContain('Plan limits');
     expect(host1.textContent).not.toContain('$');
-    expect(host1.querySelector('.provider-limits-card')?.getAttribute('data-tone')).toBe(
-      'exhausted',
-    );
+    expect(host1.querySelector('section[data-tone]')?.getAttribute('data-tone')).toBe('exhausted');
 
     // Inline summary in collapsed Settings row escalates colour and explains the exhausted pool in title.
     const inlineHost = await mount(
@@ -825,14 +1068,14 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
           name: 'Hosted',
           signIn: 1,
           primaryPoolKey: 'promo_tier',
-          windows: [
-            { id: 'five_hour', label: '5-hour', usedPercent: 40, remainingPercent: 60 },
-          ],
+          windows: [{ id: 'five_hour', label: '5-hour', usedPercent: 40, remainingPercent: 60 }],
           pools: [
             {
               poolKey: 'promo_tier',
               label: 'Promo tier',
-              windows: [{ id: 'five_hour', label: '5-hour', usedPercent: 40, remainingPercent: 60 }],
+              windows: [
+                { id: 'five_hour', label: '5-hour', usedPercent: 40, remainingPercent: 60 },
+              ],
             },
             {
               poolKey: 'fast_tier',
@@ -851,7 +1094,7 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
     // 2. Independent shared pool + named pool with IDENTICAL unused 100% readings (no `primaryPoolKey`):
     //    MUST render BOTH `Plan limits` (neutral heading) and `Promo tier` without hiding top-level limits.
     const host2 = await mount(
-      <ProviderLimitsCard
+      <ProviderLimitPools
         nowOverride={now}
         limits={{
           account: 'hosted',
@@ -906,7 +1149,9 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
               {
                 poolKey: 'bad',
                 label: '$10 pool',
-                windows: [{ id: 'five_hour', label: '5-hour', usedPercent: 0, remainingPercent: 100 }],
+                windows: [
+                  { id: 'five_hour', label: '5-hour', usedPercent: 0, remainingPercent: 100 },
+                ],
               },
               {
                 poolKey: 'good',
@@ -936,7 +1181,9 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
               {
                 poolKey: 'good',
                 label: 'Duplicate pool ignored',
-                windows: [{ id: 'five_hour', label: '5-hour', usedPercent: 0, remainingPercent: 100 }],
+                windows: [
+                  { id: 'five_hour', label: '5-hour', usedPercent: 0, remainingPercent: 100 },
+                ],
               },
             ],
           },

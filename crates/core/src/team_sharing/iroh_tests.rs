@@ -80,6 +80,8 @@ async fn dial_hello(cli: &Endpoint, addr: EndpointAddr) -> Result<Connection> {
         &TeamRequest::Hello {
             version: TEAM_WIRE_VERSION,
             host_id: Some("peer-host".into()),
+            attestation: None,
+            relays: Vec::new(),
         },
     )
     .await?;
@@ -374,6 +376,8 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
         &TeamRequest::Hello {
             version: TEAM_WIRE_VERSION,
             host_id: Some("peer-host".into()),
+            attestation: None,
+            relays: Vec::new(),
         },
     )
     .await?;
@@ -678,6 +682,8 @@ async fn revocation_recheck_before_and_after_unwelcomed_welcome_closes_with_team
         &TeamRequest::Hello {
             version: TEAM_WIRE_VERSION,
             host_id: None,
+            attestation: None,
+            relays: Vec::new(),
         },
     )
     .await?;
@@ -708,6 +714,8 @@ async fn revocation_recheck_before_and_after_unwelcomed_welcome_closes_with_team
         &TeamRequest::Hello {
             version: TEAM_WIRE_VERSION,
             host_id: None,
+            attestation: None,
+            relays: Vec::new(),
         },
     )
     .await?;

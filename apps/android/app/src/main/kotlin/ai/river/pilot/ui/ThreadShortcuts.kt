@@ -4,7 +4,9 @@ import ai.river.pilot.R
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.HostedPR
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.checksResult
 import ai.river.pilot.kit.stage
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -25,8 +27,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -37,14 +43,88 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.Instant
+import kotlinx.coroutines.delay
 
-internal fun latestThreadPRs(rows: List<HostedPR>): Map<ThreadKey, DashboardPR> =
+internal fun openThreadPRs(
+    rows: List<HostedPR>,
+    failedSources: Set<String> = emptySet(),
+): Map<ThreadKey, List<DashboardPR>> =
     rows
-        .groupBy { it.threadKey }
-        .mapValues { (_, copies) -> copies.maxBy { it.pr.lastCheckedAt.orEmpty() }.pr }
+        .filter { it.pr.state.equals("open", ignoreCase = true) }
+        .groupBy(
+            { it.threadKey },
+            { if (it.hostId in failedSources) it.pr.copy(checkUnavailable = true) else it.pr },
+        )
+        .mapValues { (_, prs) ->
+            prs.sortedByDescending { it.lastCheckedAt }.distinctBy { it.url }.sortedBy { it.url }
+        }
+
+internal enum class CheckDot(@get:StringRes val label: Int) {
+    Unknown(R.string.thread_checks_unknown),
+    Pending(R.string.thread_checks_pending),
+    Passed(R.string.thread_checks_passed),
+    Failed(R.string.thread_checks_failed),
+}
+
+internal val DashboardPR.dot: CheckDot
+    get() =
+        if (isDraft == true) CheckDot.Unknown
+        else
+            when (checksResult) {
+                "failed" -> CheckDot.Failed
+                "passed" -> CheckDot.Passed
+                "pending" -> CheckDot.Pending
+                else -> CheckDot.Unknown
+            }
+
+internal data class ThreadPRBadge(
+    val dot: CheckDot,
+    val count: Int,
+    val stale: Boolean,
+    val description: String,
+)
+
+internal fun DashboardPR.freshUntil(): Long =
+    if (checkUnavailable) 0L
+    else
+        runCatching { Instant.parse(lastCheckedAt).plusSeconds(120).toEpochMilli() }
+            .getOrDefault(0L)
 
 @Composable
-internal fun ThreadBadges(pr: DashboardPR?, waiting: Int, time: String? = null) {
+internal fun threadPRBadge(prs: List<DashboardPR>, live: Boolean): ThreadPRBadge? {
+    if (prs.isEmpty()) return null
+    val until = remember(prs) { prs.minOf { it.freshUntil() } }
+    val fixed = LocalDisplayTime.current
+    val stale by
+        produceState(!live || (fixed ?: System.currentTimeMillis()) > until, until, fixed, live) {
+            value = !live || (fixed ?: System.currentTimeMillis()) > until
+            if (!value && fixed == null) {
+                delay((until - System.currentTimeMillis() + 1).coerceAtLeast(0))
+                value = true
+            }
+        }
+    val labels =
+        prs.map { pr ->
+            val stage = pr.stage.localizedTitle()
+            val title =
+                pr.number?.let { stringResource(R.string.thread_row_pr, it, stage) }
+                    ?: stringResource(R.string.thread_row_pr_status, stage)
+            val checks =
+                if (pr.checks == "cancelled") R.string.thread_checks_cancelled else pr.dot.label
+            stringResource(R.string.thread_pr_checks, title, stringResource(checks))
+        }
+    val summary = labels.joinToString("; ")
+    return ThreadPRBadge(
+        prs.maxOf { it.dot },
+        prs.size,
+        stale,
+        if (stale) stringResource(R.string.thread_pr_stale, summary) else summary,
+    )
+}
+
+@Composable
+internal fun ThreadBadges(pr: ThreadPRBadge?, waiting: Int, time: String? = null) {
     if (time == null && pr == null && waiting <= 0) return
     // Share one trailing column so badges don't take the title's space on narrow screens.
     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -61,14 +141,29 @@ internal fun ThreadBadges(pr: DashboardPR?, waiting: Int, time: String? = null) 
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             if (pr != null) {
-                val tint = pr.stage.tint
-                Icon(
-                    painterResource(R.drawable.ic_pull_request),
-                    null,
-                    Modifier.size(16.dp).testTag("thread-pr"),
-                    tint,
-                )
-                Spacer(Modifier.size(6.dp).background(tint, CircleShape))
+                val tint =
+                    when (pr.dot) {
+                        CheckDot.Unknown -> RiverPilotPalette.subtle
+                        CheckDot.Passed -> RiverPilotPalette.success
+                        CheckDot.Failed -> RiverPilotPalette.error
+                        CheckDot.Pending -> RiverPilotPalette.needsYouMark
+                    }
+                Box(Modifier.size(18.dp).testTag("thread-pr")) {
+                    ThreadIcon(githubMark, Modifier.size(15.dp))
+                    Spacer(
+                        Modifier.align(Alignment.BottomEnd)
+                            .size(7.dp)
+                            .background(RiverPilotPalette.card, CircleShape)
+                            .padding(1.dp)
+                            .alpha(if (pr.stale) 0.45f else 1f)
+                            .background(tint, CircleShape)
+                    )
+                }
+                if (pr.count > 1)
+                    Text(
+                        if (pr.count > 99) "99+" else pr.count.toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
             }
             if (waiting > 0) {
                 Badge(

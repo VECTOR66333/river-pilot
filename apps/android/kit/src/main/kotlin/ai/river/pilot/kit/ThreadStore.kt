@@ -59,14 +59,21 @@ data class HostState(
     val syncing: Boolean = false,
     /** The snapshot came from a hub while this computer was away. It may be behind. */
     val hubCopy: Boolean = false,
+    /** Last desktop order during an owner-only route. Null means the snapshot supplies its own. */
+    val savedOrder: List<SidebarPosition>? = null,
+    /** A reconnect hasn't confirmed this computer's cached rows on the new route yet. */
+    internal val reconnecting: Boolean = false,
 ) {
+    val hasSidebarOrder: Boolean get() = savedOrder?.isNotEmpty() ?: !snapshot?.sidebarThreads.isNullOrEmpty()
+
     /** Older hosts can rename warps but place moves by stored member, not displayed root. */
     val canMoveWarps: Boolean get() = snapshot?.capabilities?.warpEdits == true && snapshot.capabilities.rootWarpMoves == true
 
     fun canRenameThread(id: String): Boolean = hasCurrentSnapshot && snapshot?.capabilities?.titleEdits == true && id in snapshot.owned
 
-    /** This host's latest snapshot has been confirmed on the current connection. */
-    val hasCurrentSnapshot: Boolean get() = online && !hubCopy && !syncing && error == null && syncGeneration > 0 && snapshot != null
+    /** Keep showing the last live metadata during a refresh, but don't enable edits yet. */
+    internal val hasLiveSnapshot: Boolean get() = online && !reconnecting && !hubCopy && syncGeneration > 0 && snapshot != null
+    val hasCurrentSnapshot: Boolean get() = hasLiveSnapshot && !syncing && error == null
 
     /**
      * Whether the host sent thread `id`'s row. A thread known only by its retired title has a row
@@ -573,6 +580,9 @@ class ThreadStore(
     val connection: StateFlow<ConnectionState> = connectionFlow
     val hostConnections: StateFlow<Map<String, ConnectionState>> get() = relay.hostConnections
     val hosts: StateFlow<List<HostState>> = hostsFlow
+    // Link clocks belong to the current route, not the cached snapshot.
+    private val silenceFlow = MutableStateFlow<Map<String, String>>(emptyMap())
+    val silentSince: StateFlow<Map<String, String>> = silenceFlow
     val cacheRestored: StateFlow<Boolean> = cacheRestoredFlow
     val transcripts: StateFlow<Map<ThreadKey, TranscriptState>> = transcriptsFlow
     val pending: StateFlow<Map<ThreadKey, List<PendingSend>>> = pendingFlow
@@ -759,7 +769,7 @@ class ThreadStore(
         changedSidebars.clear()
         changedConversations.clear()
         hostsFlow.value = hostsFlow.value.map { host ->
-            if (host.syncGeneration == 0 && host.snapshot != null) host.copy(snapshot = null, warps = emptyList(), repoUrls = emptyMap(), hubCopy = false)
+            if (host.syncGeneration == 0 && host.snapshot != null) host.copy(snapshot = null, warps = emptyList(), repoUrls = emptyMap(), hubCopy = false, savedOrder = null)
             else host
         }
         for ((key, transcript) in transcriptsFlow.value) if (transcript.generation < 0 && !transcript.loading) dropCached(key)
@@ -831,6 +841,9 @@ class ThreadStore(
     }
 
     private class Sync(val connection: RelayUpdate.State) {
+        val forwardedPositions = mutableMapOf<String, Int>()
+        var readingPositions = false
+        var positionsChanged = false
         var ready = false
         val buffered = ArrayList<RuntimeEvent>()
         var warps: List<Warp>? = null
@@ -1052,7 +1065,10 @@ class ThreadStore(
         when (update) {
             is RelayUpdate.State -> {
                 observedConnection = update
-                if (update.state != ConnectionState.Open) observedRoutes = emptyMap()
+                if (update.state != ConnectionState.Open) {
+                    observedRoutes = emptyMap()
+                    silenceFlow.value = emptyMap()
+                }
                 if (connectionFlow.value == ConnectionState.Open && update.state != ConnectionState.Open) {
                     val at = now()
                     hostsFlow.value =
@@ -1072,6 +1088,10 @@ class ThreadStore(
                 observedRoutes = update.routes
                 val online = update.hosts.filterNot { it.isAway }.associateByFirst { it.id }
                 val away = update.hosts.filter { it.isAway && it.id !in online }.associateByFirst { it.id }
+                silenceFlow.value = buildMap {
+                    for (info in online.values) info.silentSince?.let { put(info.id, it) }
+                    for (info in away.values) info.silentSince?.let { put(info.id, it) }
+                }
                 val known = hostsFlow.value.mapTo(HashSet()) { it.id }
                 val at = now()
                 val lost = ArrayList<String>()
@@ -1079,7 +1099,7 @@ class ThreadStore(
                     hostsFlow.value.map { host ->
                         val info = online[host.id]
                         when {
-                            info != null -> host.copy(name = info.name, online = true)
+                            info != null -> host.copy(name = info.name, online = true, reconnecting = !host.online || host.reconnecting)
                             host.online -> {
                                 lost.add(host.id)
                                 host.copy(name = away[host.id]?.name ?: host.name, online = false, lastSeen = at, syncing = false)
@@ -1163,7 +1183,13 @@ class ThreadStore(
         val before = host(id)
         val streamingCache = isStreamingCacheEvent(runtime)
         update(id, streamingCache = streamingCache) { host ->
-            host.copy(snapshot = host.snapshot?.let { SnapshotReducer.applyMetadata(it, runtime) })
+            host.copy(snapshot = host.snapshot?.let { state ->
+                if (host.savedOrder.isNullOrEmpty()) SnapshotReducer.applyMetadata(state, runtime)
+                else state.applySidebarEvent(runtime)
+            })
+        }
+        if (!before?.savedOrder.isNullOrEmpty() && before?.snapshot?.needsOwnerPosition(runtime, sync) == true) {
+            refreshPositions(id)
         }
         if (runtime.queued != null || runtime.thread != null || runtime.kind == "threadDeleted") {
             confirmedQueuesFlow.value = confirmedQueuesFlow.value.event(id, runtime, host(id)?.snapshot)
@@ -1195,7 +1221,10 @@ class ThreadStore(
         confirmedQueuesFlow.value = confirmedQueuesFlow.value.deleted(id)
         val deletion = tombstone(id)
         for (host in hostsFlow.value) update(host.id) { current ->
-            current.copy(snapshot = current.snapshot?.let { SnapshotReducer.applyMetadata(it, deletion) })
+            current.copy(
+                snapshot = current.snapshot?.let { SnapshotReducer.applyMetadata(it, deletion) },
+                savedOrder = current.savedOrder?.filterNot { it.key.thread == id },
+            )
         }
         val keys = transcriptsFlow.value.keys + loads.keys + pendingFlow.value.keys
         for (key in keys) if (key.thread == id) applyTranscript(key.host, deletion)
@@ -1227,7 +1256,8 @@ class ThreadStore(
             hostsFlow.value = current.toMutableList().also { it[index] = next }
             if (next.snapshot !== current[index].snapshot || next.syncGeneration != current[index].syncGeneration) approvals.reconcile(next)
             if (storage != null && next.snapshot != null &&
-                (next.snapshot !== current[index].snapshot || next.warps !== current[index].warps || next.repoUrls !== current[index].repoUrls)
+                (next.snapshot !== current[index].snapshot || next.warps !== current[index].warps ||
+                    next.repoUrls !== current[index].repoUrls || next.savedOrder !== current[index].savedOrder)
             ) {
                 changedSidebars[id] = next
                 scheduleCache(streaming = streamingCache)
@@ -1307,8 +1337,129 @@ class ThreadStore(
         for (key in activeTranscripts.toList()) if (key.host == id) ensureTranscript(key)
     }
 
+    // A forwarding hub substitutes its own position on events (replica.rs), but an owner
+    // snapshot carries the owner's slot. A title or status update must not move the row.
+    private fun Snapshot.applySidebarEvent(event: RuntimeEvent): Snapshot {
+        val row = event.thread
+        if (sidebarThreads != null || row == null) return SnapshotReducer.applyMetadata(this, event)
+        val position = threadById(row.id)?.takeIf { it.placement == row.placement }?.position
+        return SnapshotReducer.applyMetadata(this, event.copy(thread = row.copy(position = position)))
+    }
+
+    private fun Snapshot.needsOwnerPosition(event: RuntimeEvent, sync: Sync): Boolean {
+        val row = event.thread ?: return false
+        if (sidebarThreads != null) return false
+        val old = threadById(row.id)
+        val previous = row.position?.let { sync.forwardedPositions.put(row.id, it) }
+        if (old == null || old.placement != row.placement) return true
+        val position = row.position ?: return false
+        // First metadata from a hub establishes its coordinates. A position-only event can
+        // still be the first move on an older connection, before we have seen that row.
+        return if (previous != null) position != previous else position != old.position && old.copy(position = position) == row
+    }
+
+    // Read only owner positions. A full sync would reload open transcripts and invalidate
+    // confirmations for a second move or Undo. Coalesce a burst into one trailing read.
+    private fun refreshPositions(id: String) {
+        val sync = readySync(id) ?: return
+        if (sync.readingPositions) {
+            sync.positionsChanged = true
+            return
+        }
+        sync.readingPositions = true
+        scope.launch {
+            val owner = try {
+                val result = relay.callOn(id, "snapshot", buildJsonObject { put("retired", false) }, on = sync.connection)
+                withContext(work) { result.decode<Snapshot>() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null // The next regular snapshot also reconciles the order.
+            } finally {
+                sync.readingPositions = false
+            }
+            if (readySync(id) !== sync) return@launch
+            if (sync.positionsChanged) {
+                sync.positionsChanged = false
+                refreshPositions(id)
+                return@launch
+            }
+            if (owner == null || owner.capabilities?.commands == false) return@launch
+            update(id) { host ->
+                val saved = host.savedOrder ?: return@update host
+                val current = host.snapshot ?: return@update host
+                val next = current.copy(threads = current.threads.map { row ->
+                    val confirmed = owner.threadById(row.id)
+                    if (confirmed?.placement == row.placement && confirmed.position != null) row.copy(position = confirmed.position) else row
+                })
+                host.copy(snapshot = next, savedOrder = host.placeRows(saved, next))
+            }
+        }
+    }
+
+    // A missing row can be withheld. Keep its slot (never its data) until a tombstone or a full sidebar.
+    private fun HostState.placeRows(saved: List<SidebarPosition>, next: Snapshot): List<SidebarPosition> {
+        val known = saved.mapTo(hashSetOf()) { it.key }
+        val placed = hashSetOf<String>()
+        val gaps = mutableSetOf<Placement>()
+        fun omitted(slot: SidebarPosition) = slot.key.host == id &&
+            next.threadById(slot.key.thread) == null && slot.key.thread !in next.retiredTitles.orEmpty()
+        val groups = saved.mapNotNull { slot ->
+            if (slot.key.host != id || slot.dormant) return@mapNotNull slot
+            val row = next.threadById(slot.key.thread)
+            when {
+                row?.placement == slot.placement -> {
+                    placed.add(row.id)
+                    if (slot.warp == row.warp) slot else slot.copy(warp = row.warp)
+                }
+                omitted(slot) -> slot.also { gaps.add(it.placement) }
+                row != null && row.placement != Placement.Retired && row.position == null -> slot
+                // Omitted rows may be filtered or deleted. Keep one return slot per ambiguous placement.
+                slot.placement in gaps -> slot.copy(dormant = true)
+                row == null || row.placement == Placement.Retired -> slot.copy(placement = Placement.Retired)
+                else -> null
+            }
+        }.groupByTo(linkedMapOf()) { it.placement }
+        fun position(slot: SidebarPosition) = if (slot.key.host == id && !slot.dormant) next.threadById(slot.key.thread)?.position else null
+        // An insertion elsewhere can renumber every row. Reorder the owner's occupied slots,
+        // never the other computers' slots. A hub copy cannot establish a prior owner order.
+        for (group in groups.values) {
+            val indices = group.indices.filter { position(group[it]) != null }
+            val local = indices.map { group[it] }
+            val comparable = !hubCopy && savedOrder != null && local.all { thread(it.key.thread)?.position != null }
+            val ordered = local.sortedWith(compareBy({ position(it) }, { it.key.thread }))
+            if (comparable && ordered == local.sortedWith(compareBy({ thread(it.key.thread)?.position }, { it.key.thread }))) continue
+            indices.forEachIndexed { i, index -> group[index] = ordered[i] }
+        }
+        val (moved, arrived) = next.threads.filter { row ->
+            row.placement != Placement.Retired && row.position != null && row.id !in placed
+        }.sortedWith(compareBy({ it.position }, { it.id })).partition { ThreadKey(id, it.id) in known }
+        for (row in moved) {
+            val target = row.position ?: continue
+            val group = groups.getOrPut(row.placement) { mutableListOf() }
+            val key = ThreadKey(id, row.id)
+            val prior = group.indexOfFirst { it.key == key }
+            if (prior >= 0) group.removeAt(prior)
+            val lower = group.indexOfLast { (position(it) ?: Int.MAX_VALUE) < target } + 1
+            val upper = group.indexOfFirst { (position(it) ?: Int.MIN_VALUE) > target }.takeIf { it >= 0 } ?: group.size
+            // Undo may renumber around missed deletions, but it can't cross a confirmed owner neighbor.
+            val index = when {
+                lower > upper -> target.coerceIn(0, group.size)
+                prior in lower..upper && target in group.subList(0, prior).count { !it.dormant && !omitted(it) }..prior -> prior
+                else -> target.coerceIn(lower, upper)
+            }
+            group.add(index, SidebarPosition(key, row.placement, row.warp))
+        }
+        return groups.values.flatten() + arrived.map { SidebarPosition(ThreadKey(id, it.id), it.placement, it.warp) }
+    }
+
     private fun installSnapshot(id: String, snapshot: Snapshot, live: Sync?) {
         update(id) { host ->
+            // A proxy knows the owner's threads, not the order on its desktop. Retain only ranks.
+            val saved = if (snapshot.sidebarThreads != null) null else host.savedOrder
+                ?: host.snapshot?.sidebarThreads.orEmpty()
+                    .sortedWith(compareBy({ it.position ?: Int.MAX_VALUE }, { it.id }, { it.host }))
+                    .map { SidebarPosition(ThreadKey(it.host, it.id), it.placement, it.warp) }
             host.copy(
                 snapshot = snapshot,
                 questionBatches = snapshot.capabilities?.questionBatches == true,
@@ -1321,6 +1472,8 @@ class ThreadStore(
                 syncing = false,
                 online = live != null,
                 hubCopy = live == null,
+                reconnecting = false,
+                savedOrder = if (saved.isNullOrEmpty() || live == null) saved else host.placeRows(saved, snapshot),
             )
         }
     }
@@ -1354,7 +1507,14 @@ class ThreadStore(
                     installHubCopy(id, decoded, copy)
                     return@launch
                 }
-                var snapshot = entry.buffered.fold(decoded, SnapshotReducer::applyMetadata)
+                var needsPosition = false
+                val prior = host(id)
+                val orderedProxy = decoded.sidebarThreads == null && prior?.hasSidebarOrder == true
+                var snapshot = entry.buffered.fold(decoded) { state, event ->
+                    if (!orderedProxy) return@fold SnapshotReducer.applyMetadata(state, event)
+                    if (state.needsOwnerPosition(event, entry)) needsPosition = true
+                    state.applySidebarEvent(event)
+                }
                 for (thread in deletedThreads) snapshot = SnapshotReducer.applyMetadata(snapshot, tombstone(thread))
                 entry.ready = true
                 confirmedQueuesFlow.value = confirmedQueuesFlow.value.snapshot(id, queues, snapshot, entry.buffered)
@@ -1374,6 +1534,7 @@ class ThreadStore(
                 prefetch(id)
                 loadNeeds(id)
                 releaseClosedEditors(id)
+                if (needsPosition) refreshPositions(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1518,6 +1679,7 @@ class ThreadStore(
                 }
             }
             call(host, "act", buildJsonObject { put("action", action.json) })
+            if (action is Action.MoveWarp) moveSavedWarp(host, action)
             if (action is Action.SetPlacement) placementUndo.supersede(ThreadKey(host, action.threadId))
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1525,6 +1687,29 @@ class ThreadStore(
             error.value = failure.message
             throw failure
         }
+    }
+
+    // A proxy acknowledges the move but returns only changed rows it owns. Move the same block
+    // in the saved desktop order without handing the rest of the sidebar to a different computer.
+    private fun moveSavedWarp(id: String, move: Action.MoveWarp) {
+        val saved = host(id)?.savedOrder?.takeIf { it.isNotEmpty() } ?: return
+        val live = ThreadGrouping.byWarp(hostsFlow.value, preferredOrderingHost = id)
+            .flatMap { it.rows }.associateBy { it.key }
+        // An arrival can already be a drop target while its first position read is pending.
+        val known = saved.filterNot { it.dormant }.mapTo(hashSetOf()) { it.key }
+        val arrivals = live.values.filter { it.hostId == id && it.thread.placement == move.placement && it.key !in known }
+            .map { SidebarPosition(it.key, move.placement, it.thread.warp) }
+        // The desktop moves absent members too. Use the last known warp only for missing rows.
+        fun eligible(slot: SidebarPosition) = !slot.dormant && slot.placement == move.placement &&
+            (live[slot.key]?.thread?.placement ?: slot.placement) == move.placement
+        val slots = saved.map { slot -> live[slot.key]?.let { slot.copy(warp = it.thread.warp) } ?: slot } + arrivals
+        val (block, rest) = slots.partition { eligible(it) && it.warp == move.warp }
+        val target = move.before?.let { ThreadKey(id, it) }
+        val before = rest.firstOrNull { it.key == target && eligible(it) }
+        val at = rest.indexOfFirst { eligible(it) && (it == before || (before?.warp != null && it.warp == before.warp)) }
+        val order = rest.toMutableList()
+        order.addAll(if (at < 0) order.size else at, block)
+        update(id) { it.copy(savedOrder = order) }
     }
 
     suspend fun ensureOutboxLoaded() {

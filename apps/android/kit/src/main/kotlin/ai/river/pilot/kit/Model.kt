@@ -91,6 +91,25 @@ data class ThreadPersistence(
 @Serializable
 data class ThreadRole(val kind: String, val author: String? = null)
 
+/** Optional display metadata, shared by owner snapshots, live events and compact sidebar rows. */
+@Serializable
+data class ThreadIndicator(
+    val sleepUntil: String? = null,
+    val pending: Boolean = false,
+    val tick: Boolean = false,
+    val persistent: Boolean = false,
+    val cooldown: Boolean = false,
+    val queuePaused: Boolean = false,
+    val hasDraft: Boolean = false,
+    val openTask: Boolean = false,
+    val acknowledged: Boolean = false,
+    val conversation: Boolean = false,
+    val published: Boolean = false,
+    val privateThread: Boolean = false,
+    val hold: String? = null,
+    val reminderAt: String? = null,
+)
+
 @Serializable
 data class RiverPilotThread(
     val id: String,
@@ -121,6 +140,7 @@ data class RiverPilotThread(
     val role: ThreadRole? = null,
     val delegation: String? = null,
     val sidebarPending: Boolean? = null,
+    val indicator: ThreadIndicator? = null,
 ) {
     val isRunning: Boolean get() = status.isBusy
 
@@ -699,6 +719,8 @@ data class SidebarThread(
     val delegation: String? = null,
     val lastUsedAt: String? = null,
     val sidebarPending: Boolean? = null,
+    val indicator: ThreadIndicator? = null,
+    val delegate: Boolean? = null,
 ) {
     val thread: RiverPilotThread
         get() =
@@ -718,6 +740,8 @@ data class SidebarThread(
                 delegation = delegation,
                 lastUsedAt = lastUsedAt,
                 sidebarPending = sidebarPending,
+                indicator = indicator,
+                delegate = delegate,
             )
 }
 
@@ -730,6 +754,8 @@ data class SidebarUpdate(
     val status: ThreadStatus? = null,
     val compacting: Boolean? = null,
 )
+
+data class ThreadWait(val firstTitle: String, val more: Int)
 
 /**
  * The `snapshot` result: everything the thread list needs, plus the control
@@ -762,9 +788,20 @@ data class Snapshot(
         sidebarThreads.orEmpty().associateByFirst { it.id }
     }
 
-    /** Count pending requests and alerts once per owner snapshot, not once per visible row. */
+    /** Match the desktop's request target order; several calls to one thread count once. */
+    val waitingOn: Map<String, ThreadWait> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        outstandingRequests.orEmpty().groupBy { it.callerId }.mapNotNull { (caller, requests) ->
+            val targets = requests.map { it.threadId }.distinct()
+            val first = targets.first()
+            val title = (threadById(first)?.title ?: sidebarById(first)?.title)?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            caller to ThreadWait(title, targets.size - 1)
+        }.toMap()
+    }
+
+    /** The numeric badge counts open questions and approvals. Alerts affect the shape instead. */
     val waitingByThread: Map<String, Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        items.asSequence().filter { it.isPendingRequest }.groupingBy { it.threadId }.eachCountTo(alerts.toMutableMap())
+        items.asSequence().filter { it.isPendingRequest }.distinctBy { it.threadId to it.id }.groupingBy { it.threadId }.eachCount()
     }
 
     val threadsWithApproval: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -1040,6 +1077,7 @@ data class DashboardPR(
     val autoMerge: Boolean,
     val lastCheckedAt: String? = null,
     val checkDetails: List<@Serializable(with = CheckDetailsSerializer::class) PullRequestCheck>? = null,
+    val checkUnavailable: Boolean = false,
 ) {
     val statusLabel: String
         get() =
@@ -1113,6 +1151,15 @@ data class HostedPR(
     val threadKey: ThreadKey get() = ThreadKey(pr.threadHost ?: hostId, pr.threadId)
 }
 
+@Serializable
+data class SidebarPosition(
+    val key: ThreadKey,
+    val placement: Placement,
+    val warp: String? = null,
+    val dormant: Boolean = false,
+)
+
+@Serializable
 data class ThreadKey(
     val host: String,
     val thread: String,

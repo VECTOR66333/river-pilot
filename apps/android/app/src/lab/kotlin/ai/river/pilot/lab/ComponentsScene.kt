@@ -36,6 +36,7 @@ import ai.river.pilot.ui.ThreadListSyncBanner
 import ai.river.pilot.ui.ThreadRowView
 import ai.river.pilot.ui.Unavailable
 import ai.river.pilot.ui.rememberDismissKeyboardOnScroll
+import ai.river.pilot.ui.threadPRBadge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -131,7 +132,7 @@ private fun ThreadRowSample() {
             isSelected = selected,
             compact = compact,
             connectionLabel = if (online) null else "Offline",
-            pullRequest = componentPR,
+            pullRequests = listOf(componentPR),
             waiting = 2,
             onOpen = { selected = !selected },
             onAction = { if (it is Action.SetUnread) unread = it.unread },
@@ -170,9 +171,9 @@ private fun DockSample() {
     }
     Caption("Pull request · ready, checking, blocked")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-        ThreadBadges(componentPR, 0, "1m")
-        ThreadBadges(componentPR.copy(checks = "pending"), 1, "5m")
-        ThreadBadges(componentPR.copy(checks = "failed"), 12, "1h")
+        ThreadBadges(threadPRBadge(listOf(componentPR), true), 0, "1m")
+        ThreadBadges(threadPRBadge(listOf(componentPR.copy(checks = "pending")), true), 1, "5m")
+        ThreadBadges(threadPRBadge(listOf(componentPR.copy(checks = "failed")), true), 12, "1h")
     }
 }
 

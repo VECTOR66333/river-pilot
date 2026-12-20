@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import * as api from './api';
+import { focusPopup } from './inputModality';
 import {
   createArtifactShare,
   displayAudienceLabel,
@@ -489,7 +490,7 @@ export function SharePopover({
     const focusable = dialog.querySelector<HTMLElement>(
       'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
     );
-    (focusable ?? dialog).focus({ preventScroll: true });
+    focusPopup(dialog, focusable);
   }, []);
 
   useLayoutEffect(() => {

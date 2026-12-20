@@ -226,6 +226,63 @@ class UnifiedSidebarTest {
         assertEquals(1, depths[ThreadKey(macId, "child-mac")])
         assertEquals(0, depths[ThreadKey(vmId, "same-id")])
 
+        // The desktop still orders the rows while asleep, but the VM can rename the shared warp.
+        val renamed = vm.copy(warps = listOf(sharedWarp.copy(name = "Release"), vmOnlyWarp))
+        val offline =
+            ThreadGrouping.byWarp(
+                listOf(renamed, mac.copy(online = false)),
+                placement = Placement.Active,
+                preferredOrderingHost = macId,
+            )
+        assertEquals(shippingRows.map { it.key }, offline.first().rows.map { it.key })
+        assertEquals(vmId, offline.first().hostId)
+        assertEquals("Release", offline.first().title)
+        val refreshing =
+            ThreadGrouping.byWarp(
+                listOf(renamed.copy(syncing = true), mac.copy(online = false)),
+                placement = Placement.Active,
+                preferredOrderingHost = macId,
+            )
+        assertEquals(offline, refreshing)
+
+        // A VM thread newly moved to Backlog has no rank there on the sleeping desktop.
+        val sleeping =
+            mac.copy(
+                online = false,
+                snapshot =
+                    mac.snapshot!!.copy(
+                        sidebarThreads =
+                            mac.snapshot.sidebarThreads!!.map {
+                                if (it.id == "t-mac")
+                                    it.copy(placement = Placement.Backlog, position = 2)
+                                else it
+                            },
+                        threads =
+                            mac.snapshot.threads.map {
+                                if (it.id == "t-mac")
+                                    it.copy(placement = Placement.Backlog, position = 2)
+                                else it
+                            },
+                    ),
+            )
+        val moved =
+            vm.copy(
+                snapshot =
+                    vm.snapshot!!.copy(
+                        threads =
+                            vm.snapshot.threads.map {
+                                if (it.id == "t-vm") it.copy(placement = Placement.Backlog) else it
+                            }
+                    )
+            )
+        val backlog =
+            ThreadGrouping.byWarp(
+                listOf(moved, sleeping),
+                placement = Placement.Backlog,
+                preferredOrderingHost = macId,
+            )
+        assertEquals(listOf("t-mac", "t-vm"), backlog.flatMap { it.rows }.map { it.thread.id })
+
         // Filtering to a single host shows only that host's sidebar.
         val vmOnly =
             ThreadGrouping.byWarp(

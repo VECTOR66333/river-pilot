@@ -109,11 +109,12 @@ baseUrl = "https://services.river.ai/river-pilot/v1/team"
 
 # The Gemini models that think at `xhigh` as well, in place of the efforts
 # the Interactions provider below takes: Google's thinking guide lists
-# `xhigh` for Neon and Hydrogen only
+# `xhigh` for Neon, Helium, and Hydrogen
 # (https://ai.google.dev/gemini-api/docs/thinking), and no level above it.
 # The rest take low, medium and high.
 [modelEfforts]
 gemini-4-neon = ["low", "medium", "high", "xhigh"]
+gemini-helium = ["low", "medium", "high", "xhigh"]
 gemini-4-hydrogen = ["low", "medium", "high", "xhigh"]
 
 # Responses: every model the list names except those another wire API

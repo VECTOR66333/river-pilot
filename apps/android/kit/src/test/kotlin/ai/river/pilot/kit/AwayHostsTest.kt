@@ -9,6 +9,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -403,6 +404,768 @@ class AwayHostsTest {
         assertEquals(listOf("old", "new"), h.store.transcript(key).items.map { it.id })
         assertTrue(h.store.transcript(key).hubCopy)
         assertFalse(h.store.loadEarlier(key))
+    }
+
+    @Test
+    fun ownerOnlyCopiesKeepTheDesktopOrderThroughRestartUntilTheNextSidebar() = runTest {
+        val directory = temporary.newFolder()
+        val disk = PhoneStorage(directory, "wss://relay.test/client")
+        val vm = HostInfo("vm", "VM", 1, "1")
+        val sidebar =
+            listOf("second" to peer.id, "remote" to vm.id, "first" to peer.id, "gone" to peer.id)
+                .mapIndexed { index, (id, host) ->
+                    SidebarThread(
+                        id,
+                        host,
+                        id,
+                        Placement.Active,
+                        index,
+                        status = ThreadStatus.Idle,
+                        unread = false,
+                    )
+                }
+        val desktop =
+            owner.copy(
+                threads = sidebar.filter { it.host == peer.id }.map { it.thread },
+                sidebarThreads = sidebar.reversed(),
+            )
+        val proxy =
+            copy.copy(
+                threads = listOf(thread("first"), thread("second", position = 1)),
+                capabilities = Capabilities(placementUndo = true, placementEdits = true),
+            )
+        val remote = owner.copy(threads = listOf(thread("new"), thread("remote", position = 1)))
+        var response = desktop
+        val h =
+            Harness(
+                this,
+                storageDirectory = directory,
+                responder = { call ->
+                    if (call.getValue("call").jsonPrimitive.content == "command")
+                        return@Harness null
+                    val data =
+                        if (call.getValue("host").jsonPrimitive.content == vm.id) remote
+                        else response
+                    FakeHost.result(call, data.toJson())
+                },
+            )
+        fun order(states: List<HostState>, selected: String? = null) =
+            ThreadTriage.sections(states, selected, Placement.Active, peer.id)
+                .flatMap { it.rows }
+                .map { it.thread.id }
+        h.store.start()
+        h.socket.deliver(hosts(live, vm))
+        runCurrent()
+        assertEquals(listOf("second", "remote", "first", "gone", "new"), order(h.store.hosts.value))
+
+        response = proxy
+        h.socket.deliver(hosts(peer, vm))
+        runCurrent()
+        assertTrue(h.store.host(peer.id)!!.hubCopy)
+        val expected = listOf("second", "remote", "first", "new")
+        assertEquals(expected, order(h.store.hosts.value))
+        assertEquals(listOf("second", "first"), order(h.store.hosts.value, peer.id))
+        h.store.flushCache()?.join()
+        assertEquals(expected, order(disk.readCache().hosts))
+
+        // The owner, unlike the offline copy, still has the saved order before the move.
+        response = proxy.copy(threads = listOf(thread("first", position = 2), thread("second")))
+        h.socket.deliver(hosts(live, vm))
+        runCurrent()
+        assertFalse(h.store.host(peer.id)!!.hubCopy)
+        assertEquals(expected, order(h.store.hosts.value))
+        fun move(placement: Placement, position: Int) {
+            val row = thread("second", placement = placement, position = position)
+            response = proxy.copy(threads = listOf(thread("first", position = 2), row))
+            h.socket.deliver(
+                FakeHost.event(
+                    buildJsonObject {
+                        put("kind", "thread")
+                        put("threadId", row.id)
+                        put("thread", row.toJson())
+                    },
+                    peer.id,
+                )
+            )
+            runCurrent()
+        }
+        val generation = h.store.host(peer.id)!!.syncGeneration
+        val undo = h.store.placementUndo
+        undo.place(ThreadKey(peer.id, "second"), Placement.Active, Placement.Backlog) { false }
+        runCurrent()
+        h.socket.deliver(
+            FakeHost.result(
+                h.socket.calls("command").single(),
+                thread("second", placement = Placement.Backlog).toJson(),
+            )
+        )
+        move(Placement.Backlog, 0)
+        // Reading positions must not invalidate confirmations or reload open transcripts.
+        assertEquals(generation, h.store.host(peer.id)!!.syncGeneration)
+        assertTrue(undo.undoLatest())
+        runCurrent()
+        h.socket.deliver(FakeHost.result(h.socket.calls("command")[1], thread("second").toJson()))
+        move(Placement.Active, 0)
+        assertTrue(undo.moves.value.isEmpty())
+        assertEquals(expected, order(h.store.hosts.value))
+        // A live owner reports the post-Undo positions, unlike the hub's earlier offline copy.
+        response = proxy.copy(threads = listOf(thread("first", position = 2), thread("second")))
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(expected, order(h.store.hosts.value))
+        move(Placement.Backlog, 0)
+        move(Placement.Active, 2)
+        assertEquals(listOf("first", "second"), order(h.store.hosts.value, peer.id))
+        // The same Undo can arrive in a refresh instead of a separate thread event.
+        move(Placement.Backlog, 0)
+        response = proxy.copy(threads = listOf(thread("first", position = 2), thread("second")))
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(expected, order(h.store.hosts.value))
+        response =
+            desktop.copy(
+                sidebarThreads = sidebar.take(3).map { it.copy(position = 2 - it.position!!) }
+            )
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(listOf("first", "remote", "second", "new"), order(h.store.hosts.value))
+
+        // An explicitly empty desktop, unlike a proxy that omitted the field, clears the layout.
+        response = desktop.copy(threads = emptyList(), sidebarThreads = emptyList())
+        h.store.resync(peer.id)
+        runCurrent()
+        response = proxy
+        h.socket.deliver(hosts(peer, vm))
+        runCurrent()
+        assertFalse(h.store.host(peer.id)!!.hasSidebarOrder)
+        assertEquals(listOf("first", "second", "new", "remote"), order(h.store.hosts.value))
+    }
+
+    @Test
+    fun ownerSlotsReflectDeletedRowsArrivalsAndLiveReorders() = runTest {
+        val rows = listOf(thread("removed"), thread("a", position = 1), thread("b", position = 2))
+        var data =
+            owner.copy(
+                threads = rows,
+                sidebarThreads =
+                    rows.map {
+                        SidebarThread(
+                            it.id,
+                            peer.id,
+                            it.title,
+                            it.placement,
+                            it.position,
+                            status = it.status,
+                            unread = false,
+                        )
+                    },
+            )
+        val h = Harness(this, responder = { call -> FakeHost.result(call, data.toJson()) })
+        fun order() =
+            ThreadGrouping.byWarp(h.store.hosts.value, peer.id, Placement.Active)
+                .flatMap { it.rows }
+                .map { it.thread.id }
+        fun event(id: String, row: RiverPilotThread?) {
+            h.socket.deliver(
+                FakeHost.event(
+                    buildJsonObject {
+                        put("kind", if (row == null) "threadDeleted" else "thread")
+                        put("threadId", id)
+                        if (row == null) put("deleted", true) else put("thread", row.toJson())
+                    },
+                    peer.id,
+                )
+            )
+            runCurrent()
+        }
+        h.store.start()
+        h.socket.deliver(hosts(live))
+        runCurrent()
+        data = data.copy(sidebarThreads = null)
+        h.store.resync(peer.id)
+        runCurrent()
+        event("removed", null)
+        // Replica events carry the forwarding hub's position, even for a title edit.
+        val beforeTitle = h.socket.calls("snapshot").size
+        event("b", thread("b", position = 0).copy(title = "Changed"))
+        assertEquals(beforeTitle, h.socket.calls("snapshot").size)
+        assertEquals(listOf("a", "b"), order())
+        data = data.copy(threads = listOf(thread("a"), thread("b", placement = Placement.Backlog)))
+        event("b", data.threads.last())
+        data = data.copy(threads = listOf(thread("a"), thread("b", position = 1)))
+        event("b", thread("b", position = 1))
+        assertEquals(listOf("a", "b"), order())
+        event("c", thread("c", position = 0))
+        assertEquals(listOf("a", "b", "c"), order())
+        event("c", thread("c", position = 2))
+        event("d", thread("d", placement = Placement.Backlog))
+        data =
+            data.copy(
+                threads =
+                    data.threads + listOf(thread("c", position = 2), thread("d", position = 3))
+            )
+        event("d", thread("d", position = 0))
+        assertEquals(listOf("a", "b", "c", "d"), order())
+        // The next owner snapshot, not the relay's event, confirms the move to position zero.
+        data =
+            data.copy(
+                threads =
+                    listOf("d", "a", "b", "c").mapIndexed { index, id ->
+                        thread(id, position = index)
+                    }
+            )
+        event("a", thread("a", position = 1))
+        assertEquals(listOf("d", "a", "b", "c"), order())
+        val calls = h.socket.calls("snapshot").size
+        event("a", thread("a", position = 1, title = "Changed"))
+        assertEquals(calls, h.socket.calls("snapshot").size)
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(listOf("d", "a", "b", "c"), order())
+        data =
+            data.copy(
+                threads = listOf(thread("c"), thread("a", position = 1), thread("d", position = 2))
+            )
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(listOf("c", "a", "d"), order())
+    }
+
+    @Test
+    fun undoRestoresBetweenNeighborsAcrossAFilteredSlot() = runTest {
+        val rows =
+            listOf(
+                thread("a"),
+                thread("hidden", position = 1),
+                thread("b", position = 2),
+                thread("c", position = 3),
+            )
+        val sidebar =
+            rows.map {
+                SidebarThread(
+                    it.id,
+                    peer.id,
+                    it.title,
+                    it.placement,
+                    it.position,
+                    status = it.status,
+                    unread = false,
+                )
+            }
+        var data = owner.copy(threads = rows, sidebarThreads = sidebar)
+        val h = Harness(this, responder = { call -> FakeHost.result(call, data.toJson()) })
+        h.store.start()
+        h.socket.deliver(hosts(live))
+        runCurrent()
+        val visible = rows.filterNot { it.id == "hidden" }
+        fun refresh(middle: RiverPilotThread) {
+            data = owner.copy(threads = listOf(visible.first(), middle, visible.last()))
+            h.store.resync(peer.id)
+            runCurrent()
+        }
+        refresh(visible[1])
+        refresh(visible[1].copy(placement = Placement.Backlog))
+        refresh(visible[1])
+        fun order() =
+            ThreadGrouping.byWarp(h.store.hosts.value, peer.id, Placement.Active)
+                .flatMap { it.rows }
+                .map { it.thread.id }
+        assertEquals(listOf("a", "b", "c"), order())
+        // Retired threads can be represented by a title alone until Undo restores them.
+        data =
+            owner.copy(
+                threads = listOf(visible.first(), visible.last()),
+                retiredTitles = mapOf("b" to "B"),
+            )
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(listOf("a", "c"), order())
+        refresh(visible[1])
+        assertEquals(listOf("a", "b", "c"), order())
+    }
+
+    private inner class ProxySidebar(private val scope: TestScope, vararg ids: String) {
+        private val vm = live.copy(id = "vm")
+        val sidebar =
+            ids.mapIndexed { index, id ->
+                SidebarThread(
+                    id,
+                    if (id == "r") vm.id else peer.id,
+                    id,
+                    Placement.Active,
+                    index,
+                    status = ThreadStatus.Idle,
+                    unread = false,
+                )
+            }
+        val rows = sidebar.filter { it.host == peer.id }.map { it.thread }
+        private var desktop = owner.copy(threads = rows, sidebarThreads = sidebar)
+        var remote = owner.copy(threads = listOf(thread("r")))
+        val h =
+            Harness(
+                scope,
+                responder = { call ->
+                    FakeHost.result(
+                        call,
+                        (if (call["host"]?.jsonPrimitive?.content == vm.id) remote else desktop)
+                            .toJson(),
+                    )
+                },
+            )
+
+        init {
+            h.store.start()
+            h.socket.deliver(hosts(live, vm))
+            scope.runCurrent()
+            refresh(rows)
+        }
+
+        fun refresh(threads: List<RiverPilotThread>, full: List<SidebarThread>? = null) {
+            desktop = owner.copy(threads = threads, sidebarThreads = full)
+            h.store.resync(peer.id)
+            scope.runCurrent()
+        }
+
+        fun slots() = h.store.host(peer.id)!!.savedOrder?.map { it.key.thread }
+
+        fun order() =
+            ThreadGrouping.byWarp(
+                    h.store.hosts.value,
+                    placement = Placement.Active,
+                    preferredOrderingHost = peer.id,
+                )
+                .flatMap { it.rows }
+                .map { it.thread.id }
+    }
+
+    @Test
+    fun proxyRefreshPreservesUndoAcrossHiddenAndPeerRows() = runTest {
+        val p = ProxySidebar(this, "a", "hidden", "b", "r")
+        val visible = p.rows.filterNot { it.id == "hidden" }
+        p.refresh(visible)
+        assertEquals(listOf("a", "b", "r"), p.order())
+        p.refresh(listOf(visible.first(), visible.last().copy(placement = Placement.Backlog)))
+        assertEquals(listOf("a", "r"), p.order())
+        p.refresh(visible)
+        assertEquals(listOf("a", "b", "r"), p.order())
+        p.refresh(p.rows)
+        assertEquals(listOf("a", "hidden", "b", "r"), p.order())
+        // A later move to the end is not Undo: the owner position rules out the old slot.
+        p.refresh(listOf(visible.first(), visible.last().copy(placement = Placement.Backlog)))
+        p.refresh(listOf(visible.first(), visible.last().copy(position = 3)))
+        assertEquals(listOf("a", "r", "b"), p.order())
+    }
+
+    @Test
+    fun undoAfterTombstonesAndRenumberingKeepsThePeerFirst() = runTest {
+        val p = ProxySidebar(this, "x", "y", "r", "b", "c")
+        for (id in listOf("x", "y")) {
+            p.h.socket.deliver(
+                FakeHost.event(
+                    buildJsonObject {
+                        put("kind", "threadDeleted")
+                        put("threadId", id)
+                        put("deleted", true)
+                    },
+                    peer.id,
+                )
+            )
+        }
+        runCurrent()
+        assertEquals(listOf("r", "b", "c"), p.slots())
+        checkRenumberedUndo(p)
+    }
+
+    @Test
+    fun undoAfterSnapshotOnlyDeletionKeepsThePeerFirst() = runTest {
+        val p = ProxySidebar(this, "x", "y", "r", "b", "c")
+        p.refresh(p.rows.takeLast(2))
+        checkRenumberedUndo(p)
+        assertEquals(listOf("x", "y", "r", "b", "c"), p.slots())
+    }
+
+    @Test
+    fun undoAfterSnapshotOnlyDeletionWithoutAnOwnerSuccessor() = runTest {
+        val p = ProxySidebar(this, "x", "y", "r", "b")
+        p.refresh(p.rows.takeLast(1))
+        val expected = listOf("r", "b")
+        assertEquals(expected, p.order())
+        p.refresh(listOf(thread("b", placement = Placement.Backlog)))
+        assertEquals(listOf("r"), p.order())
+        repeat(2) {
+            p.refresh(listOf(thread("b", position = 1)))
+            assertEquals(expected, p.order())
+        }
+    }
+
+    private fun checkRenumberedUndo(p: ProxySidebar) {
+        val expected = listOf("r", "b", "c")
+        assertEquals(expected, p.order())
+        p.refresh(listOf(thread("b", placement = Placement.Backlog), thread("c", position = 4)))
+        assertEquals(listOf("r", "c"), p.order())
+        val restored = listOf(thread("b", position = 1), thread("c", position = 2))
+        p.refresh(restored)
+        assertEquals(expected, p.order())
+        p.refresh(restored)
+        assertEquals(expected, p.order())
+    }
+
+    @Test
+    fun realSidebarDropsAnOmittedPeerSlotWithoutATombstone() = runTest {
+        val p = ProxySidebar(this, "a", "r", "b")
+        p.remote = owner.copy(threads = emptyList())
+        p.h.store.resync("vm")
+        runCurrent()
+        p.refresh(p.rows)
+        assertEquals(listOf("a", "b"), p.order())
+        assertEquals(listOf("a", "r", "b"), p.slots())
+        p.refresh(p.rows, p.sidebar.filterNot { it.id == "r" })
+        assertNull(p.slots())
+        p.refresh(p.rows)
+        assertEquals(listOf("a", "b"), p.slots())
+        assertEquals(listOf("a", "b"), p.order())
+    }
+
+    @Test
+    fun firstLiveProxyReordersOnlyOwnerSlotsAfterRestart() = runTest {
+        restartWithOrder(full = true)
+    }
+
+    @Test
+    fun proxySnapshotReordersWhileThePhoneIsClosed() = runTest { restartWithOrder(full = false) }
+
+    @Test
+    fun missingPositionsKeepSlotsUntilTheOwnerConfirmsThem() = runTest {
+        restartWithOrder(full = true, missing = true)
+    }
+
+    @Test
+    fun hubPositionsKeepSlotsUntilTheOwnerConfirmsThem() = runTest {
+        restartWithOrder(full = true, away = true)
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.restartWithOrder(
+        full: Boolean,
+        missing: Boolean = false,
+        away: Boolean = false,
+    ) {
+        val directory = temporary.newFolder()
+        val disk = PhoneStorage(directory, "wss://relay.test/client")
+        val vm = live.copy(id = "vm")
+        val rows = listOf(thread("a"), thread("b", position = 2))
+        val sidebar =
+            listOf("a", "vm", "b").mapIndexed { index, id ->
+                SidebarThread(
+                    id,
+                    if (id == "vm") vm.id else peer.id,
+                    id,
+                    Placement.Active,
+                    index,
+                    status = ThreadStatus.Idle,
+                    unread = false,
+                )
+            }
+        val old = owner.copy(threads = rows, sidebarThreads = sidebar.takeIf { full })
+        disk.saveSidebar(
+            HostState(
+                peer.id,
+                peer.name,
+                false,
+                0,
+                old,
+                savedOrder =
+                    if (full) null
+                    else sidebar.map { SidebarPosition(ThreadKey(it.host, it.id), it.placement) },
+            )
+        )
+        val next = owner.copy(threads = listOf(thread("b"), thread("a", position = 2)))
+        var reply =
+            if (missing) next.copy(threads = next.threads.map { it.copy(position = null) })
+            else next
+        var remote = owner.copy(threads = listOf(thread("vm")))
+        val h =
+            Harness(
+                this,
+                storageDirectory = directory,
+                responder = { call ->
+                    FakeHost.result(
+                        call,
+                        (if (call["host"]?.jsonPrimitive?.content == vm.id) remote else reply)
+                            .toJson(),
+                    )
+                },
+            )
+        fun order() =
+            ThreadGrouping.byWarp(
+                    h.store.hosts.value,
+                    placement = Placement.Active,
+                    preferredOrderingHost = peer.id,
+                )
+                .flatMap { it.rows }
+                .map { it.thread.id }
+        h.store.start()
+        runCurrent()
+        assertTrue(h.store.host(peer.id)!!.hasSidebarOrder)
+        h.socket.deliver(hosts(if (away) peer else live, vm))
+        runCurrent()
+        if (missing || away) {
+            assertEquals(listOf("a", "vm", "b"), order())
+            reply = next
+            if (away) h.socket.deliver(hosts(live, vm)) else h.store.resync(peer.id)
+            runCurrent()
+        }
+        assertEquals(listOf("b", "vm", "a"), order())
+        // A refresh while the peer row is in Backlog must not discard its Active slot for Undo.
+        remote = owner.copy(threads = listOf(thread("vm", placement = Placement.Backlog)))
+        h.store.resync(vm.id)
+        runCurrent()
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(listOf("b", "a"), order())
+        remote = owner.copy(threads = listOf(thread("vm")))
+        h.store.resync(vm.id)
+        runCurrent()
+        assertEquals(listOf("b", "vm", "a"), order())
+    }
+
+    @Test
+    fun newProxyRowsFollowTheSavedRowsInOwnerOrder() = runTest {
+        val existing = thread("first", position = 2)
+        val sidebar =
+            SidebarThread(
+                existing.id,
+                peer.id,
+                existing.title,
+                existing.placement,
+                existing.position,
+                status = existing.status,
+                unread = false,
+            )
+        var data = owner.copy(threads = listOf(existing), sidebarThreads = listOf(sidebar))
+        val h = Harness(this, responder = { call -> FakeHost.result(call, data.toJson()) })
+        h.store.start()
+        h.socket.deliver(hosts(live))
+        runCurrent()
+        data = data.copy(sidebarThreads = null)
+        h.store.resync(peer.id)
+        runCurrent()
+        val before = h.socket.calls("snapshot").size
+        val stale = data
+        h.socket.responder = { null }
+        for ((index, id) in listOf("z", "b").withIndex()) {
+            data = data.copy(threads = data.threads + thread(id, position = index))
+            h.socket.deliver(
+                FakeHost.event(
+                    buildJsonObject {
+                        put("kind", "thread")
+                        put("threadId", id)
+                        put("thread", thread(id, position = 1 - index).toJson())
+                    },
+                    peer.id,
+                )
+            )
+            runCurrent()
+        }
+        // The second arrival needs a trailing read, not a second request in flight.
+        assertEquals(before + 1, h.socket.calls("snapshot").size)
+        h.socket.responder = { call -> FakeHost.result(call, data.toJson()) }
+        h.socket.deliver(FakeHost.result(h.socket.calls("snapshot").last(), stale.toJson()))
+        runCurrent()
+        assertEquals(before + 2, h.socket.calls("snapshot").size)
+        val sections = ThreadGrouping.byWarp(h.store.hosts.value, peer.id, Placement.Active)
+        assertEquals(listOf("first", "z", "b"), sections.flatMap { it.rows }.map { it.thread.id })
+    }
+
+    @Test
+    fun retiredRemoteRowsDoNotUseUpLiveDesktopSlots() = runTest {
+        val vm = live.copy(id = "vm")
+        val rows = listOf(thread("x", position = 1), thread("y", position = 3))
+        val sidebar =
+            listOf("gone", "x", "middle", "y").mapIndexed { i, id ->
+                SidebarThread(
+                    id,
+                    if (i % 2 == 0) vm.id else peer.id,
+                    id,
+                    Placement.Active,
+                    i,
+                    status = ThreadStatus.Idle,
+                    unread = false,
+                )
+            }
+        var desktop = owner.copy(threads = rows, sidebarThreads = sidebar)
+        val remote =
+            owner.copy(threads = listOf(thread("middle")), retiredTitles = mapOf("gone" to "Old"))
+        val h =
+            Harness(
+                this,
+                responder = { call ->
+                    FakeHost.result(
+                        call,
+                        (if (call["host"]?.jsonPrimitive?.content == vm.id) remote else desktop)
+                            .toJson(),
+                    )
+                },
+            )
+        h.store.start()
+        h.socket.deliver(hosts(live, vm))
+        runCurrent()
+        desktop = desktop.copy(sidebarThreads = null)
+        h.store.resync(peer.id)
+        runCurrent()
+        desktop = desktop.copy(threads = listOf(thread("x"), thread("y", position = 2)))
+        h.store.resync(peer.id)
+        runCurrent()
+        val sections =
+            ThreadGrouping.byWarp(
+                h.store.hosts.value,
+                placement = Placement.Active,
+                preferredOrderingHost = peer.id,
+            )
+        assertEquals(listOf("x", "middle", "y"), sections.flatMap { it.rows }.map { it.thread.id })
+        // A uniform renumbering doesn't move either thread past a different computer's rows.
+        desktop =
+            desktop.copy(threads = listOf(thread("x", position = 1), thread("y", position = 3)))
+        h.store.resync(peer.id)
+        runCurrent()
+        val refreshed =
+            ThreadGrouping.byWarp(
+                h.store.hosts.value,
+                placement = Placement.Active,
+                preferredOrderingHost = peer.id,
+            )
+        assertEquals(listOf("x", "middle", "y"), refreshed.flatMap { it.rows }.map { it.thread.id })
+    }
+
+    @Test
+    fun movingAWarpOverALiveProxyReplacesTheCachedOrder() = runTest {
+        val rows =
+            listOf(
+                thread("a", warp = "one"),
+                thread("b", position = 1, warp = "two"),
+                thread("z", warp = "two", parent = "b", placement = Placement.Backlog)
+                    .copy(delegation = "finished"),
+                thread("y", position = 1, warp = "two", parent = "b", placement = Placement.Backlog)
+                    .copy(delegation = "finished"),
+            )
+        val proxy =
+            owner.copy(
+                threads = rows,
+                warps =
+                    listOf(Warp("one", "One", 1), Warp("two", "Two", 2), Warp("three", "Three", 3)),
+                capabilities = Capabilities(warpEdits = true, rootWarpMoves = true),
+            )
+        val sleeping =
+            SidebarThread(
+                "sleeping",
+                "vm",
+                "Sleeping",
+                Placement.Active,
+                0,
+                status = ThreadStatus.Idle,
+                unread = false,
+            )
+        val hidden = sleeping.copy(id = "hidden", warp = "one", position = 1)
+        var data =
+            proxy.copy(
+                sidebarThreads =
+                    listOf(sleeping, hidden) +
+                        rows.map { row ->
+                            SidebarThread(
+                                row.id,
+                                peer.id,
+                                row.title,
+                                row.placement,
+                                row.position!! + 2,
+                                row.warp,
+                                parent = row.parent,
+                                delegation = row.delegation,
+                                status = row.status,
+                                unread = false,
+                            )
+                        }
+            )
+        val vm =
+            HostState(
+                "vm",
+                "VM",
+                true,
+                0,
+                data.copy(threads = emptyList()),
+                proxy.warps.orEmpty(),
+                syncGeneration = 1,
+            )
+        val h = Harness(this, responder = { call -> FakeHost.result(call, data.toJson()) })
+        fun warps() = ThreadGrouping.byWarp(h.store.hosts.value, peer.id).map { it.warpId }
+        h.store.start()
+        h.socket.deliver(hosts(live))
+        runCurrent()
+        // Moving Active must not affect children whose own positions are in Backlog.
+        data = proxy.copy(threads = rows.reversed())
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(listOf("one", "two"), warps())
+        assertTrue(h.store.act(peer.id, Action.MoveWarp("two", Placement.Active, "a")))
+        assertEquals(listOf("two", "one"), warps())
+        data =
+            proxy.copy(
+                threads =
+                    rows.map {
+                        if (it.placement == Placement.Active) it.copy(position = 1 - it.position!!)
+                        else it
+                    }
+            )
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(listOf("two", "one"), warps())
+        assertEquals(
+            listOf("b", "z", "y"),
+            ThreadGrouping.byWarp(h.store.hosts.value, peer.id).first().rows.map { it.thread.id },
+        )
+        val hosts = h.store.hosts.value + vm
+        val preferred = hosts.first { it.hasSidebarOrder }.id
+        assertEquals(peer.id, preferred)
+        // The sleeping computer's row was absent when the move was accepted. Its slot stays first.
+        val restored = ThreadGrouping.byWarp(hosts, preferredOrderingHost = preferred)
+        assertEquals(listOf("two", "one"), restored.mapNotNull { it.warpId })
+        assertEquals("sleeping", restored.first().rows.first().thread.id)
+        assertEquals(listOf("hidden", "a"), restored.last().rows.map { it.thread.id })
+
+        // Move past a new warp while its owner position read is still in flight.
+        val c = thread("c", warp = "three", position = 2)
+        h.socket.responder = { call ->
+            if (call["call"]?.jsonPrimitive?.content == "snapshot") null
+            else FakeHost.result(call, empty)
+        }
+        h.socket.deliver(
+            FakeHost.event(
+                buildJsonObject {
+                    put("kind", "thread")
+                    put("threadId", c.id)
+                    put("thread", c.toJson())
+                },
+                peer.id,
+            )
+        )
+        runCurrent()
+        assertEquals(listOf("two", "one", "three"), warps())
+        assertTrue(h.store.act(peer.id, Action.MoveWarp("one", Placement.Active, null)))
+        val expected = listOf("two", "three", "one")
+        assertEquals(expected, warps())
+        data =
+            data.copy(
+                threads =
+                    data.threads.map { if (it.id == "a") it.copy(position = 2) else it } +
+                        c.copy(position = 1)
+            )
+        h.socket.responder = { call -> FakeHost.result(call, data.toJson()) }
+        h.store.resync(peer.id)
+        runCurrent()
+        assertEquals(expected, warps())
+        // The hidden member must not pull its warp back to the front on reconnect.
+        val returned =
+            ThreadGrouping.byWarp(h.store.hosts.value + vm, preferredOrderingHost = peer.id)
+        assertEquals(expected, returned.mapNotNull { it.warpId })
+        assertEquals(listOf("hidden", "a"), returned.last().rows.map { it.thread.id })
     }
 
     @Test

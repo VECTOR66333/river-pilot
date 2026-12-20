@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { claimEscape, useEscape } from './hooks';
+import { showInfoDialog } from './inputModality';
 import type { InvalidSkill, Skill } from './types';
 
 /** What a thread's agent has in context: its instruction files and the skills it can load. */
@@ -75,7 +76,7 @@ export function SkillsDialog({
   useEscape(true, dismiss);
   useEffect(() => {
     const element = dialog.current!;
-    element.showModal();
+    showInfoDialog(element);
     return () => element.close();
   }, []);
   const { docs, skills, invalidSkills } = context ?? { docs: [], skills: [], invalidSkills: [] };

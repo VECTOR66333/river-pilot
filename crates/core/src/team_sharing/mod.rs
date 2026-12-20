@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{app::Core, model::Thread};
 
+pub use river_pilot_net::{EndpointId, SecretKey};
+
 pub use self::{
     allowlist::*, auth::*, config::*, db::*, dto::*, iroh_protocol::*, iroh_transport::*,
     metrics::*, peers_config::*, routing::*, tool::*,
@@ -46,6 +48,7 @@ pub use self::{
 pub const LOCAL_ONLY_FLAG: &str = "local_only";
 pub const EVENT: &str = "river-pilot-team-shares-changed";
 const FENCE_TASK: &str = "team_shares_active";
+const HOSTED_OUTBOUND_FENCE_TASK: &str = "team_hosted_outbound_pending";
 const FENCE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM maintenance WHERE task=?1 AND done=1)";
 
 pub fn is_local_only_flags(flags: &BTreeSet<String>) -> bool {
@@ -634,10 +637,10 @@ pub fn authorize_external_team_thread_resume(
     authorize_external_team_turn(root, config, store, thread_id, req_id.as_deref())
 }
 
-pub(crate) fn set_active_shares_fence(conn: &rusqlite::Connection, active: bool) -> Result<bool> {
+fn set_maintenance_fence(conn: &rusqlite::Connection, task: &str, active: bool) -> Result<bool> {
     let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance')";
     let has_m: bool = conn.query_row(q, [], |r| r.get(0))?;
-    if !has_m || conn.query_row(FENCE_SQL, [FENCE_TASK], |r| r.get::<_, bool>(0))? == active {
+    if !has_m || conn.query_row(FENCE_SQL, [task], |r| r.get::<_, bool>(0))? == active {
         return Ok(false);
     }
     let sql = if active {
@@ -646,37 +649,75 @@ pub(crate) fn set_active_shares_fence(conn: &rusqlite::Connection, active: bool)
         "DELETE FROM maintenance WHERE task=?1"
     };
     crate::store::atomically_conn(conn, "team_share_fence", |c| {
-        c.execute(sql, [FENCE_TASK])?;
+        c.execute(sql, [task])?;
         crate::store::sync_flag_schema_version_conn(c)
     })?;
     Ok(true)
+}
+
+pub(crate) fn set_active_shares_fence(conn: &rusqlite::Connection, active: bool) -> Result<bool> {
+    set_maintenance_fence(conn, FENCE_TASK, active)
+}
+
+pub(crate) fn set_hosted_outbound_fence_durable(
+    st: &mut crate::store::Store,
+    active: bool,
+) -> Result<()> {
+    if st.with_durable_commit(|st| {
+        set_maintenance_fence(&st.conn, HOSTED_OUTBOUND_FENCE_TASK, active)
+    })? {
+        let _ = st.checkpoint_wal_passive(std::time::Duration::from_secs(5));
+    }
+    Ok(())
+}
+
+pub(crate) fn lower_hosted_fence_if_idle(c: &Core, db: &TeamSharingDb, now: i64) {
+    if !db.has_pending_hosted_request_routes(now).unwrap_or(true) {
+        let mut st = c.state.store.lock();
+        let _ = set_hosted_outbound_fence_durable(&mut st, false);
+        drop(st);
+        iroh_transport::wake_hosted_fence_reaper(&c.state.root);
+    }
 }
 
 /// Indexed fence query matching `requests_external_team_undelivered` so `save_thread`
 /// and status sync never scan the full `requests` history.
 pub(crate) const UNDELIVERED_EXTERNAL_REPLY_FENCE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.externalReplyDelivered')=0 AND COALESCE(json_extract(body,'$.outcome'),'')!='canceled' AND COALESCE(json_extract(body,'$.externalTeamCaller.requestId'),'')!='')";
 
-/// Returns `9` while any unsettled/resumable `Caller::ExternalTeam` row or
-/// undelivered external reply (`externalReplyDelivered = false`) exists (so
-/// pre-3b-1c builds capped at `2..=8` cannot open the DB and drop replies),
-/// `8` while active team shares exist (blocking pre-Team `2..=7` builds),
-/// `6` while any non-purged thread / peer-outbox row persists `local_only`,
-/// else `2`.
+/// Returns `10` while any unsettled/resumable/undelivered hosted `Caller::ExternalTeam`
+/// row (`email` or `verifiedOrg`) or pending hosted outbound route exists (blocking
+/// pre-3b-2b `2..=9` builds from deleting hosted replies when `team-peers.toml` lacks
+/// the caller), `9` while OSS-only external requests/undelivered replies exist, `8`
+/// while active team shares exist, `6` while any non-purged thread / peer-outbox row
+/// persists `local_only`, else `2`.
 pub(crate) fn external_caller_fence(conn: &rusqlite::Connection) -> Result<i64> {
     let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)";
     let has = |t: &str| conn.query_row(q, [t], |r| r.get::<_, bool>(0));
     let ex =
         |sql: &str, p: &[&dyn rusqlite::ToSql]| conn.query_row(sql, p, |r| r.get::<_, bool>(0));
-    let (has_req, has_th) = (has("requests")?, has("threads")?);
-    const EXT_Q: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='external_team')";
-    if has_req
-        && (ex(EXT_Q, &[])?
-            || ex(UNDELIVERED_EXTERNAL_REPLY_FENCE_SQL, &[])?
-            || (has_th && ex(RESUMABLE_EXTERNAL_TEAM_FENCE_SQL, &[])?))
-    {
-        return Ok(9);
+    let (has_req, has_th, has_maint) = (has("requests")?, has("threads")?, has("maintenance")?);
+    if has_maint && ex(FENCE_SQL, &[&HOSTED_OUTBOUND_FENCE_TASK])? {
+        return Ok(10);
     }
-    if has("maintenance")? && ex(FENCE_SQL, &[&FENCE_TASK])? {
+    const EXT_Q: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='external_team')";
+    const HOSTED_EXT_Q: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='external_team' AND (json_extract(body,'$.caller.email') IS NOT NULL OR json_extract(body,'$.caller.verifiedOrg')=1))";
+    const HOSTED_UNDELIV_Q: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.externalReplyDelivered')=0 AND COALESCE(json_extract(body,'$.outcome'),'')!='canceled' AND COALESCE(json_extract(body,'$.externalTeamCaller.requestId'),'')!='' AND (json_extract(body,'$.externalTeamCaller.email') IS NOT NULL OR json_extract(body,'$.externalTeamCaller.verifiedOrg')=1))";
+    const HOSTED_RESUMABLE_Q: &str = "SELECT EXISTS(SELECT 1 FROM requests r JOIN threads t ON t.id=r.thread_id WHERE json_extract(r.body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired') AND (json_extract(r.body,'$.externalTeamCaller.email') IS NOT NULL OR json_extract(r.body,'$.externalTeamCaller.verifiedOrg')=1) AND (COALESCE(json_extract(r.body,'$.resume'),0)=1 OR (r.id=json_extract(t.body,'$.requestId') AND (COALESCE(json_extract(t.body,'$.status'),'') NOT IN ('idle','killed') OR COALESCE(json_extract(t.body,'$.interruptedByAll'),0)=1 OR COALESCE(json_extract(t.body,'$.stoppedByAll'),0)=1 OR json_extract(t.body,'$.failedOn') IS NOT NULL))))";
+    if has_req {
+        let any_ext = ex(EXT_Q, &[])?;
+        let any_undeliv = ex(UNDELIVERED_EXTERNAL_REPLY_FENCE_SQL, &[])?;
+        let any_res = has_th && ex(RESUMABLE_EXTERNAL_TEAM_FENCE_SQL, &[])?;
+        if any_ext || any_undeliv || any_res {
+            if (any_ext && ex(HOSTED_EXT_Q, &[])?)
+                || (any_undeliv && ex(HOSTED_UNDELIV_Q, &[])?)
+                || (any_res && ex(HOSTED_RESUMABLE_Q, &[])?)
+            {
+                return Ok(10);
+            }
+            return Ok(9);
+        }
+    }
+    if has_maint && ex(FENCE_SQL, &[&FENCE_TASK])? {
         return Ok(8);
     }
     const TH_Q: &str = "SELECT EXISTS(SELECT 1 FROM threads WHERE json_type(body,'$.flags')='array' AND json_array_length(body,'$.flags')>0 AND EXISTS(SELECT 1 FROM json_each(json_extract(body,'$.flags')) WHERE value=?1))";
@@ -705,12 +746,21 @@ pub(crate) fn set_fence_durable(st: &mut crate::store::Store, on: bool) -> Resul
 pub(crate) fn sync_active_shares_fence_at(root: &Path) -> Result<()> {
     let p = root.join("threads.sqlite");
     if p.exists() {
-        let db = TeamSharingDb::open_if_exists_read_only(root)?;
-        let active = db.map(|d| d.has_any_shares()).transpose()?.unwrap_or(false);
+        let now = chrono::Utc::now().timestamp_millis();
+        let (active, hosted_out) = match TeamSharingDb::open_if_exists_read_only(root)? {
+            Some(d) => (
+                d.has_any_shares()?,
+                d.has_pending_hosted_request_routes(now)?,
+            ),
+            None => (false, false),
+        };
         let c = crate::store::connect(&p, rusqlite::OpenFlags::default(), None)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
-        set_active_shares_fence(&c, active)?;
-        let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let changed = set_active_shares_fence(&c, active)?
+            | set_maintenance_fence(&c, HOSTED_OUTBOUND_FENCE_TASK, hosted_out)?;
+        if changed {
+            let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
     }
     Ok(())
 }
@@ -722,6 +772,7 @@ pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> R
             db.clear_history_preserving_identity()?;
         }
     } else {
+        let _ob = iroh_transport::lock_outbox_db();
         db::remove_sidecars(root)?;
         remove_peers_file(root)?;
     }
@@ -2313,6 +2364,25 @@ pub struct DirectoryShare {
     pub version: i64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DirectoryHost {
+    pub host_id: String,
+    pub host_name: String,
+    pub endpoint_id: String,
+    pub relays: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<String>,
+    pub applied_version: i64,
+    pub last_seen_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedAttestation {
+    pub caller: ExternalCallerIdentity,
+    pub exp: i64,
+}
+
 #[derive(Clone, Debug)]
 pub enum DirectoryShareMutation {
     Upsert {
@@ -2362,6 +2432,31 @@ pub trait TeamDirectory: Send + Sync + 'static {
     fn is_available(&self, core: &Core) -> bool;
     fn list_peers<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryPeer>>>;
     fn list_shares<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryShare>>>;
+    fn resolve_owner_hosts<'a>(
+        &'a self,
+        _: &'a Core,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<DirectoryHost>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Implementations MUST cache minted attestation tokens until near expiry so
+    /// repeated hosted P2P RPCs reuse pooled connections instead of rotating per call.
+    fn mint_attestation<'a>(
+        &'a self,
+        _: &'a Core,
+        _: EndpointId,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn verify_attestation<'a>(
+        &'a self,
+        _: &'a Core,
+        _: EndpointId,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<VerifiedAttestation>>> {
+        Box::pin(async { Ok(None) })
+    }
     fn sync_share_mutation<'a>(
         &'a self,
         _core: &'a Core,
@@ -2392,6 +2487,147 @@ pub trait TeamDirectory: Send + Sync + 'static {
 
 pub fn directories() -> Vec<Arc<dyn TeamDirectory>> {
     crate::modules::team_directories()
+}
+
+pub(crate) fn encode_route_hosts(host_ids: &[String]) -> String {
+    let c: Vec<&str> = host_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match c.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        many => serde_json::to_string(many).unwrap_or_else(|_| many[0].to_owned()),
+    }
+}
+
+pub(crate) fn decode_route_hosts(raw: &str) -> Vec<String> {
+    let s = raw.trim();
+    if s.starts_with('[')
+        && let Ok(v) = serde_json::from_str::<Vec<String>>(s)
+    {
+        return v
+            .into_iter()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+    }
+    (!s.is_empty()).then(|| s.to_owned()).into_iter().collect()
+}
+
+/// Public HTTPS relay URLs currently reported by the unified Iroh endpoint (empty if not Ready).
+pub fn current_team_relays() -> Vec<String> {
+    crate::phone_endpoint::team_endpoint_info()
+        .map(|(_, relays, _)| relays)
+        .unwrap_or_default()
+}
+
+/// Signs the canonical team directory coordinator endpoint ownership proof
+/// using this daemon's Iroh Ed25519 key (`iroh.key`), returning `(endpoint_id_hex, signature_hex)`.
+pub fn sign_endpoint_proof(
+    root: &Path,
+    host: &str,
+    owner_subject: &str,
+    session_id: &str,
+    proof_ts_ms: i64,
+) -> Result<(String, String)> {
+    anyhow::ensure!(
+        ![owner_subject, session_id, host]
+            .iter()
+            .any(|s| s.is_empty() || s.contains('\n')),
+        "Endpoint proof fields must be non-empty single lines"
+    );
+    let key = crate::iroh_key::load_or_create(root, host)?;
+    let secret = river_pilot_net::SecretKey::from_bytes(key.bytes());
+    let ep = secret.public().to_string();
+    let msg = format!(
+        "river-pilot-team-host-v1\n{owner_subject}\n{session_id}\n{host}\n{ep}\n{proof_ts_ms}"
+    );
+    Ok((ep, hex::encode(secret.sign(msg.as_bytes()).to_bytes())))
+}
+
+/// Verifies a team directory coordinator attestation EdDSA JWT (`typ = river-pilot-team-attest+jwt`,
+/// `aud = river-pilot-team-v1`) against a cached JWKS document, binding `claims.endpoint_id`
+/// strictly to the QUIC-authenticated `expected_endpoint_id`.
+pub fn verify_team_attest_jwt(
+    token: &str,
+    jwks: &serde_json::Value,
+    allowed_issuers: &[&str],
+    expected_endpoint_id: &str,
+    owner_company_domain: Option<&str>,
+    now_s: i64,
+) -> Result<VerifiedAttestation> {
+    use base64::Engine as _;
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+    #[derive(Deserialize)]
+    struct Claims {
+        email: String,
+        company_domain: String,
+        endpoint_id: String,
+        exp: i64,
+        #[serde(default)]
+        nbf: Option<i64>,
+    }
+    anyhow::ensure!(!allowed_issuers.is_empty(), "Missing allowed issuers");
+    let hdr = jsonwebtoken::decode_header(token)?;
+    anyhow::ensure!(
+        hdr.alg == Algorithm::EdDSA && hdr.typ.as_deref() == Some("river-pilot-team-attest+jwt"),
+        "Invalid team attestation header"
+    );
+    let kid = hdr
+        .kid
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Missing kid"))?;
+    let x = jwks["keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|k| {
+            k["kid"].as_str() == Some(kid)
+                && k["kty"].as_str() == Some("OKP")
+                && k["crv"].as_str() == Some("Ed25519")
+        })
+        .and_then(|k| k["x"].as_str())
+        .ok_or_else(|| anyhow::anyhow!("Unknown attestation kid"))?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(x)?;
+    anyhow::ensure!(raw.len() == 32, "Invalid Ed25519 JWK");
+    let mut v = Validation::new(Algorithm::EdDSA);
+    v.set_issuer(allowed_issuers);
+    v.set_audience(&["river-pilot-team-v1"]);
+    v.set_required_spec_claims(&["iss", "aud", "sub", "exp"]);
+    (v.validate_exp, v.leeway) = (false, 0);
+    let c = jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_ed_der(&raw), &v)?.claims;
+    anyhow::ensure!(c.exp > now_s, "Team attestation expired");
+    anyhow::ensure!(
+        c.exp.saturating_sub(now_s) <= 3660,
+        "Team attestation lifetime too long"
+    );
+    anyhow::ensure!(
+        c.nbf.is_none_or(|n| n <= now_s + 60),
+        "Team attestation not yet valid"
+    );
+    anyhow::ensure!(
+        c.endpoint_id == expected_endpoint_id,
+        "Attestation endpoint mismatch"
+    );
+    let (email, domain) = (
+        c.email.trim().to_ascii_lowercase(),
+        c.company_domain.trim().to_ascii_lowercase(),
+    );
+    anyhow::ensure!(
+        !email.is_empty() && !domain.is_empty(),
+        "Attestation missing identity claims"
+    );
+    Ok(VerifiedAttestation {
+        caller: ExternalCallerIdentity::hosted_staff(
+            expected_endpoint_id.to_owned(),
+            email,
+            domain,
+            owner_company_domain,
+        ),
+        exp: c.exp,
+    })
 }
 
 /// Applies a Coordinator `/shares/mine` snapshot durably to `team-sharing.sqlite`,

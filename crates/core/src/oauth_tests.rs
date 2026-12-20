@@ -49,12 +49,26 @@ pub(crate) struct Mock {
     revoke_unavailable: u32,
     /// Holds each revocation until given a permit.
     hold_revoke: Option<Arc<tokio::sync::Semaphore>>,
+    /// Observed `(endpoint, User-Agent)` headers across discovery, token, and revoke calls.
+    user_agents: Vec<(&'static str, Option<String>)>,
+}
+
+fn record_user_agent(mock: &mut Mock, endpoint: &'static str, headers: &HeaderMap) {
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    mock.user_agents.push((endpoint, ua));
 }
 
 pub(crate) type Shared = Arc<Mutex<Mock>>;
 
-async fn metadata(State(shared): State<Shared>) -> Json<Value> {
-    let hold = shared.lock().hold_metadata.clone();
+async fn metadata(State(shared): State<Shared>, headers: HeaderMap) -> Json<Value> {
+    let hold = {
+        let mut mock = shared.lock();
+        record_user_agent(&mut mock, "metadata", &headers);
+        mock.hold_metadata.clone()
+    };
     if let Some(hold) = hold {
         hold.notified().await;
     }
@@ -90,10 +104,12 @@ fn tokens(mock: &mut Mock) -> Value {
 
 async fn token(
     State(shared): State<Shared>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let hold = {
         let mut mock = shared.lock();
+        record_user_agent(&mut mock, "token", &headers);
         mock.token_requests.push(form.clone());
         mock.hold
             .clone()
@@ -191,9 +207,14 @@ const LEAKED: &str = "subject_token=LEAKED-MARKER";
 
 async fn revoke(
     State(mock): State<Shared>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> StatusCode {
-    let hold = mock.lock().hold_revoke.clone();
+    let hold = {
+        let mut mock = mock.lock();
+        record_user_agent(&mut mock, "revoke", &headers);
+        mock.hold_revoke.clone()
+    };
     if let Some(hold) = hold {
         hold.acquire().await.unwrap().forget();
     }
@@ -1586,6 +1607,141 @@ async fn a_server_that_offers_token_exchange_makes_another_computers_session() {
     let failed = session.exchange("vm-4").await.unwrap().grant;
     assert!(session.revoke_grant(&failed).await.is_err());
     session.revoke_grant(&failed).await.unwrap();
+}
+
+#[tokio::test]
+async fn oauth_requests_send_official_client_user_agent_only_to_preset_services() {
+    let oauth_hosts: std::collections::BTreeSet<String> = crate::provider::presets()
+        .iter()
+        .filter_map(|preset| preset.oauth.as_ref().map(|oauth| oauth.issuer.as_str()))
+        .filter_map(|issuer| reqwest::Url::parse(issuer).ok())
+        .filter_map(|url| url.host_str().map(str::to_owned))
+        .collect();
+    assert!(
+        oauth_hosts.len() >= 2,
+        "expected every shipped OAuth preset issuer host to be tested, got: {oauth_hosts:?}"
+    );
+    for hosted_host in &oauth_hosts {
+        assert!(
+            crate::provider::is_preset_service_url(&format!(
+                "https://{hosted_host}/.well-known/oauth-authorization-server"
+            )),
+            "preset OAuth host {hosted_host} must match metadata URL"
+        );
+        assert!(
+            crate::provider::is_preset_service_url(&format!("https://{hosted_host}/oauth/token")),
+            "preset OAuth host {hosted_host} must match token URL"
+        );
+        assert!(
+            crate::provider::is_preset_service_url(&format!(
+                "https://{hosted_host}:443/oauth/revoke"
+            )),
+            "preset OAuth host {hosted_host} must match explicit :443 revoke URL"
+        );
+        for rejected in [
+            format!("http://{hosted_host}/oauth/token"),
+            format!("https://{hosted_host}:8443/oauth/token"),
+            format!("https://{hosted_host}.evil.example/oauth/token"),
+        ] {
+            assert!(
+                !crate::provider::is_preset_service_url(&rejected),
+                "must not send client UA to {rejected}"
+            );
+        }
+    }
+    assert!(!crate::provider::is_preset_service_url(
+        "https://auth.example.com/.well-known/oauth-authorization-server"
+    ));
+
+    // 1. Third-party OAuth issuer receives NO River Pilot User-Agent header.
+    let third_party_server = server().await;
+    let third_party_root = tempfile::tempdir().unwrap();
+    let third_party_session = signed_in(&third_party_server, &third_party_root).await;
+    third_party_session
+        .0
+        .inner
+        .lock()
+        .credentials
+        .as_mut()
+        .unwrap()
+        .expires_at = Some(0);
+    SessionAuth::credentials(&third_party_session, None)
+        .await
+        .unwrap();
+    third_party_session.sign_out().await.unwrap();
+    let third_party_uas = third_party_server.mock.lock().user_agents.clone();
+    assert!(
+        third_party_uas.iter().any(|(ep, _)| *ep == "metadata")
+            && third_party_uas
+                .iter()
+                .filter(|(ep, _)| *ep == "token")
+                .count()
+                >= 2
+            && third_party_uas.iter().any(|(ep, _)| *ep == "revoke"),
+        "expected full OAuth lifecycle calls: {third_party_uas:?}"
+    );
+    for (endpoint, ua) in &third_party_uas {
+        assert_eq!(
+            ua, &None,
+            "third-party OAuth {endpoint} request must not receive River Pilot User-Agent"
+        );
+    }
+
+    // 2. Built-in hosted service OAuth endpoints carry the version-derived
+    //    River Pilot User-Agent across metadata discovery, token exchange,
+    //    refresh, and revocation.
+    let hosted_server = server().await;
+    let hosted_root = tempfile::tempdir().unwrap();
+    let hosted_session =
+        Session::open(hosted_root.path(), "test", config(&hosted_server.issuer)).unwrap();
+    hosted_session
+        .0
+        .test_send_user_agent
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let url = Url::parse(&hosted_session.start(Mode::Loopback).await.unwrap()).unwrap();
+    assert_eq!(
+        approve(&hosted_server, &url, Some(&hosted_server.issuer)).await,
+        200
+    );
+    settled(&hosted_session).await;
+    assert!(
+        hosted_session.status().ready,
+        "{:?}",
+        hosted_session.status()
+    );
+    hosted_session
+        .0
+        .inner
+        .lock()
+        .credentials
+        .as_mut()
+        .unwrap()
+        .expires_at = Some(0);
+    SessionAuth::credentials(&hosted_session, None)
+        .await
+        .unwrap();
+    hosted_session.sign_out().await.unwrap();
+
+    let expected = Some(river_pilot_harness::build::user_agent());
+    let observed = hosted_server.mock.lock().user_agents.clone();
+    assert!(
+        observed.iter().any(|(ep, _)| *ep == "metadata"),
+        "expected metadata discovery call: {observed:?}"
+    );
+    assert!(
+        observed.iter().filter(|(ep, _)| *ep == "token").count() >= 2,
+        "expected token exchange and refresh calls: {observed:?}"
+    );
+    assert!(
+        observed.iter().any(|(ep, _)| *ep == "revoke"),
+        "expected revocation call: {observed:?}"
+    );
+    for (endpoint, ua) in &observed {
+        assert_eq!(
+            ua, &expected,
+            "hosted service OAuth {endpoint} request must carry River Pilot User-Agent"
+        );
+    }
 }
 
 /// A computer keeps a session a linked host made for it as its own, saved

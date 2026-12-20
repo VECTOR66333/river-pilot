@@ -164,16 +164,13 @@ export function nonTopUpReason(wallet: Pick<ProviderWallet, 'billingRail' | 'isT
   return 'Manage provider billing to add credits.';
 }
 
-/** Picks the wallet to highlight in the status bar: active account first, else first wallet. */
+/** Only use the first wallet for the overview, never for another account. */
 export function selectPrimaryWallet(
   entries: readonly ProviderWallet[] | undefined,
   activeAccount?: string | null,
 ): ProviderWallet | undefined {
   if (!entries?.length) return undefined;
-  if (activeAccount) {
-    const exact = entries.find((entry) => entry.account === activeAccount);
-    if (exact) return exact;
-  }
+  if (activeAccount) return entries.find((entry) => entry.account === activeAccount);
   return entries[0];
 }
 
@@ -452,6 +449,8 @@ const store = createProviderStore<ProviderWallet>({
   turnDebounceMs: TURN_DEBOUNCE_MS,
   filterUnknownSignIn: true,
   forceOnSignIn: true,
+  clearOnStop: true,
+  listenResync: true,
   clearListenersOnReset: true,
   parseRead(answer) {
     const read = answer as Partial<ProviderWalletsList> | undefined;

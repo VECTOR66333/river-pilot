@@ -68,6 +68,7 @@ export interface ProviderStoreOptions<T extends ProviderSnapshotEntry> {
   forceOnSignIn?: boolean;
   clearOnStop?: boolean;
   listenResync?: boolean;
+  listenChatgpt?: boolean;
   parseRead(raw: unknown): ProviderReadResult<T>;
   filterSnapshot?(entry: T): boolean;
   onPublish?(entries: readonly T[], watching: boolean): void;
@@ -104,6 +105,7 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
   let watching:
     | {
         users: number;
+        params?: (force: boolean) => object;
         stops: Promise<() => void>[];
         stopRows?: () => void;
         poll: ReturnType<typeof setInterval>;
@@ -190,15 +192,16 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
           if (options.requireWatching && !watching) break;
           pendingAgain = false;
           const method = useForce && options.forceMethod ? options.forceMethod : options.method;
+          const params = watching?.params?.(useForce) ?? {};
           useForce = false;
           const readGen = generation;
           try {
-            const answer = await backend<unknown>(method, {});
-            if (options.requireWatching && !watching) break;
+            const answer = await backend<unknown>(method, params);
+            if (!watching && (options.requireWatching || readGen !== generation)) break;
             if (readGen === generation) acceptRead(options.parseRead(answer));
             else pendingAgain = true;
           } catch (error) {
-            if (options.requireWatching && !watching) break;
+            if (!watching && (options.requireWatching || readGen !== generation)) break;
             if (readGen !== generation) {
               pendingAgain = true;
               continue;
@@ -295,13 +298,18 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
     }
   };
 
-  const watch = () => {
+  const watch = (params?: (force: boolean) => object) => {
     if (!watching) {
       options.onWatchStart?.();
       const stops: Promise<() => void>[] = [
         listen<SignInEvent>('river-pilot-sign-in', ({ payload }) => handleSignInEvent(payload)),
         listen('river-pilot-config', () => void refresh(false)),
       ];
+      if (options.listenChatgpt) {
+        // The dedicated ChatGPT driver emits no sign-in epoch. Drop any
+        // previous reading before a delayed response can restore it.
+        stops.push(listen('river-pilot-chatgpt', () => handleSignInEvent({ account: 'chatgpt' })));
+      }
       if (options.listenResync) {
         stops.push(listen('river-pilot-resync', handleResync));
       }
@@ -337,7 +345,7 @@ export function createProviderStore<T extends ProviderSnapshotEntry>(
             }
           : undefined;
       if (onVisibility) document.addEventListener('visibilitychange', onVisibility);
-      watching = { users: 0, stops, stopRows, poll, onVisibility };
+      watching = { users: 0, stops, stopRows, poll, onVisibility, params };
       void refresh(false);
     }
     const active = watching;

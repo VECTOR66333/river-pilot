@@ -9,6 +9,7 @@ import ai.river.pilot.ui.RiverPilotPalette
 import ai.river.pilot.ui.StateMark
 import ai.river.pilot.ui.StatusColors
 import ai.river.pilot.ui.colors
+import ai.river.pilot.ui.localizedLabel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -175,7 +176,7 @@ internal fun IconSamples() {
                     StateMark(mark, Modifier.testTag("status-${mark.name}"))
                     if (mark != ThreadMark.Unread) StateMark(mark, unread = true)
                 }
-                Caption(mark.label)
+                Caption(mark.localizedLabel())
             }
         }
     }

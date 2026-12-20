@@ -98,7 +98,13 @@ fn pick(c: &Core, who: &str, kind: &str, id: &str, send: bool) -> Result<Option<
         if send {
             let mut t = st.thread(who)?;
             preflight_share_thread_with_store(&st, &t)?;
-            (t.id, t.host) = (r.object_id.clone(), r.host_id.clone());
+            (t.id, t.host) = (
+                r.object_id.clone(),
+                super::decode_route_hosts(&r.host_id)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default(),
+            );
             (t.published, t.parent, t.warp) = (None, None, None);
             t.flags.clear();
             crate::modules::allow_warp_send(&st, who, &t)?;
@@ -114,6 +120,21 @@ fn pick(c: &Core, who: &str, kind: &str, id: &str, send: bool) -> Result<Option<
                     .ok()
                     .filter(|has| *has)
                     .map(|_| shared_transport(c) as ExtT)
+            })
+    } else if let Some(dir_id) = r.namespace.strip_prefix("dir:") {
+        TRANSPORTS
+            .get()
+            .and_then(|m| {
+                let g = m.read();
+                g.get(&Some(host)).or_else(|| g.get(&None)).cloned()
+            })
+            .or_else(|| {
+                let hosted_on = c.state.config.lock().team_sharing.hosted_directory_enabled;
+                (hosted_on
+                    && super::directories()
+                        .iter()
+                        .any(|d| d.id() == dir_id && d.is_available(c)))
+                .then(|| shared_transport(c) as ExtT)
             })
     } else {
         TRANSPORTS.get().and_then(|m| {

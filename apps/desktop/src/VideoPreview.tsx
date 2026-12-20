@@ -14,6 +14,7 @@ import {
 import { ActionMenu, atPointer, type MenuAction, type MenuPlace } from './ActionMenu';
 import { fileReference } from './fileReference';
 import { Files } from './hooks';
+import { showInfoDialog } from './inputModality';
 import { report } from './report';
 import { saveMediaAs } from './saveFile';
 import { showToast } from './Toast';
@@ -275,7 +276,7 @@ function VideoLightbox({
   useEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) {
-      dialog.showModal();
+      showInfoDialog(dialog);
     }
   }, []);
 

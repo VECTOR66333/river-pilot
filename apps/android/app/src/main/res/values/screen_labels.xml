@@ -44,13 +44,54 @@
     <string name="settings_saved_conversations">Saved conversations</string>
     <string name="settings_title">Settings</string>
 
-    <string name="thread_mark_delegating">Delegating</string>
+    <string name="thread_mark_delegating">Waiting on threads</string>
     <string name="thread_mark_disconnected">Disconnected</string>
     <string name="thread_mark_failed">Failed</string>
     <string name="thread_mark_idle">Idle</string>
     <string name="thread_mark_stopped">Stopped</string>
     <string name="thread_mark_unread">Unread</string>
     <string name="thread_mark_waiting">Needs you</string>
+    <string name="thread_mark_sleeping">Sleeping</string>
+    <string name="thread_mark_armed">Persistent · armed</string>
+    <string name="thread_mark_cooldown">Persistent · quota cooldown</string>
+    <string name="thread_mark_paused">Persistent · paused</string>
+    <string name="thread_mark_silent">Computer not responding</string>
+    <string name="thread_mark_open_task">Idle with an open task</string>
+    <string name="thread_mark_review">Awaiting parent review</string>
+    <string name="thread_mark_ready">Subagents awaiting review</string>
+    <string name="thread_mark_blocked">Delegated work needs attention</string>
+    <string name="thread_mark_draft">Unsent draft</string>
+    <string name="thread_mark_count">%1$d %2$s</string>
+    <plurals name="thread_alert_count">
+        <item quantity="one">%1$d undismissed alert</item>
+        <item quantity="other">%1$d undismissed alerts</item>
+    </plurals>
+    <plurals name="thread_wait_tools">
+        <item quantity="one">Waiting on %1$d tool</item>
+        <item quantity="other">Waiting on %1$d tools</item>
+    </plurals>
+    <string name="thread_wait_target">Waiting on %1$s</string>
+    <plurals name="thread_wait_targets">
+        <item quantity="one">Waiting on %1$s + %2$d more</item>
+        <item quantity="other">Waiting on %1$s + %2$d more</item>
+    </plurals>
+    <string name="thread_wait_delegated">Waiting on delegated work</string>
+    <string name="thread_persistent">Persistent</string>
+    <string name="thread_next_tick">%1$s · next tick %2$s</string>
+    <string name="thread_sleep_until">Sleeping until %1$s</string>
+    <string name="thread_sleep_pending">Sleep after reply · %1$s</string>
+    <string name="thread_reminder">Reminder %1$s</string>
+    <string name="thread_hold">Hold: %1$s</string>
+    <string name="thread_private">Private thread</string>
+    <string name="thread_published">Published to team</string>
+    <string name="thread_reviewer">Reviewer</string>
+    <string name="thread_checks_unknown">No check results</string>
+    <string name="thread_checks_pending">Checks pending</string>
+    <string name="thread_checks_passed">Checks passed</string>
+    <string name="thread_checks_failed">Checks failed</string>
+    <string name="thread_checks_cancelled">Checks cancelled</string>
+    <string name="thread_pr_checks">%1$s, %2$s</string>
+    <string name="thread_pr_stale">%1$s, status may be out of date</string>
 
     <string name="time_date_clock">%1$s, %2$s</string>
     <plurals name="time_days_ago">

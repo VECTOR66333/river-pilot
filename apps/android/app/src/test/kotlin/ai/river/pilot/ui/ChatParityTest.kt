@@ -128,11 +128,11 @@ class ChatParityTest : RiverPilotJourneyBase() {
         connect()
         val key = open(host.runningThread)
         val heading = compose.onNodeWithTag("thread-heading")
-        heading.assertTextContains("Working · River Pilot")
+        heading.assertTextContains("Waiting on 1 tool · River Pilot")
         val computer = checkNotNull(model.store.host(key.host)).name
         host.publishMacs(includeSecond = true)
         settled { model.store.hosts.value.size == 2 }
-        heading.assertTextContains("Working · $computer · River Pilot")
+        heading.assertTextContains("Waiting on 1 tool · $computer · River Pilot")
     }
 
     @Test

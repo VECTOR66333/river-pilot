@@ -275,7 +275,8 @@ async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
     let (sc, cap) = (a.scope.unwrap_or(All), a.limit.unwrap_or(50).clamp(1, 200));
     let hit = |h: &[&str]| q.is_empty() || h.iter().any(|s| s.to_ascii_lowercase().contains(&q));
     let allowed = crate::modules::readable_threads(&c.state.reader.lock(), caller)?;
-    let (mut shares, mut unreach, mut unreach_peers) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut shares, mut unreach, mut unreach_peers, mut truncated_warps) =
+        (Vec::new(), Vec::new(), Vec::new(), false);
     let me = ow.is_empty() || ow == "me" || ow == c.state.host.to_ascii_lowercase();
     if matches!(sc, All | Mine) && me {
         let st = c.state.reader.lock();
@@ -303,15 +304,92 @@ async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
                     continue;
                 }
             };
-            for s in list {
-                let sc_ok = sc == All
-                    || (sc == Company && s.audience_kind == Some(Org))
-                    || (sc == Direct && matches!(s.audience_kind, Some(Emails | Peers)));
-                let o_ok = ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow);
+            let hosted_on = c.state.config.lock().team_sharing.hosted_directory_enabled;
+            let ns = format!("dir:{}", dir.id());
+            if hosted_on && !list.is_empty() {
+                let exp = chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_add(15 * 60 * 1000);
+                let routes = list
+                    .iter()
+                    .map(|s| hosted_share_route(s, &ns, exp))
+                    .collect();
+                let _ = save_remote_routes(&c.state.root, &c.state.host, routes).await;
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let eligible: Vec<DirectoryShare> = list
+                .into_iter()
+                .filter(|s| {
+                    let sc_ok = sc == All
+                        || (sc == Company && s.audience_kind == Some(Org))
+                        || (sc == Direct && matches!(s.audience_kind, Some(Emails | Peers)));
+                    sc_ok && (ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow))
+                })
+                .collect();
+            let tr = shared_transport(c);
+            // Discover member/descendant threads for both Warp and Thread shares; prioritize
+            // explicit query matches and rotate across calls using an independent cursor.
+            let n = eligible.len();
+            let rot = if hosted_on && n > 16 {
+                (tr.next_hosted_share_cursor().saturating_mul(16)) % n
+            } else {
+                0
+            };
+            let mut keyed: Vec<(bool, usize, DirectoryShare)> = eligible
+                .into_iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    let sum = s.summary.as_deref().unwrap_or("");
+                    let direct_hit = !q.is_empty()
+                        && hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title, sum]);
+                    let order = if n > 0 { (idx + n - rot) % n } else { 0 };
+                    (!direct_hit, order, s)
+                })
+                .collect();
+            keyed.sort_by_key(|(miss, order, _)| (*miss, *order));
+            let to_dial = keyed.len().min(16);
+            let mut dialed = 0usize;
+            for (_, _, s) in keyed {
+                let threads = if hosted_on {
+                    let now = tokio::time::Instant::now();
+                    if dialed >= 16 || now >= deadline {
+                        truncated_warps = true;
+                        Vec::new()
+                    } else {
+                        let left = (to_dial - dialed).max(1) as u32;
+                        let rem = deadline.saturating_duration_since(now);
+                        let slice = (rem / left)
+                            .max(std::time::Duration::from_millis(750))
+                            .min(std::time::Duration::from_secs(4))
+                            .min(rem);
+                        let share_deadline = now + slice;
+                        dialed += 1;
+                        match tr
+                            .discover_hosted_share_threads(&s, &ns, share_deadline)
+                            .await
+                        {
+                            Ok(disc) => {
+                                truncated_warps |= disc.truncated;
+                                for err in disc.errors {
+                                    unreach_peers.push(json!({"ownerId": s.owner_id, "shareId": s.share_id, "error": err}));
+                                }
+                                disc.threads
+                            }
+                            Err(e) => {
+                                truncated_warps = true;
+                                unreach_peers.push(json!({"ownerId": s.owner_id, "shareId": s.share_id, "error": e.to_string()}));
+                                Vec::new()
+                            }
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 let sum = s.summary.as_deref().unwrap_or("");
-                if sc_ok && o_ok && hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title, sum]) {
-                    let f = frame_share_listing(&s)?;
-                    shares.push(json!({"external": true, "framedListing": f}));
+                if hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title, sum])
+                    || threads.iter().any(|t| hit(&[&t.id, &t.title]))
+                {
+                    shares.push(json!({"external": true, "framedListing": frame_share_listing_with_threads(&s, &threads)?}));
                 }
             }
         }
@@ -346,7 +424,7 @@ async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
             }
         }
     }
-    let truncated = shares.len() > cap;
+    let truncated = truncated_warps || shares.len() > cap;
     shares.truncate(cap);
     Ok(json!({
         "shares": shares,

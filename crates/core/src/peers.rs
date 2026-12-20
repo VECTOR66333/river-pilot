@@ -2040,6 +2040,10 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::MODEL_AVAILABILITY,
     link::HOST_MODELS,
     link::CHECK_PROVIDER,
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    link::wire::CHATGPT_USAGE,
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    link::wire::CHATGPT_RESETS,
     link::MEMORY_AGENT,
     link::COMPLETE_NEED,
     link::PR_INDEX_PAGED,

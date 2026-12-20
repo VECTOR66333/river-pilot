@@ -632,7 +632,6 @@ export function HostChip({
   useEffect(() => {
     if (!open) return;
     const chip = button.current;
-    popover.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
     return () => {
       // Only when focus was in the popover and left with it: a click elsewhere put it where it belongs.
       const active = document.activeElement;
@@ -664,6 +663,7 @@ export function HostChip({
             x={open.right}
             y={open.top - 4}
             className="host-chip-menu"
+            focusOnOpen
             label="Hosts"
           >
             {children}

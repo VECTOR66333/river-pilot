@@ -17,6 +17,8 @@ public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
     public var status: ThreadStatus
     public var unread: Bool
     public var compacting: Bool?
+    public var indicator: ThreadIndicator?
+    public var delegate: Bool?
 
     public init(thread: RiverPilotThread, host: String, hostName: String? = nil) {
         id = thread.id
@@ -34,6 +36,8 @@ public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
         status = thread.status
         unread = thread.unread
         compacting = thread.compacting
+        indicator = thread.indicator
+        delegate = thread.delegate
     }
 
     public var thread: RiverPilotThread {
@@ -43,6 +47,8 @@ public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
         row.role = role
         row.delegation = delegation
         row.sidebarPending = sidebarPending
+        row.indicator = indicator
+        row.delegate = delegate
         return row
     }
 }

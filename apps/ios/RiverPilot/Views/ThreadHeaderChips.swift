@@ -38,9 +38,10 @@ nonisolated struct ActivePlan: Equatable, Sendable {
 /// Floating over the top of the transcript: the thread's plan as "2/5" and its pull request as "#123" with how its checks stand.
 struct ThreadChips: View {
     let plan: ActivePlan?
-    let pullRequest: DashboardPR?
+    let pullRequests: [HostedPR]
+    let model: AppModel
     let openPlan: () -> Void
-    let openPullRequest: () -> Void
+    let openPullRequest: (HostedPR) -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -56,21 +57,32 @@ struct ThreadChips: View {
                 .accessibilityHint("Opens the plan")
                 .accessibilityIdentifier("thread-plan-chip")
             }
-            if let pullRequest {
-                Button(action: openPullRequest) {
-                    chip {
-                        Image(systemName: "arrow.triangle.pull").font(.caption.weight(.semibold)).foregroundStyle(pullRequest.stage.tint)
-                        Text(verbatim: pullRequest.number.map { "#\($0)" } ?? "PR").font(.footnote.weight(.semibold).monospacedDigit())
-                        Circle().fill(Self.checkColor(pullRequest)).frame(width: 7, height: 7)
+            if let first = pullRequests.first {
+                let badge = ThreadPRBadge.hosted(pullRequests, model: model)
+                AtDeadline(date: badge.freshUntil) { stale in
+                    Group {
+                        if pullRequests.count == 1 {
+                            Button { openPullRequest(first) } label: {
+                                chip {
+                                    badge.icon(stale: stale)
+                                    Text(verbatim: first.pr.number.map { "#\($0)" } ?? "PR")
+                                        .font(.footnote.weight(.semibold).monospacedDigit())
+                                }
+                            }
+                        } else {
+                            Menu {
+                                ForEach(pullRequests) { hosted in
+                                    Button { openPullRequest(hosted) } label: {
+                                        Text(verbatim: "\(hosted.pr.number.map { "#\($0) " } ?? "")\(hosted.pr.title)")
+                                    }
+                                }
+                            } label: { chip { badge.icon(stale: stale) } }
+                        }
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(badge.label(stale: stale))
+                    .accessibilityIdentifier("thread-pr")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    ([pullRequest.number.map { "Pull request \($0)" } ?? "Pull request"] + pullRequest.badges.map(\.text))
-                        .joined(separator: ", ")
-                )
-                .accessibilityHint("Opens the pull request")
-                .accessibilityIdentifier("thread-pr")
             }
             Spacer(minLength: 0)
         }
@@ -85,13 +97,69 @@ struct ThreadChips: View {
             .frame(minHeight: 36)
             .contentShape(Rectangle())
     }
+}
 
-    /// The checks' state as a dot: the worst of what the pull request's pills say.
-    static func checkColor(_ pr: DashboardPR) -> Color {
-        let tones = pr.badges.map(\.tone)
-        if tones.contains(.bad) { return Theme.Palette.error }
-        if tones.contains(.running) { return Theme.Palette.warning }
-        if tones.contains(.good) { return Theme.Palette.success }
-        return Theme.Palette.subtle
+/// Only checks colour the dot. Review decisions and merge state have their own pills.
+struct ThreadPRBadge {
+    let prs: [DashboardPR]
+    let live: Bool
+
+    /// A different computer may have supplied the newest copy of a check.
+    static func hosted(_ rows: [HostedPR], model: AppModel) -> Self {
+        let live = rows.allSatisfy { row in
+            model.dashboard.errors[row.hostId] == nil && model.store.hasCurrentSnapshot(row.hostId)
+                && model.store.hasCurrentSnapshot(row.threadKey.host)
+        }
+        return Self(prs: rows.map(\.pr), live: live)
+    }
+
+    enum Checks: Int {
+        case unknown, pending, passed, failed
+
+        init(_ pr: DashboardPR) {
+            self = switch pr.isDraft == true ? nil : pr.checksResult {
+            case "failed": .failed
+            case "passed": .passed
+            case "pending": .pending
+            default: .unknown
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .unknown: Theme.Palette.subtle
+            case .pending: Theme.Palette.warning
+            case .passed: Theme.Palette.success
+            case .failed: Theme.Palette.error
+            }
+        }
+    }
+
+    var checks: Checks { prs.map(Checks.init).max { $0.rawValue < $1.rawValue } ?? .unknown }
+
+    var freshUntil: Date {
+        guard live, !prs.contains(where: { $0.checkUnavailable == true }) else { return .distantPast }
+        let oldest = prs.map { ISODate.parse($0.lastCheckedAt) ?? .distantPast }.min() ?? .distantPast
+        return oldest.addingTimeInterval(120)
+    }
+
+    func label(stale: Bool) -> String {
+        let names = prs.map { pr in
+            ([pr.number.map { "Pull request \($0)" } ?? "Pull request"] + pr.badges.map(\.text)).joined(separator: ", ")
+        }
+        return names.joined(separator: "; ") + (stale ? ", status may be out of date" : "")
+    }
+
+    func icon(stale: Bool) -> some View {
+        HStack(spacing: 2) {
+            Image(.threadGitHub).resizable().frame(width: 13, height: 13)
+                .overlay(alignment: .bottomTrailing) {
+                    Circle().fill(checks.color).opacity(stale ? 0.45 : 1)
+                        .padding(1.5).background(Theme.Palette.card, in: Circle())
+                        .frame(width: 8, height: 8).offset(x: 2, y: 2)
+                }
+            if prs.count > 1 { Text(prs.count > 99 ? "99+" : "\(prs.count)").font(.caption2.monospacedDigit()) }
+        }
+        .fixedSize()
     }
 }

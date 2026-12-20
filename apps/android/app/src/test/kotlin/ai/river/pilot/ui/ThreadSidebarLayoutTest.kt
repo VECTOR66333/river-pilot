@@ -2,13 +2,17 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.DashboardPR
+import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RiverPilotThread
+import ai.river.pilot.kit.ThreadIndicator
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.ThreadWait
 import ai.river.pilot.kit.WarpSection
 import android.app.Application
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
@@ -22,6 +26,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -145,6 +150,43 @@ class ThreadSidebarLayoutTest {
     }
 
     @Test
+    fun collapsedWarpShowsOpenControlsAndCountsOnlyLiveTurnsAndWaitingThreads() {
+        val rows =
+            listOf(
+                row.copy(thread = thread.copy(status = ThreadStatus.Running)),
+                row.copy(thread = thread.copy(status = ThreadStatus.Waiting)),
+                row.copy(
+                    thread = thread.copy(status = ThreadStatus.Running, delegation = "finished")
+                ),
+                row.copy(thread = thread.copy(status = ThreadStatus.Delegating)),
+                row.copy(thread = thread.copy(unread = true)),
+                row.copy(alerts = 1),
+            )
+        compose.setContent {
+            RiverPilotTheme {
+                ProjectHeader(
+                    WarpSection("project", "mac", "warp", Placement.Active, "Build", 3, rows),
+                    false,
+                    setOf("mac"),
+                    collapsed = true,
+                    needs = 4,
+                    onToggle = {},
+                    arrange = {},
+                )
+            }
+        }
+        compose
+            .onNodeWithContentDescription("1 Working", useUnmergedTree = true)
+            .assertIsDisplayed()
+        compose
+            .onNodeWithContentDescription("1 Needs you", useUnmergedTree = true)
+            .assertIsDisplayed()
+        compose
+            .onNodeWithContentDescription("4 waiting", useUnmergedTree = true)
+            .assertIsDisplayed()
+    }
+
+    @Test
     fun onlyRetirementUsesTheDestructiveMenuColor() {
         var destructive = Color.Unspecified
         compose.setContent {
@@ -166,6 +208,133 @@ class ThreadSidebarLayoutTest {
         compose.onNodeWithTag("thread-review").performSemanticsAction(SemanticsActions.OnLongClick)
         assertEquals(destructive, layout("Retire").layoutInput.style.color)
         assertFalse(destructive == layout("Move to Backlog").layoutInput.style.color)
+    }
+
+    @Test
+    fun headingAndRowAnnounceTheSameStateBadgesAndUnreadChanges() {
+        val current =
+            mutableStateOf(
+                thread.copy(
+                    unread = true,
+                    status = ThreadStatus.Failed,
+                    indicator =
+                        ThreadIndicator(hold = "Review", privateThread = true, published = true),
+                )
+            )
+        val live = mutableStateOf(true)
+        val owner = HostState("host", "Computer", true, 0)
+        val since = mutableStateOf<String?>(null)
+        val waitingOn = mutableStateOf<ThreadWait?>(null)
+        val now = mutableStateOf(14_999L)
+        compose.setContent {
+            RiverPilotTheme {
+                CompositionLocalProvider(LocalDisplayTime provides now.value) {
+                    Column {
+                        ThreadHeading(
+                            current.value,
+                            owner,
+                            null,
+                            live.value,
+                            silentSince = since.value,
+                        )
+                        ThreadRowView(
+                            row.copy(thread = current.value),
+                            0,
+                            false,
+                            live.value,
+                            {},
+                            {},
+                            waitingOn = waitingOn.value,
+                            silentSince = since.value,
+                        )
+                    }
+                }
+            }
+        }
+        fun check(status: String) {
+            val heading = compose.onNodeWithTag("thread-heading").fetchSemanticsNode().config
+            val sidebar = compose.onNodeWithTag("thread-review").fetchSemanticsNode().config
+            val headingText =
+                heading[SemanticsProperties.Text].joinToString() +
+                    heading[SemanticsProperties.StateDescription]
+            for (label in
+                listOf(status, "Private thread", "Published to team", "Unread", "Hold: Review")) {
+                assertTrue(headingText, headingText.contains(label))
+                assertTrue(sidebar[SemanticsProperties.StateDescription].contains(label))
+            }
+        }
+        check("Failed")
+        compose.runOnIdle { current.value = current.value.copy(status = ThreadStatus.Delegating) }
+        check("Waiting on threads")
+        for (more in listOf(0, 1, 2)) {
+            compose.runOnIdle { waitingOn.value = ThreadWait("Build 50%", more) }
+            val sidebar = compose.onNodeWithTag("thread-review").fetchSemanticsNode().config
+            val label = sidebar[SemanticsProperties.StateDescription].substringBefore(" · ")
+            assertEquals("Waiting on Build 50%" + if (more == 0) "" else " + $more more", label)
+        }
+        compose.runOnIdle {
+            current.value = current.value.copy(status = ThreadStatus.Running)
+            live.value = false
+        }
+        check("Offline")
+        compose.runOnIdle {
+            live.value = true
+            since.value = java.time.Instant.EPOCH.toString()
+        }
+        check("Working")
+        compose.runOnIdle { now.value = 15_000L }
+        check("Computer not responding")
+        compose.runOnIdle { since.value = null }
+        check("Working")
+    }
+
+    @Test
+    fun prBadgeCombinesAllChecksAndKeepsStalenessSeparateFromColor() {
+        val pr =
+            DashboardPR(
+                "pr",
+                "https://example.invalid/pr",
+                1,
+                thread.id,
+                threadTitle = thread.title,
+                title = thread.title,
+                state = "OPEN",
+                autoMerge = true,
+                lastCheckedAt = "2026-01-01T00:00:00Z",
+            )
+        val now = mutableStateOf(java.time.Instant.parse(pr.lastCheckedAt).toEpochMilli() + 120_000)
+        val failed = pr.copy(checks = "failed")
+        val passing = pr.copy(checks = "passed", url = "https://example.invalid/other", number = 2)
+        val checks = mutableStateOf(listOf(failed, passing))
+        var badge: ThreadPRBadge? = null
+        compose.setContent {
+            CompositionLocalProvider(LocalDisplayTime provides now.value) {
+                val value = threadPRBadge(checks.value, true)
+                SideEffect { badge = value }
+                ThreadBadges(value, 0)
+            }
+        }
+        compose.onNodeWithText("2").assertIsDisplayed()
+        assertEquals(CheckDot.Failed, badge?.dot)
+        assertEquals(false, badge?.stale)
+        compose.runOnIdle { checks.value = listOf(failed.copy(checks = "failing"), passing) }
+        compose.runOnIdle {
+            assertEquals(CheckDot.Failed, badge?.dot)
+            now.value++
+        }
+        compose.runOnIdle {
+            assertEquals(true, badge?.stale)
+            checks.value = listOf(failed.copy(isDraft = true), passing)
+        }
+        compose.runOnIdle {
+            assertEquals(CheckDot.Passed, badge?.dot)
+            checks.value = listOf(pr.copy(checks = "pending"))
+        }
+        compose.runOnIdle {
+            assertEquals(CheckDot.Pending, badge?.dot)
+            checks.value = listOf(pr.copy(checks = "cancelled"))
+        }
+        compose.runOnIdle { assertEquals(CheckDot.Unknown, badge?.dot) }
     }
 
     @Test
@@ -201,7 +370,7 @@ class ThreadSidebarLayoutTest {
                             online = true,
                             onOpen = {},
                             onAction = {},
-                            pullRequest = pr,
+                            pullRequests = listOf(pr),
                             waiting = 12,
                             compact = compact.value,
                         )

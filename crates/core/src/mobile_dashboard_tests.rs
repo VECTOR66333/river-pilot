@@ -39,6 +39,9 @@ fn dashboard_advertises_support_and_keeps_visible_open_prs() -> Result<()> {
             id,
             json!({"id":url,"url":url,"state":"OPEN","title":"Fix","number":number + 1}),
         )?;
+        if id == &owned {
+            store.pr_error(id, &url, "check failed to refresh")?;
+        }
     }
     store.conn.execute(
         "UPDATE threads SET body=json_set(body,'$.host','other-host') WHERE id=?1",
@@ -53,6 +56,10 @@ fn dashboard_advertises_support_and_keeps_visible_open_prs() -> Result<()> {
     assert_eq!(snapshot["capabilities"]["dashboard"], true);
     let data = mobile_dashboard::read(&store, Args::default())?;
     assert_eq!(data["prs"].as_array().unwrap().len(), 2);
+    for pr in data["prs"].as_array().unwrap() {
+        assert_eq!(pr["checkUnavailable"], pr["threadId"] == owned);
+        assert!(pr.get("error").is_none());
+    }
     assert!(
         data["prs"]
             .as_array()

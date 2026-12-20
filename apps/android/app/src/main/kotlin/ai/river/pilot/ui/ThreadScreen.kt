@@ -23,6 +23,8 @@ import ai.river.pilot.kit.QueuedMessage
 import ai.river.pilot.kit.SendReceipt
 import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.Sought
+import ai.river.pilot.kit.ChildWork
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadStatus
@@ -102,6 +104,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -114,6 +117,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -130,6 +134,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -242,16 +247,11 @@ fun ThreadScreen(
     val scroll = remember(key, followState, pendingCountState) { ScrollFollow(followState, pendingCountState) }
     val uris = LocalUriHandler.current
     val snapshots by model.dashboard.snapshots.collectAsStateWithLifecycle()
-    val openPrUrl =
-        remember(host, snapshots, key) {
-            model.dashboard
-                .pullRequests(model.store)
-                .filter { it.threadKey == key }
-                .maxByOrNull { it.pr.lastCheckedAt.orEmpty() }
-                ?.pr
-                ?.url
-                ?.takeIf { it.startsWith("https://github.com/") }
-        }
+    val errors by model.dashboard.errors.collectAsStateWithLifecycle()
+    val openPrs = remember(host, snapshots, errors, key) {
+        openThreadPRs(model.dashboard.pullRequests(model.store).filter { it.threadKey == key }, errors.keys)[key].orEmpty()
+    }
+    val openPrUrl = openPrs.firstOrNull()?.url?.takeIf { it.startsWith("https://github.com/") }
 
     fun setUnread(unread: Boolean) {
         if (changingReadState) return
@@ -282,9 +282,33 @@ fun ThreadScreen(
     ConversationScaffold(
         onBack,
         title = {
-                    if (thread == null) {
+                    // A child can run on another computer. Resolve the same families as the sidebar,
+                    // off the UI thread. Keep the subscription across turns so a status change
+                    // never removes the heading or resets it to the previous thread's state.
+                    val needsFamily = thread?.status == ThreadStatus.Idle || thread?.status == ThreadStatus.Delegating
+                    val ordering = model.orderingHost
+                    val links by store.hostConnections.collectAsStateWithLifecycle()
+                    val pairings by model.pairingStatuses.collectAsStateWithLifecycle()
+                    val family =
+                        remember(store, key, ordering, connection, links, pairings) {
+                            store.hosts.distinctUntilChanged { old, new ->
+                                old.size == new.size && old.indices.all { i ->
+                                    old[i].id == new[i].id && old[i].online == new[i].online &&
+                                        old[i].syncing == new[i].syncing && old[i].error == new[i].error &&
+                                        old[i].hubCopy == new[i].hubCopy &&
+                                        old[i].snapshot?.threads === new[i].snapshot?.threads &&
+                                        old[i].snapshot?.sidebarThreads === new[i].snapshot?.sidebarThreads
+                                }
+                            }.map { hosts ->
+                                val liveHosts = hosts.mapNotNullTo(mutableSetOf()) { owner ->
+                                    owner.id.takeIf { !owner.hubCopy && isHostConnected(owner, connection, links, pairings) }
+                                }
+                                key to ThreadGrouping.childWork(hosts, ordering, key, liveHosts)
+                            }.flowOn(Dispatchers.Default)
+                        }.collectAsStateWithLifecycle(initialValue = null).value
+                    if (thread == null || (needsFamily && family?.first != key)) {
                         Text(
-                            fallbackTitle ?: stringResource(R.string.conversation_title),
+                            thread?.title ?: fallbackTitle ?: stringResource(R.string.conversation_title),
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -299,7 +323,9 @@ fun ThreadScreen(
                             if (multipleHosts || pairedHostIds.any { it != key.host }) {
                                 cleanHostDisplayName(host.name) ?: cleanHostDisplayName(pairedName)
                             } else null
-                        ThreadHeading(thread, host, computer)
+                        val live = !host.hubCopy && isHostConnected(host, connection, links, pairings)
+                        val silence by store.silentSince.collectAsStateWithLifecycle()
+                        ThreadHeading(thread, host, computer, live, threadPRBadge(openPrs, live), family?.second, silence[key.host])
                     }
                 },
         actions = {
@@ -482,25 +508,40 @@ internal fun ConversationMenu(
 }
 
 @Composable
-internal fun ThreadHeading(thread: RiverPilotThread, host: HostState, computer: String?) {
-    val items = host.snapshot?.items
-    val hasRequest = remember(thread.id, items) { items.orEmpty().any { it.threadId == thread.id && it.isPendingRequest } }
-    val needsYou = thread.status == ThreadStatus.Waiting || hasRequest || (host.snapshot?.alerts?.get(thread.id) ?: 0) > 0
-    val mark = thread.mark(needsYou)
-    val status = when (thread.status) {
-        ThreadStatus.Failed, ThreadStatus.Killed -> ThreadMark.Stopped.localizedLabel()
-        ThreadStatus.Disconnected -> ThreadMark.Disconnected.localizedLabel()
-        else -> when (mark) {
-            ThreadMark.Unread -> stringResource(R.string.conversation_finished)
-            ThreadMark.Delegating -> stringResource(R.string.work_title)
-            else -> mark.localizedLabel()
-        }
+internal fun ThreadHeading(
+    thread: RiverPilotThread, host: HostState, computer: String?,
+    live: Boolean = host.online && !host.hubCopy, pullRequest: ThreadPRBadge? = null,
+    children: ChildWork? = null,
+    silentSince: String? = null,
+) {
+    val snapshot = host.snapshot
+    val alerts = snapshot?.alerts?.get(thread.id) ?: 0
+    val waiting = snapshot?.waitingByThread?.get(thread.id) ?: 0
+    val mark = thread.mark(alerts, children, thread.ownerSilent(silentSince), live)
+    val connection = when {
+        host.hubCopy -> stringResource(R.string.connection_hub_copy)
+        host.syncing -> stringResource(R.string.connection_syncing)
+        else -> null
     }
+    val status = thread.markLabel(mark, alerts, snapshot?.waitingOn?.get(thread.id), connection)
+    val badges = listOfNotNull(
+        thread.badgeLabels(), pullRequest?.description,
+        if (waiting > 0) pluralStringResource(R.plurals.threads_waiting, waiting, waiting) else null,
+    ).joinToString(", ")
     val warp = host.warps.firstOrNull { it.id == thread.warp }?.name?.takeIf { it.isNotBlank() }
-    Column(Modifier.semantics(mergeDescendants = true) { heading() }.testTag("thread-heading"), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(thread.title.ifEmpty { stringResource(R.string.search_untitled) }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Column(Modifier.semantics(mergeDescendants = true) {
+        heading()
+        if (badges.isNotEmpty()) stateDescription = badges
+    }.testTag("thread-heading"), horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            ThreadFlags(thread)
+            Text(thread.title.ifEmpty { stringResource(R.string.search_untitled) }, Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            ThreadBadges(pullRequest, waiting)
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            StateMark(mark, dimension = 12.sp)
+            StateMark(mark, dimension = 12.sp, unread = thread.unread)
+            if (computer != null || !live) ComputerMark(computer ?: host.name, live, host.syncing)
             Text(
                 listOfNotNull(
                         status,

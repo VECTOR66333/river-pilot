@@ -100,6 +100,7 @@ describe('context window tiers', () => {
     expect(windowChoices(config, 'unknown', here)).toEqual([200_000, 1_000_000]);
     expect(windowChoices(defaultConfig, 'gemini-4-argon', here)).toEqual([1_048_576]);
     expect(windowChoices(defaultConfig, 'gemini-4-neon', here)).toEqual([1_000_000, 200_000]);
+    expect(windowChoices(defaultConfig, 'gemini-helium', here)).toEqual([1_000_000, 200_000]);
     expect(windowChoices(defaultConfig, 'gemini-3.8-flash', here)).toEqual([1_000_000, 200_000]);
   });
 

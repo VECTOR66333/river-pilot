@@ -118,7 +118,8 @@ struct ThreadListView: View {
         // The Chief of Staff is pinned above the list and keeps its row in it, as on the desktop.
         let all = ThreadGrouping.byWarp(
             hosts: store.hosts, orderingHost: model.isUnifiedSidebar ? ThreadGrouping.allHosts : model.orderingHost,
-            placement: placement == .active ? nil : placement, preferredOrderingHost: model.unifiedOrderingHost, pairedHostNames: pairedNames)
+            placement: placement == .active ? nil : placement, preferredOrderingHost: model.unifiedOrderingHost,
+            pairedHostNames: pairedNames, liveHosts: ThreadIndicators.liveHosts(store))
         var shown = Contents()
         // The retired archive lists by when each thread was last active, not by warp.
         shown.sections = placement == .retired ? [] : all.filter { $0.placement == placement }
@@ -206,23 +207,18 @@ struct ThreadListView: View {
         let directHostIds = model.directHostIds
         let sections = shown.sections
         let edits = store.placementEdits
-        // The computers the rows run on, in order: one alone goes unsaid, and a third and later ones have colours.
-        var hostOrder: [String] = []
-        for row in sections.lazy.flatMap(\.rows) where !hostOrder.contains(row.hostId) { hostOrder.append(row.hostId) }
-        for row in (shown.retired?.groups ?? []).lazy.flatMap(\.rows) where !hostOrder.contains(row.hostId) { hostOrder.append(row.hostId) }
-        let syncingHosts = Set(hostOrder.filter { store.isSyncing(host: $0) })
-        let hostTints = Dictionary(uniqueKeysWithValues: hostOrder.dropFirst(2).map { ($0, HostGlyph.tint($0)) })
-        let pullRequests = Dictionary(
-            model.dashboard.pullRequests(store: store).map { ($0.threadKey, $0.pr) },
-            uniquingKeysWith: { ($0.lastCheckedAt ?? "") >= ($1.lastCheckedAt ?? "") ? $0 : $1 })
+        let hosts = Set(sections.lazy.flatMap(\.rows).map(\.hostId))
+            .union((shown.retired?.groups ?? []).lazy.flatMap(\.rows).map(\.hostId))
+        let syncingHosts = Set(hosts.filter { store.isSyncing(host: $0) })
+        let pullRequests = Dictionary(grouping: model.dashboard.pullRequests(store: store).filter { $0.pr.state.lowercased() == "open" }, by: \.threadKey)
         let settled = Date().addingTimeInterval(-SidebarFocus.foldIdle)
         func row(_ row: ThreadRow, depth: Int, warp: WarpSection? = nil, retired: Bool = false) -> some View {
             let restore: (() -> Void)? = retired && canRestore(row) ? { self.restore(row) } : nil
             func button(lifted: Bool) -> ThreadRowButton {
                 ThreadRowButton(
-                    model: model, row: row, depth: depth, showHost: hostOrder.count > 1, moveError: moveErrors[row.key],
-                    pullRequest: retired ? nil : pullRequests[row.key], hostTint: hostTints[row.hostId], backlogWarp: warp,
-                    isChief: row.key == model.chief, syncing: syncingHosts.contains(row.hostId), retired: retired,
+                    model: model, row: row, depth: depth, showHost: hosts.count > 1, moveError: moveErrors[row.key],
+                    pullRequests: pullRequests[row.key] ?? [], backlogWarp: warp,
+                    syncing: syncingHosts.contains(row.hostId), placement: placement,
                     busyNote: restoring.contains(row.key) ? "Moving…" : nil, highlight: lifted ? nil : highlight
                 )
             }
@@ -317,7 +313,7 @@ struct ThreadListView: View {
                                 { startRenaming(.warp(host: section.hostId, id: id, name: section.title)) }
                             }
                             WarpHeader(
-                                section: section, families: families, collapsed: collapsed, arrange: arrange, rename: rename,
+                                section: section, collapsed: collapsed, selected: model.threadOnScreen, arrange: arrange, rename: rename,
                                 start: warp.map { warp in { model.compose(in: warp, on: section.hostId) } },
                                 lift: WarpHeader.Lift(width: liftedWidth, scheme: colorScheme, whole: members.isEmpty && !folds) { open in
                                     if open { liftedWarp = section.id } else if liftedWarp == section.id { liftedWarp = nil }
@@ -740,8 +736,8 @@ private extension View {
 /// button that starts a thread in it. A tap puts its threads away or back.
 private struct WarpHeader: View {
     let section: WarpSection
-    let families: [ThreadFamily]
     let collapsed: Bool
+    let selected: ThreadKey?
     /// Opens the sheet that reorders and renames the Mac's warps.
     let arrange: (() -> Void)?
     /// Asks for the warp's new name.
@@ -763,16 +759,9 @@ private struct WarpHeader: View {
         let changed: (Bool) -> Void
     }
 
-    private struct Count {
-        let symbol: String
-        let count: Int
-        let color: Color
-        let state: FleetState
-    }
-
     var body: some View {
         let color = section.color.map(Theme.Palette.warp) ?? Theme.Palette.muted
-        let counts = counts
+        let counts = WarpActivity(rows: section.rows, selected: selected)
         HStack(spacing: 8) {
             Button(action: toggle) {
                 Image(systemName: "chevron.right")
@@ -787,14 +776,23 @@ private struct WarpHeader: View {
             .accessibilityIdentifier("collapse-\(section.warpId ?? section.id)")
             Text(section.title).font(Theme.Typeface.warpName).lineLimit(1).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            HStack(spacing: 6) {
-                ForEach(counts, id: \.symbol) { entry in
-                    Text("\(entry.symbol)\(entry.count)").foregroundStyle(entry.color)
+            if collapsed && counts.requests > 0 {
+                NeedsBadge(count: counts.requests)
+                    .accessibilityHidden(false)
+                    .accessibilityLabel(FleetState.needsYou.phrase(counts.requests))
+            }
+            HStack(spacing: 2) {
+                if counts.waiting > 0 {
+                    StatusMark(mark: ThreadMark(status: .waiting, unread: false))
+                    Text("\(counts.waiting)").accessibilityLabel(FleetState.needsYou.phrase(counts.waiting))
+                }
+                if counts.working > 0 {
+                    StatusMark(mark: ThreadMark(status: .running, unread: false))
+                    Text("\(counts.working)").accessibilityLabel(FleetState.working.phrase(counts.working))
                 }
             }
             .font(.footnote.monospacedDigit())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(counts.map { $0.state.phrase($0.count) }.joined(separator: ", "))
+            .accessibilityElement(children: .combine)
             if let start {
                 Button {
                     Haptics.control()
@@ -863,18 +861,29 @@ private struct WarpHeader: View {
             .onAppear { lift.changed(true) }
             .onDisappear { lift.changed(false) }
     }
+}
 
-    private var counts: [Count] {
-        let rows = families.flatMap(\.members).map(\.row)
-        let stopped = rows.filter { $0.attention != .waiting && ($0.thread.status == .failed || $0.thread.status == .disconnected) }.count
-        // The rows say who is unread themselves, until they are put away.
-        let unread = collapsed ? rows.filter { $0.attention == .unread }.count : 0
-        return [
-            Count(symbol: "↻", count: rows.filter { $0.attention == .running }.count, color: Theme.Palette.muted, state: .working),
-            Count(symbol: "◆", count: rows.filter { $0.attention == .waiting }.count, color: Theme.Palette.needsYouMark, state: .needsYou),
-            Count(symbol: "■", count: stopped, color: Theme.Palette.error, state: .stopped),
-            Count(symbol: "●", count: unread, color: Theme.Palette.unread, state: .finished),
-        ].filter { $0.count > 0 }
+struct WarpActivity {
+    var waiting = 0, working = 0, requests = 0
+
+    init(rows: [ThreadRow], selected: ThreadKey? = nil) {
+        // A collapsed warp skips finished branches unless they contain the selection.
+        var path = selected
+        var pending: [ThreadKey: Int] = [:]
+        for row in rows.reversed() {
+            if row.thread.delegation != "finished", row.thread.placement != .retired {
+                if row.live && row.thread.status == .running { working += 1 }
+                if row.thread.status == .waiting { waiting += 1 }
+            }
+            let count = row.requestCount + (pending[row.key] ?? 0)
+            if let parent = row.resolvedParentKey ?? nil {
+                if path == row.key { path = parent }
+                else if row.thread.delegation == "finished" { continue }
+                if count > 0 { pending[parent, default: 0] += count }
+            } else {
+                requests += count
+            }
+        }
     }
 }
 

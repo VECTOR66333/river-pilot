@@ -18,7 +18,9 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tracing::warn;
 
-use crate::{app::Platform, oauth::Status};
+use crate::{app::Platform, oauth::Status, provider_limits::ProviderLimitSnapshot};
+
+mod resets;
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const WHAT: &str = "ChatGPT sign-in";
@@ -33,6 +35,11 @@ pub struct Session {
     inner: Arc<Mutex<Inner>>,
     storage: Arc<Storage>,
     refresh: Arc<tokio::sync::Mutex<()>>,
+    /// Coalesce the login and desktop reads. A failed read must not retry on every turn.
+    usage_fetch: Arc<tokio::sync::Mutex<Option<(u64, tokio::time::Instant)>>>,
+    reset_choices: Arc<tokio::sync::Mutex<Vec<resets::Reset>>>,
+    #[cfg(test)]
+    usage_fixture: Option<String>,
     notify: Arc<Mutex<Option<Notify>>>,
     updates: tokio::sync::watch::Sender<()>,
     client: Client,
@@ -47,6 +54,12 @@ pub struct Session {
 struct Inner {
     generation: u64,
     credentials: Option<Stored>,
+    /// Only the last observation from this sign-in, never written to storage.
+    usage: Option<ProviderLimitSnapshot>,
+    /// A forced baseline must not clobber a newer response received during the GET.
+    usage_revision: u64,
+    /// Ignore observations pinned before a saved reset without revoking the login.
+    reset_epoch: u64,
     revoked: bool,
     pending: Option<Pending>,
     error: Option<String>,
@@ -161,6 +174,10 @@ impl Session {
             })),
             storage: Arc::new(storage),
             refresh: Arc::new(tokio::sync::Mutex::new(())),
+            usage_fetch: Arc::default(),
+            reset_choices: Arc::default(),
+            #[cfg(test)]
+            usage_fixture: None,
             notify: Arc::new(Mutex::new(None)),
             updates: tokio::sync::watch::channel(()).0,
             client: rustls_provider::http_client()
@@ -279,6 +296,107 @@ impl Session {
         }
     }
 
+    /// Seed a missing reading without submitting a model request. This is the
+    /// account endpoint used by Codex, never a configurable model base URL.
+    pub(crate) async fn ensure_usage(self: &Arc<Self>, force: bool) {
+        #[cfg(not(test))]
+        let url = "https://chatgpt.com/backend-api/wham/usage";
+        #[cfg(test)]
+        let Some(url) = self.usage_fixture.as_deref() else {
+            return;
+        };
+        if !self.status().ready || (!force && Self::has_complete_usage(&self.inner.lock())) {
+            return;
+        }
+        let requested = tokio::time::Instant::now();
+        let mut last = self.usage_fetch.lock().await;
+        let Some((generation, account)) = self.preview_session() else {
+            return;
+        };
+        let revision = {
+            let inner = self.inner.lock();
+            if !force && Self::has_complete_usage(&inner) {
+                return;
+            }
+            inner.usage_revision
+        };
+        if !self.status().ready
+            || last.is_some_and(|(id, at)| {
+                id == generation
+                    && (at > requested || (!force && at.elapsed() < Duration::from_secs(60)))
+            })
+        {
+            return;
+        }
+        let auth = Arc::clone(self).pinned_auth(generation, account.clone());
+        let read = async {
+            let credentials = auth.credentials(None).await.ok()?;
+            let response = self
+                .client
+                .get(url)
+                .bearer_auth(credentials.access_token)
+                .header("ChatGPT-Account-Id", &account)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            ProviderLimitSnapshot::from_chatgpt_usage(response.json().await.ok()?, generation)
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), read).await;
+        *last = Some((generation, tokio::time::Instant::now()));
+        let Ok(Some(snapshot)) = result else {
+            return;
+        };
+        // A model response that arrived during the GET is newer than this baseline.
+        let mut inner = self.inner.lock();
+        if inner.generation == generation
+            && !inner.revoked
+            && inner.pending.is_none()
+            && inner
+                .credentials
+                .as_ref()
+                .is_some_and(|c| c.account_id == account && !c.requires_reauth)
+            && inner.usage_revision == revision
+        {
+            inner.usage = Some(snapshot);
+        }
+    }
+
+    /// An elapsed reset is not evidence of a refill.
+    pub(crate) fn usage(&self) -> Option<ProviderLimitSnapshot> {
+        Self::current_usage(&self.inner.lock())
+    }
+
+    // A surviving balance or second window must not hide an elapsed window
+    // when the desktop was asleep or not watching at the reset time.
+    fn has_complete_usage(inner: &Inner) -> bool {
+        Self::current_usage(inner).as_ref() == inner.usage.as_ref() && inner.usage.is_some()
+    }
+
+    fn current_usage(inner: &Inner) -> Option<ProviderLimitSnapshot> {
+        let mut usage = inner.usage.clone()?;
+        if inner.generation != usage.sign_in
+            || inner.revoked
+            || inner.pending.is_some()
+            || inner.credentials.as_ref()?.requires_reauth
+        {
+            return None;
+        }
+        let now = chrono::Utc::now();
+        let checked = chrono::DateTime::parse_from_rfc3339(usage.checked_at.as_deref()?).ok()?;
+        if now.signed_duration_since(checked) >= chrono::Duration::minutes(15) {
+            return None;
+        }
+        usage.windows.retain(|w| {
+            w.resets_at.as_deref().is_none_or(|at| {
+                chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|reset| reset > now)
+            })
+        });
+        (!usage.windows.is_empty() || usage.credits.is_some()).then_some(usage)
+    }
+
     /// Session generation and account ID for an active, non-revoked ChatGPT login.
     pub(crate) fn preview_session(&self) -> Option<(u64, String)> {
         let inner = self.inner.lock();
@@ -302,7 +420,9 @@ impl Session {
         generation: u64,
         account_id: String,
     ) -> Arc<dyn SessionAuth> {
+        let reset_epoch = self.inner.lock().reset_epoch;
         Arc::new(PinnedAuth {
+            reset_epoch,
             session: self,
             generation,
             account_id,
@@ -477,6 +597,9 @@ impl Session {
                 }
             }
             session.changed();
+            if session.status().error.is_none() {
+                session.ensure_usage(false).await;
+            }
         });
         self.changed();
         Ok(url.into())
@@ -670,6 +793,12 @@ impl Session {
             }
             if credentials.as_ref().is_none_or(|c| !c.requires_reauth) {
                 inner.recovery_pending = false;
+            }
+            if inner.credentials.as_ref().map(|c| &c.account_id)
+                != credentials.as_ref().map(|c| &c.account_id)
+                || credentials.as_ref().is_some_and(|c| c.requires_reauth)
+            {
+                inner.usage = None;
             }
             inner.credentials = credentials;
             inner.revoked = false;
@@ -916,11 +1045,38 @@ enum RefreshError {
 /// conversation under the new one.
 struct PinnedAuth {
     session: Arc<Session>,
+    reset_epoch: u64,
     generation: u64,
     account_id: String,
 }
 
 impl SessionAuth for PinnedAuth {
+    fn observe_response(&self, url: &Url, headers: &reqwest::header::HeaderMap) {
+        if url.scheme() != "https"
+            || url.host_str() != Some("chatgpt.com")
+            || url.port().is_some()
+            || url.path() != "/backend-api/codex/responses"
+        {
+            return;
+        }
+        let Some(snapshot) = ProviderLimitSnapshot::chatgpt(headers, self.generation) else {
+            return;
+        };
+        let mut inner = self.session.inner.lock();
+        if inner.generation == self.generation
+            && inner.reset_epoch == self.reset_epoch
+            && !inner.revoked
+            && inner.pending.is_none()
+            && inner
+                .credentials
+                .as_ref()
+                .is_some_and(|c| c.account_id == self.account_id && !c.requires_reauth)
+        {
+            inner.usage_revision += 1;
+            inner.usage = Some(snapshot);
+        }
+    }
+
     fn credentials<'a>(
         &'a self,
         rejected: Option<&'a str>,
@@ -1012,6 +1168,10 @@ impl SessionAuth for Session {
 }
 
 impl crate::providers::Account for Session {
+    fn observation_epoch(&self) -> u64 {
+        self.inner.lock().reset_epoch
+    }
+
     fn ready(&self) -> bool {
         self.status().ready
     }

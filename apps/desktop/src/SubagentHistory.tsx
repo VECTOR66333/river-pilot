@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useEscape } from './hooks';
+import { showInfoDialog } from './inputModality';
 import type { Thread } from './types';
 
 export function SubagentHistory({
@@ -17,7 +18,7 @@ export function SubagentHistory({
   useEscape(true, close);
   useEffect(() => {
     const element = dialog.current!;
-    element.showModal();
+    showInfoDialog(element);
     return () => element.close();
   }, []);
   const children = threads.filter(

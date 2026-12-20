@@ -2,38 +2,12 @@ package ai.river.pilot.kit
 
 import java.time.Instant
 
-/** A thread's state in the sidebar. The labels and marks remain distinct without colour. */
-enum class ThreadMark(val label: String) {
-    Waiting("Needs you"),
-    Failed("Failed"),
-    Disconnected("Disconnected"),
-    Stopped("Stopped"),
-    Delegating("Delegating"),
-    Running("Working"),
-    Unread("Unread"),
-    Quiet("Idle"),
-}
-
-val ThreadRow.mark: ThreadMark get() = thread.mark(attention == Attention.Waiting)
-
-fun RiverPilotThread.mark(needsYou: Boolean): ThreadMark =
-    when {
-        needsYou -> ThreadMark.Waiting
-        status == ThreadStatus.Failed -> ThreadMark.Failed
-        status == ThreadStatus.Disconnected -> ThreadMark.Disconnected
-        status == ThreadStatus.Killed -> ThreadMark.Stopped
-        status == ThreadStatus.Delegating -> ThreadMark.Delegating
-        status == ThreadStatus.Running || compacting == true -> ThreadMark.Running
-        unread -> ThreadMark.Unread
-        else -> ThreadMark.Quiet
-    }
-
-val ThreadMark.needsAttention: Boolean
-    get() = this == ThreadMark.Waiting || this == ThreadMark.Failed || this == ThreadMark.Disconnected
+private val ThreadRow.needsAttention: Boolean
+    get() = attention == Attention.Waiting || mark == ThreadMark.Failed || mark == ThreadMark.Disconnected
 
 /** Owner-scoped rows for cross-computer triage, search and addressing a message. */
 object ThreadTriage {
-    fun fleet(hosts: List<HostState>, includeBacklog: Boolean = false, orderingHost: String? = null, preferredOrderingHost: String? = null): List<ThreadRow> {
+    fun fleet(hosts: List<HostState>, includeBacklog: Boolean = false, orderingHost: String? = null, preferredOrderingHost: String? = null, liveHosts: Set<String>? = null): List<ThreadRow> {
         val owned = hosts.sortedBy { it.id }.flatMap { host ->
             val snapshot = host.snapshot ?: return@flatMap emptyList()
             val own = snapshot.threads.ifEmpty { snapshot.sidebarThreads.orEmpty().filter { it.host == host.id }.map { it.thread } }
@@ -43,24 +17,29 @@ object ThreadTriage {
             own.mapNotNull { thread ->
                 if (thread.placement == Placement.Retired) return@mapNotNull null
                 val attention = ThreadGrouping.attention(thread, activity.needsAttention(thread.id))
-                val row = ThreadRow(host.id, host.name, host.online, thread, attention, warps[thread.warp]?.name, activity.label(thread))
-                row.takeIf { includeBacklog || thread.placement == Placement.Active || row.mark.needsAttention }
+                val row = ThreadRow(host.id, host.name, host.online, thread, attention, warps[thread.warp]?.name, activity.label(thread),
+                    alerts = snapshot.alerts[thread.id] ?: 0)
+                row.takeIf { includeBacklog || thread.placement == Placement.Active || row.needsAttention }
             }
         }
         // Unlinked computers still appear in search. Append them in unified sidebar order.
         val order = mutableMapOf<ThreadKey, Int>()
+        val children = mutableMapOf<ThreadKey, ChildWork>()
         fun append(display: String?) {
-            for (section in ThreadGrouping.byWarp(hosts, display, preferredOrderingHost = preferredOrderingHost)) {
-                for (row in section.rows) order.putIfAbsent(row.key, order.size)
+            for (section in ThreadGrouping.byWarp(hosts, display, preferredOrderingHost = preferredOrderingHost, liveHosts = liveHosts)) {
+                for (row in section.rows) {
+                    if (order.putIfAbsent(row.key, order.size) == null) row.childWork?.let { children[row.key] = it }
+                }
             }
         }
         append(orderingHost)
         if (!ThreadGrouping.isAllHosts(orderingHost) && owned.any { it.key !in order }) append(null)
-        return owned.sortedBy { order[it.key] ?: Int.MAX_VALUE }
+        return owned.map { row -> children[row.key]?.let { row.copy(childWork = it) } ?: row }
+            .sortedBy { order[it.key] ?: Int.MAX_VALUE }
     }
 
     fun needsYou(fleet: List<ThreadRow>): List<ThreadRow> =
-        fleet.filter { it.mark.needsAttention }.sortedBy { if (it.mark == ThreadMark.Waiting) 0 else 1 }
+        fleet.filter { it.needsAttention }.sortedBy { if (it.attention == Attention.Waiting) 0 else 1 }
 
     fun chief(rows: List<ThreadRow>, host: String?): ThreadRow? =
         rows.firstOrNull { it.hostId == host && it.thread.delegate == true } ?: rows.firstOrNull { it.thread.delegate == true }
@@ -72,9 +51,10 @@ object ThreadTriage {
         placement: Placement,
         preferredOrderingHost: String? = null,
         pairedHostNames: Map<String, String> = emptyMap(),
+        liveHosts: Set<String>? = null,
     ): List<WarpSection> {
         val activity = hosts.associate { it.id to ActivityIndex(it.snapshot) }
-        return ThreadGrouping.byWarp(hosts, hostId, placement, preferredOrderingHost, pairedHostNames).map { section ->
+        return ThreadGrouping.byWarp(hosts, hostId, placement, preferredOrderingHost, pairedHostNames, liveHosts).map { section ->
             section.copy(rows = section.rows.map { row -> row.copy(activity = (activity[row.hostId] ?: emptyActivity).label(row.thread)) })
         }
     }
@@ -144,12 +124,29 @@ object ThreadTriage {
             family.all { member ->
                 val row = member.row
                 val last = row.thread.lastUsedAt?.let { runCatching { Instant.parse(it) }.getOrNull() }
-                row.mark == ThreadMark.Quiet && row.thread.sidebarPending != true && row.thread.delegation != "result_ready" && (last == null || last < cutoff)
+                row.attention == Attention.Idle && row.mark == ThreadMark.Quiet && row.thread.sidebarPending != true &&
+                    row.thread.delegation != "result_ready" && (last == null || last < cutoff)
             }
         }
         if (quiet.size <= 4 || quiet.size == families.size) return Fold(families.flatten(), 0)
         val hidden = quiet.mapTo(hashSetOf()) { it.first().row.id }
         return Fold(if (expanded) families.flatten() else families.filterNot { it.first().row.id in hidden }.flatten(), quiet.size)
+    }
+
+    /** A collapsed warp skips a finished child's branch unless it contains the selection. */
+    fun branchNeeds(rows: List<ThreadRow>, selected: ThreadKey?, count: (ThreadRow) -> Int): Int {
+        if (rows.none { it.thread.delegation == "finished" }) return rows.sumOf(count)
+        val subtotals = mutableMapOf<ThreadKey, Int>()
+        var path = selected
+        var total = 0
+        for (row in rows.asReversed()) {
+            val parent = row.resolvedParentKey
+            if (parent != null && row.thread.delegation == "finished" && row.key != path) continue
+            val needs = count(row) + (subtotals[row.key] ?: 0)
+            if (parent == null) total += needs else subtotals[parent] = (subtotals[parent] ?: 0) + needs
+            if (row.key == path) path = parent
+        }
+        return total
     }
 
     /** Backlog shows families separately, but the arrange sheet moves whole warps. */

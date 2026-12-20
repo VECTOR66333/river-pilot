@@ -9,12 +9,11 @@ struct FleetRow: View {
     var chevron = false
     var twoLines = false
     var plain = false
+    var mark: ThreadMark?
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            StatusMark(mark: ThreadMark(
-                status: thread.thread.status, unread: thread.thread.unread,
-                needsYou: thread.state == .needsYou, compacting: thread.thread.compacting == true))
+            StatusMark(mark: mark ?? thread.mark)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
                 Text(thread.thread.title.isEmpty ? "Untitled" : thread.thread.title)
@@ -93,22 +92,20 @@ struct PressedRowStyle: ButtonStyle {
 /// A thread as one line: its mark and title, then its pull request, its
 /// computer, how much waits on the user, and how long ago it was used. A
 /// second line shows only for a move. Read, Unread and Stop are in the row's
-/// menu; it has no swipes. A retired thread's row is its title alone.
+/// menu; it has no swipes.
 struct ThreadRowButton: View {
     let model: AppModel
     let row: ThreadRow
     let depth: Int
     let showHost: Bool
     var moveError: String?
-    var pullRequest: DashboardPR?
-    var hostTint: Color?
+    var pullRequests: [HostedPR] = []
     /// Set for a row at the list's foot, which names its warp itself.
     var backlogWarp: WarpSection?
-    var isChief = false
     /// The phone is loading the row's computer: its glyph pulses.
     var syncing = false
-    /// A row in the archive: nothing it could be doing.
-    var retired = false
+    /// Only the active list draws a mark, including for finished children.
+    var placement: Placement = .active
     /// A move this list sent itself, said under the title until it lands.
     var busyNote: String?
     /// Keeps the row lit for a moment after its conversation closes.
@@ -119,39 +116,40 @@ struct ThreadRowButton: View {
     @Environment(\.dynamicTypeSize) private var textSize
 
     var body: some View {
+        let badge = pullRequests.isEmpty ? nil : ThreadPRBadge.hosted(pullRequests, model: model)
+        AtDeadline(date: model.store.silentAt[row.hostId]) { silent in
+            AtDeadline(date: badge?.freshUntil) { stale in button(silent: silent, badge: badge, stale: stale) }
+        }
+    }
+
+    private func button(silent: Bool, badge: ThreadPRBadge?, stale: Bool) -> some View {
         let store = model.store
         let owner = store.host(row.hostId)
-        let thread = owner?.thread(row.thread.id) ?? row.thread
-        let items = (owner?.snapshot?.items ?? []).filter { $0.threadId == thread.id }
-        let requests = items.filter(\.isPendingRequest)
-        let alerts = owner?.snapshot?.alerts[thread.id] ?? 0
-        let running = (owner?.snapshot?.threads ?? []).filter { $0.parent == thread.id && $0.status.isBusy }.count
-        let activity = ThreadActivity(
-            thread: thread, requests: requests, alerts: alerts, runningChildren: running,
-            toolNames: ThreadActivity.toolNames(items))
+        let thread = row.thread
+        let connection = ThreadIndicators.connectionLabel(store: store, host: row.hostId)
+        let status = ThreadIndicators(thread: thread, row: row, snapshot: owner?.snapshot, silent: silent, connection: connection)
         let note = store.moving.contains(row.key) ? "Moving…" : busyNote ?? moveError
-        let state = FleetState(thread, needsYou: row.attention == .waiting)
-        let waiting = requests.count + alerts
-        Button {
+        let age = placement == .active && thread.status == .idle && thread.delegation != "finished" && thread.indicator?.sleepUntil == nil
+            ? thread.lastUsed.map { Theme.age($0) } : nil
+        return Button {
             Haptics.rowTap()
             model.push(.thread(ThreadKey(host: row.hostId, thread: row.thread.id)))
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    StatusMark(mark: row.mark, spins: true)
+                    if placement == .active { StatusMark(mark: status.mark, spins: true) }
                     HStack(spacing: 6) {
                         Text(thread.title.isEmpty ? "Untitled" : thread.title)
                             .font(thread.unread ? Theme.Typeface.threadRowUnread : Theme.Typeface.threadRow)
-                            .foregroundStyle(retired ? AnyShapeStyle(Theme.Palette.muted) : AnyShapeStyle(.primary))
+                            .foregroundStyle(placement == .retired ? AnyShapeStyle(Theme.Palette.muted) : AnyShapeStyle(.primary))
                             .opacity(row.hostOnline ? 1 : 0.6)
                             // One line, but at the accessibility sizes it would cut nearly every title short.
                             .lineLimit(textSize.isAccessibilitySize ? 3 : 1)
                             .multilineTextAlignment(.leading)
-                        // The Chief of Staff's mark follows its name.
-                        if isChief { DelegateMark() }
+                        ThreadFlags(thread: thread)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 8) { trailing(thread, waiting: waiting) }
+                    HStack(spacing: 8) { trailing(thread, waiting: status.requests, badge: badge, stale: stale, age: age) }
                 }
                 if let note {
                     Text(note).font(Theme.Typeface.detail)
@@ -169,14 +167,17 @@ struct ThreadRowButton: View {
         .buttonStyle(PressedRowStyle())
         .background { if let highlight { ReturnHighlightPill(highlight: highlight, key: row.key) } }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel(
-            thread: thread, state: state, detail: note ?? activity.label, waiting: waiting))
+        .accessibilityLabel([
+            status.accessibilityLabel, note, badge?.label(stale: stale), backlogWarp?.warpId == nil ? nil : backlogWarp?.title,
+            showHost && !row.hostName.isEmpty ? row.hostName : nil, status.mark.state == .cached ? nil : connection,
+            age,
+        ].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("thread-\(row.thread.id)")
     }
 
     @ViewBuilder
-    private func trailing(_ thread: RiverPilotThread, waiting: Int) -> some View {
+    private func trailing(_ thread: RiverPilotThread, waiting: Int, badge: ThreadPRBadge?, stale: Bool, age: String?) -> some View {
         if let name = backlogWarp?.warpId == nil ? nil : backlogWarp?.title {
             Text(name)
                 .font(.caption2.weight(.semibold))
@@ -187,45 +188,16 @@ struct ThreadRowButton: View {
                 .frame(maxWidth: 110, alignment: .trailing)
                 .fixedSize(horizontal: true, vertical: false)
         }
-        if let pullRequest {
-            HStack(spacing: 2) {
-                Image(systemName: "arrow.triangle.pull").font(.caption2.weight(.semibold))
-                Circle().frame(width: 6, height: 6)
-            }
-            .foregroundStyle(pullRequest.stage.tint)
-        }
-        if showHost || !row.hostOnline {
-            HostGlyph(name: row.hostName, online: row.hostOnline, tint: hostTint, syncing: syncing)
+        if let badge { badge.icon(stale: stale) }
+        if showHost || !row.hostOnline || syncing {
+            HostGlyph.thread(row.hostName, online: row.hostOnline, syncing: syncing)
         }
         if waiting > 0 { NeedsBadge(count: waiting) }
-        if let used = thread.lastUsed {
-            Text(Theme.age(used)).font(Theme.Typeface.threadAge).foregroundStyle(Theme.Palette.muted).lineLimit(1).fixedSize()
+        if placement == .active && thread.delegation == "finished" && (thread.status.isBusy || thread.status == .idle) {
+            Text("Finished").font(Theme.Typeface.threadAge).foregroundStyle(Theme.Palette.muted)
+        } else if let age {
+            Text(age).font(Theme.Typeface.threadAge).foregroundStyle(Theme.Palette.muted).lineLimit(1).fixedSize()
         }
-    }
-
-    /// Everything the marks at the row's end draw, and what the thread is doing, in words.
-    private func accessibilityLabel(thread: RiverPilotThread, state: FleetState, detail: String?, waiting: Int) -> String {
-        let word: String? =
-            switch thread.status {
-            case .failed: "failed"
-            case .disconnected: "disconnected"
-            case .killed: "stopped"
-            default:
-                switch state {
-                case .needsYou: "needs you"
-                case .working: "working"
-                case .finished: "unread"
-                case .stopped, .quiet: nil
-                }
-            }
-        return [
-            thread.title.isEmpty ? "Untitled" : thread.title, word, detail, waiting > 1 ? "\(waiting) waiting" : nil,
-            retired ? "retired" : nil,
-            pullRequest.map { $0.number.map { "pull request \($0)" } ?? "pull request" },
-            backlogWarp?.warpId == nil ? nil : backlogWarp?.title,
-            showHost && !row.hostName.isEmpty ? row.hostName : nil, row.hostOnline ? nil : "computer offline",
-            thread.lastUsed.map { Theme.age($0) },
-        ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
     }
 }
 

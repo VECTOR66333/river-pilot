@@ -335,7 +335,7 @@ pub struct ImportArgs {
 /// app's `android/kit/src/main/kotlin/ai/river/pilot/kit/Model.kt`, plus
 /// additive fields staged for phone clients to decode. Fields are only
 /// added here.
-pub(crate) const PHONE_THREAD_FIELDS: [&str; 24] = [
+pub(crate) const PHONE_THREAD_FIELDS: [&str; 25] = [
     "id",
     "title",
     "cwd",
@@ -360,6 +360,7 @@ pub(crate) const PHONE_THREAD_FIELDS: [&str; 24] = [
     "role",
     "delegation",
     "sidebarPending",
+    "indicator",
 ];
 
 // Match sidebarFocus.ts without sending drafts or the contents of reminders to phones.
@@ -371,14 +372,79 @@ fn sidebar_pending(thread: &Value) -> bool {
             .any(|key| !thread[*key].is_null())
 }
 
+/// Shared by owner events and compact replicas. Send the state, never draft,
+/// reminder, task, publication or delivery contents. Keep ordinary rows small.
+fn phone_indicator(thread: &Value) -> Option<Value> {
+    let mut fields = serde_json::Map::new();
+    let sleep = &thread["sleep"];
+    let persistent = &thread["persistent"];
+    for (key, show) in [
+        ("pending", sleep["pending"] == true),
+        ("tick", sleep["tick"] == true),
+        ("persistent", persistent.is_object()),
+        ("cooldown", persistent["retryAfter"].is_string()),
+        ("queuePaused", thread["queuePaused"] == true),
+        (
+            "hasDraft",
+            thread["draft"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+        ),
+        (
+            "openTask",
+            thread["nudge"]["task"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+        ),
+        ("published", thread["publication"].is_object()),
+        (
+            "privateThread",
+            thread["flags"]
+                .as_array()
+                .is_some_and(|flags| flags.iter().any(|f| f == "private")),
+        ),
+    ] {
+        if show {
+            fields.insert(key.into(), Value::Bool(true));
+        }
+    }
+    // An absent indicator on older hosts means unknown, not awaiting review.
+    if thread["parent"].is_string() {
+        fields.insert(
+            "conversation".into(),
+            Value::Bool(thread["published"].is_object()),
+        );
+    }
+    if thread["delegation"] == "result_ready" {
+        fields.insert(
+            "acknowledged".into(),
+            Value::Bool(thread["acknowledged"].is_string()),
+        );
+    }
+    for (key, value) in [
+        ("sleepUntil", &sleep["until"]),
+        ("reminderAt", &thread["reminder"]["until"]),
+        ("hold", &thread["hold"]),
+    ] {
+        if let Some(text) = value.as_str().filter(|s| !s.is_empty()) {
+            fields.insert(key.into(), Value::String(text.chars().take(160).collect()));
+        }
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
+}
+
 /// Cuts a thread's row to `PHONE_THREAD_FIELDS`.
 fn phone_thread(thread: &mut Value) {
     let pending = sidebar_pending(thread);
+    let indicator = phone_indicator(thread);
     if let Some(fields) = thread.as_object_mut() {
         fields.retain(|field, value| {
             PHONE_THREAD_FIELDS.contains(&field.as_str())
                 && (field != "delegation" || !value.is_null())
         });
+        if let Some(indicator) = indicator {
+            fields.insert("indicator".into(), indicator);
+        }
         if pending {
             fields.insert("sidebarPending".into(), Value::Bool(true));
         }
@@ -528,12 +594,15 @@ pub fn snapshot(store: &Store) -> Result<Value> {
 }
 
 /// A retired thread a phone that asked for `retired: false` is sent as its
-/// title alone: one that is read and has no open item, no queued message
-/// and no setup in progress.
+/// title alone: one that is read and has no open item, queued message,
+/// setup in progress or title badges. Match the fast query in `phone_live_snapshot`.
 pub(crate) fn title_only(thread: &Value, id: &str, open: &HashSet<&str>) -> bool {
     thread["placement"] == "retired"
         && thread["unread"] != true
         && thread["setup"].is_null()
+        && thread["delegate"] != true
+        && thread["publication"].is_null()
+        && thread["flags"].as_array().is_none_or(Vec::is_empty)
         && !open.contains(id)
 }
 
@@ -668,6 +737,20 @@ pub(crate) struct AdvertisedHost {
     pub online: bool,
     pub synced: bool,
     pub direct_pair: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_since: Option<String>,
+}
+
+/// Match the desktop's `useOwnerSilence`. Losing the phone's own connection
+/// says nothing about the link between this host and its peer.
+pub(crate) fn owner_silence(link: &Value) -> Option<String> {
+    match link["state"].as_str()? {
+        "connected" => &link["quietSince"],
+        "reconnecting" => &link["since"],
+        _ => return None,
+    }
+    .as_str()
+    .map(str::to_owned)
 }
 
 #[derive(Serialize)]
@@ -708,6 +791,7 @@ pub(crate) fn advertised_hosts(core: &Core, own: &HostInfo, away: bool) -> Vec<A
         online: true,
         synced: true,
         direct_pair: false,
+        silent_since: None,
     }];
     if is_shared_hub(core) {
         return hosts;
@@ -732,6 +816,7 @@ pub(crate) fn advertised_hosts(core: &Core, own: &HostInfo, away: bool) -> Vec<A
                 online,
                 synced,
                 direct_pair,
+                silent_since: owner_silence(&peer.session.state()),
             }
         })
         .collect();
@@ -3980,6 +4065,12 @@ pub(crate) fn sidebar_thread(
         if let Some(value) = thread.get(field).filter(|value| !value.is_null()) {
             row.insert(field.into(), value.clone());
         }
+    }
+    if thread["delegate"] == true {
+        row.insert("delegate".into(), Value::Bool(true));
+    }
+    if let Some(indicator) = phone_indicator(thread) {
+        row.insert("indicator".into(), indicator);
     }
     if sidebar_pending(thread) {
         row.insert("sidebarPending".into(), Value::Bool(true));

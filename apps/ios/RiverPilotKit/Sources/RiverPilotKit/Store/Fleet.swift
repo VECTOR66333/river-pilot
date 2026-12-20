@@ -44,6 +44,7 @@ public struct FleetThread: Identifiable, Hashable, Sendable {
     public let warpColor: Int?
     /// Its subthreads with a turn running.
     public let runningChildren: Int
+    public fileprivate(set) var childWork: ChildWork?
     /// Its tool calls' names by call ID, to say which tool runs.
     public let toolNames: [String: String]
     /// The last message its agent sent the user while this phone listened.
@@ -142,19 +143,27 @@ public enum Fleet {
 
     /// Apply the sidebar order only for lists, not for lookups or counts.
     public static func threads(
-        hosts: [HostState], backlog: Bool = false, orderingHost: String? = nil, preferredOrderingHost: String? = nil
+        hosts: [HostState], backlog: Bool = false, orderingHost: String? = nil, preferredOrderingHost: String? = nil, liveHosts: Set<String>? = nil
     ) -> [FleetThread] {
         let owned = ownedThreads(hosts: hosts, backlog: backlog)
         // Unlinked computers still appear in search. Append them in unified sidebar order.
         var order: [ThreadKey: Int] = [:]
+        var work: [ThreadKey: ChildWork] = [:]
         func append(_ display: String?) {
-            for section in ThreadGrouping.byWarp(hosts: hosts, orderingHost: display, preferredOrderingHost: preferredOrderingHost) {
-                for row in section.rows where order[row.key] == nil { order[row.key] = order.count }
+            for section in ThreadGrouping.byWarp(hosts: hosts, orderingHost: display, preferredOrderingHost: preferredOrderingHost, liveHosts: liveHosts) {
+                for row in section.rows where order[row.key] == nil {
+                    order[row.key] = order.count
+                    work[row.key] = row.childWork
+                }
             }
         }
         append(orderingHost)
         if !ThreadGrouping.isAllHosts(orderingHost), owned.contains(where: { order[$0.key] == nil }) { append(nil) }
-        return owned.sorted { (order[$0.key] ?? .max) < (order[$1.key] ?? .max) }
+        return owned.map { thread in
+            var row = thread
+            row.childWork = work[row.key]
+            return row
+        }.sorted { (order[$0.key] ?? .max) < (order[$1.key] ?? .max) }
     }
 }
 

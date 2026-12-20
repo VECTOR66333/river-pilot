@@ -398,6 +398,12 @@ pub const HOST_MODELS: &str = "host_models";
 /// provider before adding it.
 pub const CHECK_PROVIDER: &str = "check_provider";
 
+/// `provider_limits` accepts an explicit opt-in to account-scoped ChatGPT usage.
+pub const CHATGPT_USAGE: &str = "chatgpt_usage";
+
+/// The desktop can list and explicitly redeem a saved ChatGPT reset.
+pub const CHATGPT_RESETS: &str = "chatgpt_resets";
+
 /// A daemon capability: its `memory` action reads the journal (the Memory
 /// tab's timeline) and it runs the memory agent (`crate::memory_agent`).
 pub const MEMORY_AGENT: &str = "memory_agent";

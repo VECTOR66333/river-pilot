@@ -130,6 +130,7 @@ async fn reads_percentage_windows_normalizes_timestamps_and_refreshes_expired_to
             pools: Vec::new(),
             primary_pool_key: None,
             checked_at: Some("2026-12-03T18:30:00Z".into()),
+            credits: None,
         }]
     );
     // Serialized wire JSON to the desktop uses camelCase and zero dollar fields.

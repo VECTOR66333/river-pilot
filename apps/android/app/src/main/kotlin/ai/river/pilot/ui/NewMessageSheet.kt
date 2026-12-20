@@ -16,7 +16,6 @@ import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.cleanHostDisplayName
-import ai.river.pilot.kit.mark
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -86,9 +85,10 @@ import kotlinx.coroutines.launch
 @Composable
 fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismiss: () -> Unit) {
     val store = model.store
-    val hosts by store.hosts.collectAsStateWithLifecycle()
-    val connection by store.connection.collectAsStateWithLifecycle()
-    val preferredId = model.unifiedOrderingHost(hosts)
+    val computers = rememberThreadComputers(model)
+    val hosts = computers.hosts
+    val connection = computers.connection
+    val preferredId = model.preferredComputer(hosts)
     val sortedHosts = remember(hosts, model.pairings) {
         val order = model.pairings.withIndex().associate { it.value.hostId to it.index }
         model.knownComputerEntries(hosts).sortedWith(compareBy({ order[it.id] ?: Int.MAX_VALUE }, { it.id }))
@@ -100,8 +100,8 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
             ?: sortedHosts.firstOrNull { it.id == preferredId && it.online }
             ?: sortedHosts.firstOrNull { it.online }
             ?: sortedHosts.firstOrNull()
-    val choices = remember(hosts, model.orderingHost, preferredId) {
-        ThreadTriage.fleet(hosts, orderingHost = model.orderingHost, preferredOrderingHost = preferredId)
+    val choices = remember(hosts, model.orderingHost, model.pairings, computers.liveHosts) {
+        ThreadTriage.fleet(hosts, orderingHost = model.orderingHost, preferredOrderingHost = model.unifiedOrderingHost(hosts), liveHosts = computers.liveHosts)
     }
     var recipientHost by rememberSaveable { mutableStateOf<String?>(null) }
     var recipientId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -203,6 +203,8 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
 
     destination.NewMessageContent(
         editor, optionsRefused,
+        silentSince = computers.silentSince,
+        liveHosts = computers.liveHosts,
         onDismiss = { if (!starting) onDismiss() },
         cancel = ::cancel,
         submit = ::submit,
@@ -296,6 +298,8 @@ internal fun NewMessageDestination.NewMessageContent(
     pending: List<QueuedThread>,
     queuedStart: @Composable (QueuedThread, String) -> Unit,
     initialPanel: NewMessagePanel? = null,
+    silentSince: Map<String, String> = emptyMap(),
+    liveHosts: Set<String> = hosts.filter { it.hasCurrentSnapshot }.map { it.id }.toSet(),
 ) {
     val warpId = options?.warp
     val warps = host?.warps.orEmpty()
@@ -501,7 +505,7 @@ internal fun NewMessageDestination.NewMessageContent(
                                 ) {
                                     Text(row.thread.title.ifBlank { stringResource(R.string.search_untitled) }, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     Text(
-                                        listOfNotNull(row.warpName, row.mark.localizedLabel(), row.hostName.takeIf { multipleHosts }).joinToString(stringResource(R.string.conversation_detail_separator)),
+                                        listOfNotNull(row.warpName, row.displayMark(silentSince[row.hostId], row.hostId in liveHosts).localizedLabel(), row.hostName.takeIf { multipleHosts }).joinToString(stringResource(R.string.conversation_detail_separator)),
                                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     )

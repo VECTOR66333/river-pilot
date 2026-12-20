@@ -146,6 +146,7 @@ textarea:focus-visible {
   outline: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
   outline-offset: -1px;
 }
+:root[data-input='pointer'] dialog[autofocus]:focus,
 :root[data-input='pointer'] [tabindex]:not(a, button, input, select, textarea):focus {
   outline: none;
 }
@@ -6507,6 +6508,10 @@ body,
   width: 320px;
   max-width: calc(100vw - 16px);
   padding: 0;
+}
+.context-menu.backend-menu,
+.context-menu.usage-limits-menu,
+.context-menu.host-chip-menu {
   font-size: 12px;
 }
 .backend-popover-body {
@@ -6525,6 +6530,8 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.backend-popover-head strong {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
@@ -6532,6 +6539,8 @@ body,
 .backend-popover-sub {
   margin-left: auto;
   flex: none;
+}
+.backend-popover-sub {
   font-size: 11px;
   color: var(--muted);
 }
@@ -6657,7 +6666,6 @@ body,
   width: 440px;
   max-width: calc(100vw - 16px);
   gap: 4px;
-  font-size: 12px;
 }
 .host-chip-menu .hosts-block {
   margin-bottom: 0;
@@ -6665,7 +6673,7 @@ body,
 .host-chip-footer {
   display: grid;
 }
-.host-chip-footer button {
+.host-chip-footer button[role='menuitem'] {
   display: flex;
   justify-content: space-between;
   gap: 12px;
@@ -6770,6 +6778,7 @@ body,
   max-width: calc(100vw - 16px);
   padding: 0;
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .usage-limits-popover-body {
   display: grid;
@@ -6779,21 +6788,28 @@ body,
 .usage-limits-section {
   display: grid;
   gap: 10px;
-}
-.usage-limits-section + .usage-limits-section {
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+  min-width: 0;
 }
 .usage-limits-section-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 .usage-limits-section-head strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
+}
+.usage-limits-section-head .provider-icon,
+.usage-limits-section-head .provider-icon svg {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  background: transparent;
 }
 .usage-limits-section-sub {
   font-size: 11px;
@@ -6810,6 +6826,48 @@ body,
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--text);
+}
+.context-menu .usage-limits-section-head button.provider-refresh {
+  display: inline-flex;
+  padding: 4px;
+  color: inherit;
+}
+.context-menu .usage-limits-section button.limit-meter-reset {
+  justify-self: end;
+  text-align: right;
+  font-size: 11px;
+}
+.usage-limits-section .limit-meter-head,
+.usage-limits-section .limit-meter-value {
+  flex-wrap: wrap;
+}
+.context-menu.usage-limits-menu .usage-limits-footer {
+  border-top: 1px solid var(--border);
+  padding: 4px;
+}
+.context-menu.usage-limits-menu .usage-limits-footer button[role='menuitem'] {
+  padding: 5px 10px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 2px;
+}
+.usage-limits-footer time {
+  font-size: 11px;
+  margin-left: auto;
+}
+.usage-limits-footer .saved-resets {
+  display: grid;
+}
+.usage-missing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+}
+.usage-missing a,
+.usage-history a {
+  color: var(--unread);
 }
 .usage-wallet-amount[data-tone='warn'] {
   color: var(--warning);
@@ -6860,13 +6918,6 @@ body,
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
-.context-menu.usage-limits-menu .usage-limits-footer {
-  border-top: 1px solid var(--border);
-  padding: 4px;
-}
-.context-menu.usage-limits-menu .usage-limits-footer button {
-  padding: 5px 10px;
-}
 .provider-limits-list {
   display: grid;
   gap: 11px;
@@ -6888,10 +6939,6 @@ body,
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--muted);
-}
-.provider-billing-card {
-  display: grid;
-  gap: 10px;
 }
 .billing-warning {
   display: grid;
@@ -7020,10 +7067,26 @@ body,
 .limit-meter-fill[data-tone='exhausted'] {
   background: var(--error);
 }
-.limit-meter-reset {
-  font-size: 11px;
+.modal .settings-body button.limit-meter-reset {
+  font-size: 12px;
+}
+.modal .settings-body button.limit-meter-reset,
+.context-menu button.limit-meter-reset {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  text-align: left;
+  justify-self: start;
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-height: 0;
+  padding: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.limit-meter-reset:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 @media (prefers-reduced-motion: reduce) {
   .usage-limits-micro-fill,

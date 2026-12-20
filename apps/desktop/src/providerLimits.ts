@@ -1,4 +1,5 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useSyncExternalStore } from 'react';
+import { DaemonCapabilities } from './hooks';
 import {
   createProviderStore,
   isLocalThread,
@@ -50,7 +51,7 @@ export function overallLimitTone(windows: readonly ProviderLimitWindow[]): Limit
   return tone;
 }
 
-/** Compact label for status-bar pills and collapsed Settings summaries. */
+/** Compact window label for the status bar. */
 export function shortWindowLabel(window: Pick<ProviderLimitWindow, 'id' | 'label'>): string {
   switch (window.id) {
     case 'five_hour':
@@ -59,16 +60,16 @@ export function shortWindowLabel(window: Pick<ProviderLimitWindow, 'id' | 'label
       return '7d';
     case 'monthly':
       return 'Mo';
-    default: {
-      const label = window.label.trim();
-      return label.length <= 6 ? label : label.slice(0, 6);
-    }
+    default:
+      return (window.label.trim() || windowHeading(window)).slice(0, 6);
   }
 }
 
 /** Heading shown above a window's progress bar in cards and popovers. */
 export function windowHeading(window: Pick<ProviderLimitWindow, 'id' | 'label'>): string {
   const label = window.label.trim();
+  const duration = /^(\d+)([hd])$/.exec(label);
+  if (duration) return `${duration[1]}-${duration[2] === 'd' ? 'day' : 'hour'} limit`;
   if (!label) {
     if (window.id === 'five_hour') return '5-hour limit';
     if (window.id === 'seven_day') return 'Weekly limit';
@@ -78,16 +79,10 @@ export function windowHeading(window: Pick<ProviderLimitWindow, 'id' | 'label'>)
   return /limit$/i.test(label) ? label : `${label} limit`;
 }
 
-/**
- * Formats an RFC 3339 reset timestamp into a concise, human-friendly caption:
- * - under 24 hours: "Resets in 3h 12m" / "Resets in 42m" / "Resets in <1m"
- * - 1 to 7 days: "Resets Thu 14:00" (local timezone)
- * - 7+ days: "Resets Jan 1" (local timezone)
- */
+/** Relative caption shown alongside the provider's exact local reset time. */
 export function formatLimitReset(
   resetsAt: string | null | undefined,
   nowMs: number = Date.now(),
-  locale?: string,
 ): string | null {
   if (!resetsAt) return null;
   const targetMs = Date.parse(resetsAt);
@@ -102,37 +97,22 @@ export function formatLimitReset(
     const minutes = totalMinutes % 60;
     return minutes === 0 ? `Resets in ${hours}h` : `Resets in ${hours}h ${minutes}m`;
   }
-  const date = new Date(targetMs);
-  if (diffMs < 7 * 24 * 3_600_000) {
-    const formatted = new Intl.DateTimeFormat(locale, {
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).format(date);
-    return `Resets ${formatted.replace(',', '')}`;
-  }
-  const formatted = new Intl.DateTimeFormat(locale, {
-    month: 'short',
-    day: 'numeric',
-  }).format(date);
-  return `Resets ${formatted}`;
+  const totalHours = Math.ceil(diffMs / 3_600_000);
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours ? `Resets in ${days}d ${hours}h` : `Resets in ${days}d`;
 }
 
 /**
- * Picks which provider's limits to highlight in the status bar: the active
- * thread's signed-in provider account when it reports limits, otherwise the
- * provider whose tightest window has the lowest remaining percentage.
+ * Only the active account's reading belongs on a thread. With no thread,
+ * the status bar summarizes the provider with the tightest window.
  */
 export function selectPrimaryLimits(
   entries: readonly ProviderLimits[] | undefined,
   activeAccount?: string | null,
 ): ProviderLimits | undefined {
   if (!entries?.length) return undefined;
-  if (activeAccount) {
-    const exact = entries.find((entry) => entry.account === activeAccount);
-    if (exact) return exact;
-  }
+  if (activeAccount) return entries.find((entry) => entry.account === activeAccount);
   let chosen = entries[0];
   let lowest = minRemaining(chosen);
   for (let i = 1; i < entries.length; i++) {
@@ -273,7 +253,21 @@ function sanitizeEntry(raw: unknown): ProviderLimits | null {
         return true;
       })
     : [];
-  if (windows.length === 0 && pools.length === 0) return null;
+  const reported = candidate.account === 'chatgpt' ? candidate.credits : undefined;
+  const credits =
+    reported && typeof reported.unlimited === 'boolean' && typeof reported.hasCredits === 'boolean'
+      ? {
+          unlimited: reported.unlimited,
+          hasCredits: reported.hasCredits,
+          balance:
+            typeof reported.balance === 'string' &&
+            reported.balance.length <= 40 &&
+            /^\d+(?:\.\d+)?$/.test(reported.balance)
+              ? reported.balance
+              : undefined,
+        }
+      : undefined;
+  if (windows.length === 0 && pools.length === 0 && !credits) return null;
   const primaryPoolKey =
     typeof candidate.primaryPoolKey === 'string' &&
     pools.some((pool) => pool.poolKey === candidate.primaryPoolKey)
@@ -285,6 +279,7 @@ function sanitizeEntry(raw: unknown): ProviderLimits | null {
     signIn: typeof candidate.signIn === 'number' ? candidate.signIn : 0,
     windows,
     ...(pools.length > 0 ? { pools } : {}),
+    ...(credits ? { credits } : {}),
     ...(primaryPoolKey ? { primaryPoolKey } : {}),
     checkedAt:
       typeof candidate.checkedAt === 'string' && candidate.checkedAt ? candidate.checkedAt : null,
@@ -307,7 +302,7 @@ function scheduleResetRefresh(entries: readonly ProviderLimits[], watching: bool
   const delay = Math.min(MAX_TIMER_MS, Math.max(RESET_BUFFER_MS, earliest - now + RESET_BUFFER_MS));
   resetTimer = setTimeout(() => {
     resetTimer = undefined;
-    if (store.isWatching()) void refreshProviderLimits();
+    if (store.isWatching()) void refreshProviderLimits(true);
   }, delay);
 }
 
@@ -327,6 +322,10 @@ function seedThreadStates() {
 const store = createProviderStore<ProviderLimits>({
   label: 'provider_limits',
   method: 'provider_limits',
+  requireWatching: true,
+  clearOnStop: true,
+  listenResync: true,
+  listenChatgpt: true,
   pollMs: POLL_MS,
   visibilityStaleMs: VISIBILITY_STALE_MS,
   turnDebounceMs: TURN_DEBOUNCE_MS,
@@ -340,7 +339,6 @@ const store = createProviderStore<ProviderLimits>({
       transient: parseTransientMap(read?.transient),
     };
   },
-  filterSnapshot: (entry) => entry.windows.length > 0 || (entry.pools?.length ?? 0) > 0,
   onPublish: scheduleResetRefresh,
   onWatchStart: seedThreadStates,
   onWatchStop() {
@@ -400,22 +398,20 @@ const store = createProviderStore<ProviderLimits>({
  * Fetches current usage limits from the host, deduplicated in flight.
  * Silent on older daemons (`Unknown backend operation`) and transient failures.
  */
-export function refreshProviderLimits(): Promise<void> {
-  return store.refresh(false);
+export function refreshProviderLimits(force = false): Promise<void> {
+  return store.refresh(force);
 }
 
 /** Subscribes to all providers' usage limits, starting background refresh while mounted. */
 export function useProviderLimits(): ProviderLimits[] | undefined {
   const value = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
-  useEffect(() => store.watch(), []);
+  const chatgpt = useContext(DaemonCapabilities).includes('chatgpt_usage');
+  // Old hosts reject unknown parameters and old clients cannot invalidate ChatGPT snapshots.
+  useEffect(
+    () => store.watch(chatgpt ? (force) => ({ chatgpt: force ? 'refresh' : 'read' }) : undefined),
+    [chatgpt],
+  );
   return value;
-}
-
-/** Usage limits for one configured sign-in account, when available. */
-export function useAccountLimits(account: string | undefined): ProviderLimits | undefined {
-  const all = useProviderLimits();
-  if (!account || !all) return undefined;
-  return all.find((entry) => entry.account === account);
 }
 
 /** Clears module state between unit tests. */

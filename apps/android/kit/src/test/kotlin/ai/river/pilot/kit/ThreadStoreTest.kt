@@ -446,6 +446,23 @@ class ThreadStoreTest {
         }
 
     @Test
+    fun silenceBelongsToTheAdvertisedLinkAndIsNotCachedOnDisconnect() = runTest {
+        val harness = Harness(this)
+        harness.connect(this)
+        val store = harness.store
+        val since = "2026-01-01T00:00:00Z"
+        val hosts = Fixtures.hosts()
+        val quiet = hosts.map { if (it.id == Fixtures.MAC) it.copy(silentSince = since) else it }
+        store.apply(RelayUpdate.Hosts(quiet))
+        assertEquals(mapOf(Fixtures.MAC to since), store.silentSince.value)
+        store.apply(RelayUpdate.Hosts(hosts))
+        assertTrue(store.silentSince.value.isEmpty())
+        store.apply(RelayUpdate.Hosts(quiet))
+        store.apply(RelayUpdate.State(ConnectionState.Connecting))
+        assertTrue(store.silentSince.value.isEmpty())
+    }
+
+    @Test
     fun offlineHostsKeepTheirSnapshotAndResyncOnReturn() =
         runTest {
             val harness = Harness(this)

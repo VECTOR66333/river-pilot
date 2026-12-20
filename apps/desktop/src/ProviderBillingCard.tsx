@@ -18,7 +18,6 @@ import type { BillingPlanView, ProviderBillingSnapshot } from './types';
 
 /** Plan, credit balance, and self-serve billing card shown inside Settings → Providers. */
 export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnapshot }) {
-  const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmSwitch, setConfirmSwitch] = useState<{
     subPlanId: string | null;
@@ -161,37 +160,23 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
     >
       <div className="provider-limits-card-head">
         <span className="provider-limits-card-title">Plan &amp; billing</span>
-        <button
-          type="button"
-          className="provider-limits-refresh"
-          disabled={refreshing || busy !== null}
-          onClick={() => {
-            setRefreshing(true);
-            void refreshProviderBilling().finally(() => {
-              if (!disposed.current) setRefreshing(false);
-            });
-          }}
-        >
-          {refreshing ? 'Refreshing…' : 'Refresh'}
-        </button>
+        {billing.plan && (
+          <>
+            <div className="billing-meta">
+              <span className="billing-plan-name">{billing.plan.displayName}</span>
+              {matchingSub && (
+                <span className="muted billing-sub">{formatSubscriptionSubtitle(matchingSub)}</span>
+              )}
+            </div>
+            <span className="billing-price-badge">{formatPlanPrice(billing.plan)}</span>
+          </>
+        )}
       </div>
 
       {warning && (
         <div className="billing-warning" role="status">
           <span>{warning.text}</span>
           {updatePayment && portalButton}
-        </div>
-      )}
-
-      {billing.plan && (
-        <div className="billing-row">
-          <div className="billing-meta">
-            <strong className="billing-plan-name">{billing.plan.displayName}</strong>
-            {matchingSub && (
-              <span className="muted billing-sub">{formatSubscriptionSubtitle(matchingSub)}</span>
-            )}
-          </div>
-          <span className="billing-price-badge">{formatPlanPrice(billing.plan)}</span>
         </div>
       )}
 

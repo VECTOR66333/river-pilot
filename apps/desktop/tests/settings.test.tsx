@@ -1022,7 +1022,7 @@ it('finds a pane’s settings by the names they had before', async () => {
       .filter((heading) => !heading.closest('[data-search-hidden]'))
       .map((heading) => heading.textContent);
   for (const [query, heading] of [
-    ['providers', 'Providers›Providers'],
+    ['providers', 'Providers'],
     ['web search', 'Agent›Web search'],
   ]) {
     await search(query);

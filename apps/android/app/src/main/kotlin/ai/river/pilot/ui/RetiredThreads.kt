@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
 import ai.river.pilot.kit.Action
+import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.ThreadKey
@@ -102,6 +103,7 @@ internal fun RetiredThreads(
     onShowActive: () -> Unit,
     rows: ThreadRowActions,
     busy: Set<ThreadKey>,
+    pullRequests: Map<ThreadKey, List<DashboardPR>>,
 ) {
     val hosts = computers.shown
     val scope = rememberCoroutineScope()
@@ -147,6 +149,7 @@ internal fun RetiredThreads(
         !index.isNullOrEmpty(),
         restoring,
         ::restore,
+        pullRequests = pullRequests,
         onRefresh = { hosts.forEach { model.store.resync(it.id) } },
     )
 }
@@ -171,6 +174,7 @@ internal fun RetiredThreadList(
     restoring: Map<ThreadKey, Boolean>,
     restore: (ThreadKey) -> Unit,
     onRefresh: () -> Unit,
+    pullRequests: Map<ThreadKey, List<DashboardPR>> = emptyMap(),
     now: () -> Instant = Instant::now,
 ) {
     val hosts = computers.shown
@@ -244,10 +248,21 @@ internal fun RetiredThreadList(
                         )
                     val chosen = rows.selected() == key
                     val waiting = host.snapshot?.waitingByThread?.get(key.thread) ?: 0
+                    val thread = host.thread(key.thread)
+                    val pr = threadPRBadge(pullRequests[key].orEmpty(), online && !host.hubCopy)
                     val label =
-                        if (waiting > 0)
-                            pluralStringResource(R.plurals.threads_waiting, waiting, waiting)
-                        else null
+                        listOfNotNull(
+                                thread?.badgeLabels() ?: stringResource(R.string.sidebar_retired),
+                                pr?.description,
+                                if (waiting > 0)
+                                    pluralStringResource(
+                                        R.plurals.threads_waiting,
+                                        waiting,
+                                        waiting,
+                                    )
+                                else null,
+                            )
+                            .joinToString(", ")
                     Column(
                         Modifier.fillMaxWidth()
                             .background(
@@ -261,16 +276,21 @@ internal fun RetiredThreadList(
                                     .clickable { rows.open(key) }
                                     .semantics {
                                         selected = chosen
-                                        if (label != null) stateDescription = label
+                                        stateDescription = label
                                     }
                                     .testTag("thread-${key.thread}")
                                     .padding(12.dp)
                             ) {
-                                Text(
-                                    entry.title.ifBlank { "Untitled" },
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (thread != null) ThreadFlags(thread)
+                                    Text(
+                                        entry.title.ifBlank {
+                                            stringResource(R.string.search_untitled)
+                                        },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 val name =
                                     cleanHostDisplayName(host.name)
                                         ?: cleanHostDisplayName(computers.pairedNames[host.id])
@@ -288,7 +308,7 @@ internal fun RetiredThreadList(
                                     color = RiverPilotPalette.muted,
                                 )
                             }
-                            ThreadBadges(pr = null, waiting = waiting)
+                            ThreadBadges(pr, waiting)
                             if (online && host.canRestore(key) && key !in busy) {
                                 TextButton(
                                     enabled = restoring[key] != true,

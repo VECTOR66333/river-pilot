@@ -6,6 +6,7 @@ import {
   defaultConfig,
   type Config,
   type NeedsYouNotice,
+  type ProviderConfig,
   type ProviderLimits,
   type ProviderPreset,
   type ProviderWallet,
@@ -379,6 +380,42 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
     resetProviderLimitsForTest();
   });
 
+  it('forgets the prior wallet and rejects its late read across route changes and resync', async () => {
+    const snapshot = { accounts: ['hosted-api'], wallets: [PERSONAL_WALLET] };
+    const reads = vi.mocked(backend);
+    reads.mockResolvedValue(snapshot);
+    function Watch() {
+      const wallets = useProviderWallets();
+      return <span>{wallets?.[0]?.walletLabel}</span>;
+    }
+    const host = await mount(<Watch />);
+    expect(host.textContent).toBe('Personal');
+    let finish!: (result: ProviderWalletsList) => void;
+    reads.mockReturnValueOnce(
+      new Promise<ProviderWalletsList>((done) => {
+        finish = done;
+      }),
+    );
+    const stale = refreshProviderWallets();
+    await act(async () => roots[0].root.render(null));
+    await act(async () => roots[0].root.render(<Watch />));
+    expect(host.textContent).toBe('');
+    reads.mockResolvedValue({
+      accounts: ['hosted-api'],
+      wallets: [{ ...PERSONAL_WALLET, signIn: 2, walletLabel: 'New' }],
+    });
+    await act(async () => {
+      finish(snapshot);
+      await stale;
+    });
+    expect(host.textContent).toBe('New');
+    reads.mockResolvedValue({ accounts: [], wallets: [] });
+    await act(async () => {
+      for (const cb of listeners.get('river-pilot-resync') ?? []) cb({ payload: null });
+    });
+    expect(host.textContent).toBe('');
+  });
+
   it('renders wallet card with saved-card 1-click charge, 3DS redirect + poll, and auto-overflow toggle', async () => {
     let pollCalls = 0;
     vi.mocked(backend).mockImplementation(async (method: string, params?: object) => {
@@ -456,7 +493,14 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
     expect(vi.mocked(backend)).toHaveBeenCalledWith('refresh_provider_wallets', {});
   });
 
-  it('opens Stripe Checkout in browser and detects completion via balanceMicroUsd (ignoring hold releases)', async () => {
+  it('opens Stripe Checkout in browser and detects completion via balanceMicroUsd (ignoring hold releases)', async ({
+    onTestFinished,
+  }) => {
+    // Keep the second response from racing the assertion on the first under load.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const heldWallet: ProviderWallet = {
       ...PERSONAL_WALLET,
       hasSavedCard: false,
@@ -520,18 +564,18 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
 
     // After first poll (hold release only), top-up panel remains open (not completed yet).
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await vi.advanceTimersByTimeAsync(15);
     });
     await settle();
-    expect(refreshes).toBeGreaterThanOrEqual(1);
+    expect(refreshes).toBe(1);
     expect(host.querySelector('.wallet-topup-panel')).not.toBeNull();
 
     // After second poll (`balanceMicroUsd` increases), polling completes cleanly and closes panel.
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 45));
+      await vi.advanceTimersByTimeAsync(15);
     });
     await settle();
-    expect(refreshes).toBeGreaterThanOrEqual(2);
+    expect(refreshes).toBe(2);
     expect(host.querySelector('.wallet-topup-panel')).toBeNull();
   });
 
@@ -607,9 +651,9 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
     expect(apiChip.dataset.mode).toBe('wallet');
     expect(apiChip.textContent).toContain('$24.50');
     expect(apiChip.textContent).not.toContain('72%');
-    // Popover shows both metered % windows and wallet $ balance.
     const menu = document.querySelector('.usage-limits-menu')!;
-    expect(menu.textContent).toContain('72% left');
+    expect(menu.querySelector('[role="progressbar"]')).toBeNull();
+    expect(menu.textContent).not.toContain('72%');
     expect(menu.textContent).toContain('$24.50');
 
     // Active on Hosted -> keeps % rolling window chip unchanged.
@@ -626,6 +670,69 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
     expect(hostedChip.dataset.mode).toBe('limits');
     expect(hostedChip.textContent).toContain('72%');
     expect(hostedChip.textContent).not.toContain('$24.50');
+  });
+
+  it('opens the fixed usage dashboard instead of falling back to unrelated limits or funds', async () => {
+    const host = await mount(
+      <StatusLimitsWidget
+        activeAccount="chatgpt"
+        chatgptPlan="pro"
+        openEndpoints={vi.fn()}
+        limitsOverride={[HOSTED_LIMITS]}
+        walletsOverride={[PERSONAL_WALLET]}
+      />,
+    );
+    expect(host.textContent).toContain('ChatGPT Pro');
+    expect(host.textContent).not.toMatch(/[%$]/);
+    await act(async () => host.querySelector('button')!.click());
+    const menu = document.querySelector('.usage-limits-menu')!;
+    expect(menu.textContent).not.toMatch(/[%$]/);
+    await act(async () => menu.querySelector('a')!.click());
+    expect(openUrl).toHaveBeenCalledWith('https://chatgpt.com/settings/usage');
+  });
+
+  it('shows a reported reset only on the failed ChatGPT request, not a busy or unrelated route', async () => {
+    const provider = {
+      ...HOSTED_SOURCE_PRESET.providers[0],
+      id: 'chatgpt',
+      preset: 'chatgpt',
+      credential: 'session:chatgpt',
+    };
+    const preset = { id: 'chatgpt', signIn: 'chatgpt', providers: [provider] };
+    vi.mocked(backend).mockResolvedValue([preset, HOSTED_SOURCE_PRESET]);
+    const recovery = (code: string, route: ProviderConfig = provider, text?: string) => (
+      <InlineRecovery
+        source={{
+          threadId: 't',
+          model: `${route.id}/example`,
+          config: { providers: [route] },
+          privacyLocked: false,
+        }}
+        text={
+          text ??
+          `responses: HTTP 429: ${JSON.stringify({ error: { type: code, resets_at: 1893456000 } })}`
+        }
+        openProviders={vi.fn()}
+        fail={vi.fn()}
+      />
+    );
+    const host = await mount(recovery('usage_limit_reached'));
+    expect(host.textContent).toContain(new Date(1893456000000).toLocaleString());
+    expect(host.querySelector('a')?.href).toBe('https://chatgpt.com/settings/usage');
+    expect(host.textContent).not.toContain('%');
+    const stream = await mount(
+      recovery(
+        'usage_limit_reached',
+        provider,
+        'stream error: {"error":{"code":"usage_limit_reached","reset_at":"invalid"}}',
+      ),
+    );
+    expect(stream.querySelector('a')).not.toBeNull();
+    expect(stream.textContent).not.toContain('Reported reset');
+    expect((await mount(recovery('rate_limit_exceeded'))).textContent).toBe('');
+    expect(
+      (await mount(recovery('usage_limit_reached', HOSTED_SOURCE_PRESET.providers[0]))).textContent,
+    ).toBe('');
   });
 
   it('handles ContinueWithWalletCta across sign-in, $0 top-up, and funded 1-click overflow', async () => {

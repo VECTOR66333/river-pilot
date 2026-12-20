@@ -11,6 +11,7 @@ import ai.river.pilot.kit.Direct
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRefusal
 import ai.river.pilot.kit.DirectRoute
+import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.IrohOffer
 import ai.river.pilot.kit.Lookup
 import ai.river.pilot.kit.PairingClaim
@@ -22,10 +23,12 @@ import ai.river.pilot.kit.RelayTiming
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.RiverPilotJson
 import ai.river.pilot.kit.RiverPilotThread
+import ai.river.pilot.kit.SidebarThread
 import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.Warp
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.base64Url
 import android.app.Application
@@ -1022,8 +1025,11 @@ class ConnectDirectlyTest {
         hubMode = "reply"
         compose.runOnUiThread { model.foregrounded() }
         settled {
+            // The cached snapshot still advertises direct pairing before the hub reconnects.
             synchronized(hubConnections) { hubConnections.size >= 2 } &&
-                model.store.host(peerId)?.snapshot?.capabilities?.directPair == true
+                model.store.host(peerId)?.let {
+                    it.hasCurrentSnapshot && model.canConnectDirectly(it)
+                } == true
         }
         val secondHub = synchronized(hubConnections) { hubConnections.last() }
 
@@ -1038,6 +1044,68 @@ class ConnectDirectlyTest {
         assertEquals(AppModel.PairingState.Idle, model.pairingState)
         assertNull(model.notice)
         assertNull(model.store.error.value)
+    }
+
+    @Test
+    fun sleepingDesktopStillOrdersAllComputersWhileTheVmServesTheThreads() {
+        PairingPreferences(app).saveAll(listOf(hubPairing, peerPairing))
+        val model = track(AppModel(app, autoDirectPair = false))
+        val warps = listOf(Warp("a", "A", 0), Warp("b", "B", 1))
+        val desktop =
+            listOf("b2" to "b", "loose" to null, "a" to "a", "b1" to "b").mapIndexed { i, (id, warp)
+                ->
+                SidebarThread(
+                    id,
+                    peerId,
+                    id,
+                    Placement.Active,
+                    i,
+                    warp,
+                    status = ThreadStatus.Idle,
+                    unread = false,
+                )
+            }
+        val owner =
+            desktop
+                .sortedBy { it.id }
+                .mapIndexed { i, row -> row.copy(position = i, status = ThreadStatus.Running) }
+        val stale = desktop.first().copy(id = "removed", warp = "a", position = -1)
+        val hub =
+            HostState(
+                hubId,
+                "Desktop",
+                false,
+                0,
+                snap(null).copy(sidebarThreads = desktop + stale),
+                warps,
+            )
+        val vm =
+            HostState(
+                peerId,
+                "VM",
+                true,
+                0,
+                snap(null).copy(threads = owner.map { it.thread }, sidebarThreads = owner),
+                warps,
+                syncGeneration = 1,
+            )
+        val hosts = listOf(vm, hub)
+        val preferred = model.unifiedOrderingHost(hosts)
+        val sections = ThreadTriage.sections(hosts, null, Placement.Active, preferred)
+        assertEquals(
+            listOf(listOf("b2", "b1"), listOf("loose"), listOf("a")),
+            sections.map { it.rows.map { r -> r.thread.id } },
+        )
+        assertTrue(
+            sections
+                .flatMap { it.rows }
+                .all { it.hostOnline && it.thread.status == ThreadStatus.Running }
+        )
+        assertEquals(peerId, model.selectedHost(hosts)?.id)
+        assertEquals(
+            listOf("a", "b", null),
+            ThreadTriage.sections(hosts, peerId, Placement.Active, preferred).map { it.warpId },
+        )
     }
 
     @Test

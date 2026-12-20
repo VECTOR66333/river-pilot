@@ -1,3 +1,17 @@
+/** A pointer opens a popup without choosing an action. Keyboard users start on its first control. */
+export function focusPopup(popup: HTMLElement, first: HTMLElement | null) {
+  const target = document.documentElement.dataset.input === 'pointer' ? popup : (first ?? popup);
+  target.focus({ preventScroll: true });
+}
+
+/** Read-only sheets have no default action. Do not let showModal pick Close on a click. */
+export function showInfoDialog(dialog: HTMLDialogElement) {
+  dialog.autofocus = document.documentElement.dataset.input === 'pointer';
+  if (dialog.showModal) dialog.showModal();
+  else dialog.open = true;
+  if (dialog.autofocus && document.activeElement !== dialog) dialog.focus({ preventScroll: true });
+}
+
 /** Keys that only modify another: pressing one alone moves no focus. */
 const MODIFIERS = new Set(['Alt', 'Shift', 'Control', 'Meta', 'CapsLock', 'Fn']);
 

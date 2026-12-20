@@ -3507,6 +3507,9 @@ pub(crate) struct UndeliveredExternalReply {
     pub(crate) local_request_id: String,
     pub(crate) external_request_id: String,
     pub(crate) peer_id: String,
+    pub(crate) caller_email: Option<String>,
+    pub(crate) caller_company_domain: Option<String>,
+    pub(crate) caller_verified_org: bool,
     pub(crate) share_id: String,
     pub(crate) thread_id: String,
     pub(crate) failed: bool,
@@ -3519,6 +3522,9 @@ impl Store {
             "SELECT r.id, r.thread_id,
                     json_extract(r.body, '$.externalTeamCaller.requestId'),
                     json_extract(r.body, '$.externalTeamCaller.peerId'),
+                    json_extract(r.body, '$.externalTeamCaller.email'),
+                    json_extract(r.body, '$.externalTeamCaller.companyDomain'),
+                    COALESCE(json_extract(r.body, '$.externalTeamCaller.verifiedOrg'), 0),
                     json_extract(r.body, '$.externalTeamCaller.shareId'),
                     COALESCE(json_extract(r.body, '$.outcome'), ''),
                     COALESCE(json_extract(i.body, '$.text'), '')
@@ -3530,7 +3536,7 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |r| {
             let (thread_id, outcome, mut text): (String, String, String) =
-                (r.get(1)?, r.get(5)?, r.get(6)?);
+                (r.get(1)?, r.get(8)?, r.get(9)?);
             if text.is_empty() && outcome == "retired" {
                 text = format!(
                     "{RETIRED_NOTE}: thread ({thread_id}) retired before completing request."
@@ -3541,7 +3547,10 @@ impl Store {
                 thread_id,
                 external_request_id: r.get(2)?,
                 peer_id: r.get(3)?,
-                share_id: r.get(4)?,
+                caller_email: r.get(4)?,
+                caller_company_domain: r.get(5)?,
+                caller_verified_org: r.get::<_, i64>(6)? != 0,
+                share_id: r.get(7)?,
                 failed: outcome != "replied",
                 text,
             })

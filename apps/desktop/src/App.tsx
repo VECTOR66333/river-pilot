@@ -6489,6 +6489,7 @@ export function App() {
       <LinkHoverBar />
       <StatusDock>
         <StatusBar
+          chatgpt={chatgptOffered ? chatgpt : undefined}
           attach={attach}
           refreshAll={refreshAll}
           thread={thread}
@@ -6497,7 +6498,9 @@ export function App() {
           config={config}
           home={home}
           fail={fail}
-          openEndpoints={() => setSettings('endpoints')}
+          openEndpoints={(providerId) =>
+            setSettings(providerId ? { page: 'endpoints', providerId } : 'endpoints')
+          }
           openHosts={() => setSettings('hosts')}
           chooseFolder={(id) => setChangingWorkspace(id)}
           updates={updates}

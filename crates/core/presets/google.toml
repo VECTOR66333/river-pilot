@@ -15,11 +15,12 @@ icon = "M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q2
 recommendedModel = "gemini-4-argon"
 
 # The Gemini models that think at `xhigh` as well, in place of the efforts
-# their provider takes: Google's thinking guide lists `xhigh` for Neon and
-# Hydrogen only (https://ai.google.dev/gemini-api/docs/thinking), and no
-# level above it. The rest take low, medium and high.
+# their provider takes: Google's thinking guide lists `xhigh` for Neon,
+# Helium, and Hydrogen (https://ai.google.dev/gemini-api/docs/thinking), and
+# no level above it. The rest take low, medium and high.
 [modelEfforts]
 gemini-4-neon = ["low", "medium", "high", "xhigh"]
+gemini-helium = ["low", "medium", "high", "xhigh"]
 gemini-4-hydrogen = ["low", "medium", "high", "xhigh"]
 
 [[providers]]

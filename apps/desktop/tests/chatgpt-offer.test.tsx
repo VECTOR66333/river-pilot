@@ -2,7 +2,8 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { offersChatgpt, useChatgpt } from '../src/ChatgptControls';
+import { invoke } from '@tauri-apps/api/core';
+import { offersChatgpt, readyChatgpt, useChatgpt } from '../src/ChatgptControls';
 
 const native = vi.hoisted(() => ({
   calls: [] as string[],
@@ -64,6 +65,33 @@ it('asks a host for its ChatGPT account only once it offers the sign-in', async 
   native.calls = [];
   await act(async () => native.listeners.get('river-pilot-resync')?.());
   expect(native.calls).toEqual(['chatgpt_status']);
+  await act(async () => root.unmount());
+  vi.unstubAllGlobals();
+});
+
+it('hides the old plan during an account change and ignores a late pre-logout status', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  function Plan() {
+    return readyChatgpt(useChatgpt(true))?.plan ?? null;
+  }
+  native.status = { signedIn: true, ready: true, plan: 'pro' };
+  await act(async () => root.render(<Plan />));
+  expect(container.textContent).toBe('pro');
+  let finish!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(invoke).mockReturnValueOnce(
+    delayed.then(() => ({ signedIn: true, ready: true, plan: 'plus' })),
+  );
+  await act(async () => native.listeners.get('river-pilot-chatgpt')!());
+  expect(container.textContent).toBe('');
+  native.status = { signedIn: false, ready: false };
+  await act(async () => native.listeners.get('river-pilot-chatgpt')!());
+  await act(async () => finish());
+  expect(container.textContent).toBe('');
   await act(async () => root.unmount());
   vi.unstubAllGlobals();
 });
@@ -159,7 +187,7 @@ it('shows Session expired and Try again when ChatGPT requires reauthentication',
   const container = document.createElement('div');
   const root = createRoot(container);
   await act(async () => root.render(<View />));
-  expect(container.textContent).toContain('tester@example.com · plus · Session expired');
+  expect(container.textContent).toContain('tester@example.com · Plus · Session expired');
   expect(container.querySelector('[role="alert"]')?.textContent).toBe(
     'Your ChatGPT session expired. Try again or sign in again.',
   );
@@ -180,7 +208,7 @@ it('shows Session expired and Try again when ChatGPT requires reauthentication',
   };
   await act(async () => retry!.click());
   expect(native.calls).toEqual(['chatgpt_retry', 'chatgpt_status']);
-  expect(container.textContent).toContain('tester@example.com · plus · Account ready');
+  expect(container.textContent).toContain('tester@example.com · Plus · Account ready');
   await act(async () => root.unmount());
   vi.unstubAllGlobals();
 });

@@ -12,7 +12,7 @@ enum class PullRequestStage(val title: String) {
     InFlight("In flight"),
 }
 
-private val DashboardPR.checksResult: String?
+val DashboardPR.checksResult: String?
     get() = when (checks) {
         "passing" -> "passed"
         "failing" -> "failed"

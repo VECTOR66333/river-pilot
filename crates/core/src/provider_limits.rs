@@ -1,6 +1,6 @@
 //! Current usage limits reported by sign-in presets' services
-//! (`crate::provider::Limits`): percentage-only rolling windows and reset
-//! timestamps, never dollar amounts.
+//! (`crate::provider::Limits`): rolling windows, reset timestamps and, for
+//! ChatGPT, optional plan credits. These are never dollar amounts.
 //!
 //! Each configured sign-in account whose preset declares `[limits]` is read
 //! with its OAuth session bound to its current sign-in epoch
@@ -63,6 +63,162 @@ pub struct ProviderLimitSnapshot {
     pub primary_pool_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits: Option<PlanCredits>,
+}
+
+/// Plan credits are separate from the percentage windows and wallet funds.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanCredits {
+    pub has_credits: bool,
+    pub unlimited: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance: Option<String>,
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[derive(Deserialize)]
+pub(crate) struct ChatgptUsage {
+    rate_limit: Option<ChatgptLimits>,
+    credits: Option<ChatgptCredits>,
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[derive(Deserialize, Default)]
+struct ChatgptLimits {
+    primary_window: Option<ChatgptWindow>,
+    secondary_window: Option<ChatgptWindow>,
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[derive(Deserialize)]
+struct ChatgptWindow {
+    used_percent: Option<f64>,
+    limit_window_seconds: Option<u32>,
+    reset_at: Option<i64>,
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[derive(Deserialize)]
+struct ChatgptCredits {
+    has_credits: bool,
+    unlimited: bool,
+    balance: Option<String>,
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+impl ProviderLimitSnapshot {
+    /// OpenAI Codex's default rate-limit header family. Read only this allowlist;
+    /// a response can report credits without windows or vice versa.
+    pub(crate) fn chatgpt(headers: &reqwest::header::HeaderMap, sign_in: u64) -> Option<Self> {
+        let get = |key: &str| headers.get(key)?.to_str().ok().map(str::trim);
+        let flag = |key| match get(key)?.to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        };
+        let credits = flag("x-codex-credits-has-credits")
+            .zip(flag("x-codex-credits-unlimited"))
+            .map(|(has_credits, unlimited)| ChatgptCredits {
+                has_credits,
+                unlimited,
+                balance: get("x-codex-credits-balance").map(str::to_owned),
+            });
+        let window = |id: &str| {
+            let field = |key| get(&format!("x-codex-{id}-{key}"));
+            Some(ChatgptWindow {
+                used_percent: Some(field("used-percent")?.parse().ok()?),
+                limit_window_seconds: field("window-minutes")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .and_then(|m| m.checked_mul(60)),
+                reset_at: field("reset-at").and_then(|s| s.parse().ok()),
+            })
+        };
+        Self::from_chatgpt_usage(
+            ChatgptUsage {
+                rate_limit: Some(ChatgptLimits {
+                    primary_window: window("primary"),
+                    secondary_window: window("secondary"),
+                }),
+                credits,
+            },
+            sign_in,
+        )
+    }
+
+    /// Baselines and live response headers have the same units and expiry rules.
+    pub(crate) fn from_chatgpt_usage(usage: ChatgptUsage, sign_in: u64) -> Option<Self> {
+        let credits = usage.credits.map(|c| PlanCredits {
+            has_credits: c.has_credits,
+            unlimited: c.unlimited,
+            balance: c.balance.filter(|s| {
+                let (whole, fraction) = s.split_once('.').unwrap_or((s, "0"));
+                s.len() <= 40
+                    && !whole.is_empty()
+                    && !fraction.is_empty()
+                    && whole
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|b| b.is_ascii_digit())
+            }),
+        });
+        let now = chrono::Utc::now();
+        let mut windows = Vec::new();
+        let limits = usage.rate_limit.unwrap_or_default();
+        for (id, fallback, window) in [
+            ("primary", "Primary", limits.primary_window),
+            ("secondary", "Secondary", limits.secondary_window),
+        ] {
+            let Some(window) = window else { continue };
+            let Some(used) = window.used_percent.filter(|v| (0.0..=100.0).contains(v)) else {
+                continue;
+            };
+            let minutes = window
+                .limit_window_seconds
+                .map(|s| s / 60)
+                .filter(|m| *m > 0);
+            let reset = window.reset_at.and_then(|s| DateTime::from_timestamp(s, 0));
+            if reset.is_some_and(|at| at <= now)
+                || (used == 0.0 && minutes.is_none() && reset.is_none())
+            {
+                continue;
+            }
+            let label = match minutes {
+                Some(m) if m % 1440 == 0 => format!("{}d", m / 1440),
+                Some(m) if m % 60 == 0 => format!("{}h", m / 60),
+                Some(m) => format!("{m}m"),
+                None => fallback.to_owned(),
+            };
+            // A fractional reading must not trigger a false “Limit reached”.
+            let used_percent = if used == 100.0 {
+                100
+            } else {
+                (used.round() as u8).min(99)
+            };
+            windows.push(UsageLimitWindow {
+                id: id.into(),
+                label,
+                used_percent,
+                remaining_percent: 100 - used_percent,
+                resets_at: reset.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                window_seconds: minutes.map(|m| i64::from(m) * 60),
+            });
+        }
+        if windows.is_empty() && credits.is_none() {
+            return None;
+        }
+        Some(Self {
+            account: crate::oauth::CHATGPT.into(),
+            name: "ChatGPT".into(),
+            sign_in,
+            windows,
+            pools: Vec::new(),
+            primary_pool_key: None,
+            credits,
+            checked_at: Some(now.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        })
+    }
 }
 
 /// One named per-model usage pool (percentage-only, never dollar amounts).
@@ -143,6 +299,17 @@ enum Outcome {
 /// declares `[limits]`.
 pub async fn read_all(core: &Core) -> ProviderLimits {
     read_all_in(core, crate::provider::presets()).await
+}
+
+/// Only callers that handle ChatGPT sign-in changes may receive these readings.
+#[cfg(river_pilot_chatgpt_sign_in)]
+pub(crate) async fn read_with_chatgpt(core: &Core, force: bool) -> ProviderLimits {
+    let (mut result, ()) = tokio::join!(read_all(core), core.state.chatgpt.ensure_usage(force));
+    if let Some(snapshot) = core.state.chatgpt.usage() {
+        result.accounts.push(snapshot.account.clone());
+        result.limits.push(snapshot);
+    }
+    result
 }
 
 /// `read_all`, with `presets` for the presets compiled into River Pilot.
@@ -377,6 +544,7 @@ fn parse_answer(source: &BoundAccount<'_, Limits>, text: &str) -> Option<Provide
         pools,
         primary_pool_key,
         checked_at,
+        credits: None,
     })
 }
 

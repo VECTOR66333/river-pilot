@@ -1498,6 +1498,7 @@ fn default_windows_match_provider_docs() {
         ("gemini-4-neon", 1_000_000),
         ("gemini-4-carbon", 1_000_000),
         ("gemini-4-hydrogen", 1_000_000),
+        ("gemini-helium", 1_000_000),
         ("gemini-3.8-flash", 1_000_000),
         ("claude-opus-5-5", 1_000_000),
         ("claude-sonnet-5", 1_000_000),
@@ -1528,7 +1529,12 @@ fn default_windows_match_provider_docs() {
 fn k31_context_selections_survive_upgrade_and_rollback() {
     let current = Config::default();
     let mut previous = Config::default();
-    for key in ["moonshotai/Kimi-K3.1-Pro", "gemini-3.8-flash", "gemini-4-*"] {
+    for key in [
+        "moonshotai/Kimi-K3.1-Pro",
+        "gemini-3.8-flash",
+        "gemini-4-*",
+        "gemini-helium",
+    ] {
         previous.models.remove(key);
     }
 
@@ -1537,6 +1543,7 @@ fn k31_context_selections_survive_upgrade_and_rollback() {
         ("gemini-4-neon", 1_000_000),
         ("gemini-4-carbon", 1_000_000),
         ("gemini-4-hydrogen", 1_000_000),
+        ("gemini-helium", 1_000_000),
         ("gemini-3.8-flash", 1_000_000),
     ] {
         // Old hosts use the fallback tiers; saved explicit choices must resume.

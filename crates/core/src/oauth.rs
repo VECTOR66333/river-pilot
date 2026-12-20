@@ -437,6 +437,8 @@ struct Shared {
     refresh_wait: Duration,
     #[cfg(test)]
     gates: Mutex<std::collections::HashMap<&'static str, Arc<Gate>>>,
+    #[cfg(test)]
+    test_send_user_agent: std::sync::atomic::AtomicBool,
 }
 
 /// A point a test holds a session's work at (`Session::gate`): `reached`
@@ -733,7 +735,32 @@ impl Session {
             refresh_wait: Duration::from_secs(60),
             #[cfg(test)]
             gates: Mutex::default(),
+            #[cfg(test)]
+            test_send_user_agent: std::sync::atomic::AtomicBool::new(false),
         })))
+    }
+
+    fn attach_user_agent(
+        &self,
+        request: reqwest::RequestBuilder,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
+        #[cfg(test)]
+        let send = crate::provider::is_preset_service_url(url)
+            || self
+                .0
+                .test_send_user_agent
+                .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let send = crate::provider::is_preset_service_url(url);
+        if send {
+            request.header(
+                reqwest::header::USER_AGENT,
+                river_pilot_harness::build::user_agent(),
+            )
+        } else {
+            request
+        }
     }
 
     /// Takes the account's configuration as it is now. Another server or
@@ -913,19 +940,18 @@ impl Session {
             return Ok(metadata.clone());
         }
         let url = metadata_url(&issuer)?;
-        let response =
-            self.0
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| CredentialError::Unreachable {
-                    message: format!(
-                        "Could not reach {} to sign in. Check your connection and try again.",
-                        self.label()
-                    ),
-                    url: origin(&issuer),
-                })?;
+        let url_str = url.as_str().to_owned();
+        let response = self
+            .attach_user_agent(self.0.client.get(url), &url_str)
+            .send()
+            .await
+            .map_err(|_| CredentialError::Unreachable {
+                message: format!(
+                    "Could not reach {} to sign in. Check your connection and try again.",
+                    self.label()
+                ),
+                url: origin(&issuer),
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(CredentialError::Unavailable {
@@ -1459,9 +1485,10 @@ impl Session {
             ("device_name", device),
         ];
         let response = self
-            .0
-            .client
-            .post(&metadata.token_endpoint)
+            .attach_user_agent(
+                self.0.client.post(&metadata.token_endpoint),
+                &metadata.token_endpoint,
+            )
             .form(&form)
             .send()
             .await
@@ -1563,9 +1590,7 @@ impl Session {
             );
         };
         let response = self
-            .0
-            .client
-            .post(endpoint)
+            .attach_user_agent(self.0.client.post(&endpoint), &endpoint)
             .timeout(Duration::from_secs(10))
             .form(&[
                 ("token", token),
@@ -1900,9 +1925,7 @@ impl Session {
             return Err(NoRevocation(self.label()).into());
         };
         let response = self
-            .0
-            .client
-            .post(endpoint)
+            .attach_user_agent(self.0.client.post(&endpoint), &endpoint)
             .timeout(Duration::from_secs(10))
             .form(&[
                 ("token", token),
@@ -1936,9 +1959,7 @@ impl Session {
             })
         };
         let response = self
-            .0
-            .client
-            .post(endpoint)
+            .attach_user_agent(self.0.client.post(endpoint), endpoint)
             .form(form)
             .send()
             .await

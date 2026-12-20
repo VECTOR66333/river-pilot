@@ -75,7 +75,7 @@
 /* Closing a dialog: a square in its top corner. */
 .modal > .row button,
 .modal > header > button,
-.settings-head button {
+.settings-head > button {
   width: 28px;
   min-height: 28px;
   padding: 0;
@@ -89,7 +89,7 @@
 }
 .modal > .row button:hover,
 .modal > header > button:hover,
-.settings-head button:hover {
+.settings-head > button:hover {
   background: color-mix(in srgb, var(--text) 10%, transparent);
   color: var(--text);
 }

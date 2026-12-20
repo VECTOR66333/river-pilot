@@ -21,6 +21,8 @@ data class ThreadRow(
     val activity: String? = null,
     val parentResolved: Boolean = false,
     val resolvedParentKey: ThreadKey? = null,
+    val alerts: Int = 0,
+    val childWork: ChildWork? = null,
 ) {
     val id: String get() = "$hostId/${thread.id}"
     val key: ThreadKey get() = ThreadKey(hostId, thread.id)
@@ -88,6 +90,13 @@ object ThreadGrouping {
             else -> Attention.Idle
         }
 
+    /** Search can open a thread on a computer that the selected sidebar doesn't link to. */
+    fun childWork(hosts: List<HostState>, orderingHost: String?, key: ThreadKey, liveHosts: Set<String>? = null): ChildWork? {
+        fun find(display: String?) = byWarp(hosts, display, liveHosts = liveHosts).asSequence().flatMap { it.rows }.firstOrNull { it.key == key }
+        val row = find(orderingHost) ?: if (isAllHosts(orderingHost)) null else find(null)
+        return row?.childWork
+    }
+
     /** Each desktop owns its sidebar order, including positions of replicated threads. */
     fun byWarp(
         hosts: List<HostState>,
@@ -95,6 +104,7 @@ object ThreadGrouping {
         placement: Placement? = null,
         preferredOrderingHost: String? = null,
         pairedHostNames: Map<String, String> = emptyMap(),
+        liveHosts: Set<String>? = null,
     ): List<WarpSection> {
         val owners = hosts.associateByFirst { it.id }
         val waitingByOwner = owners.mapValues { (_, owner) ->
@@ -115,7 +125,9 @@ object ThreadGrouping {
         val unified = isAllHosts(orderingHost)
         val orderedHosts = hosts.filter { it.snapshot != null && (unified || it.id == orderingHost) }
             .sortedWith(compareBy({ if (it.id == preferredOrderingHost) 0 else 1 }, { if (it.online) 0 else 1 }, { it.id }))
-        val warpsById = (orderedHosts + hosts.sortedBy { it.id }).flatMap { it.warps }.associateByFirst { it.id }
+        // A cached desktop can supply positions without taking over live warp names or edits.
+        val warpHosts = if (unified) orderedHosts.sortedBy { !it.hasLiveSnapshot } else orderedHosts
+        val warpsById = (warpHosts + hosts.sortedBy { it.id }).flatMap { it.warps }.associateByFirst { it.id }
         val rows = linkedMapOf<ThreadKey, ThreadRow>()
         val displays = mutableMapOf<ThreadKey, HostState>()
         for (host in orderedHosts) {
@@ -130,23 +142,37 @@ object ThreadGrouping {
                 if (key in rows) continue
                 if (unified && host.id != ownerId && raw.id in retiredByOwner[ownerId].orEmpty()) continue
                 val direct = directOwned[key]
+                val owner = owners[ownerId]
+                // A removed or moved row has no rank here. Let the live owner supply it in its new placement.
+                if (unified && !host.online && owner?.hasLiveSnapshot == true && direct?.placement != raw.placement) continue
                 val thread = when {
                     direct == null -> raw
                     unified -> direct.copy(position = raw.position)
                     else -> direct.copy(placement = raw.placement, position = raw.position, warp = raw.warp, parent = raw.parent, role = raw.role, delegation = raw.delegation)
                 }
                 if (thread.placement == Placement.Retired && placement != Placement.Retired) continue
-                val owner = owners[ownerId]
                 val hostName = cleanHostDisplayName(owner?.name) ?: cleanHostDisplayName(pairedHostNames[ownerId])
                     ?: cleanHostDisplayName(name) ?: hosts.ownerHostName(ownerId, thread.id, pairedHostNames[ownerId]) ?: ""
                 displays[key] = host
                 rows[key] = ThreadRow(ownerId, hostName, owner?.online == true, thread,
-                    attention(thread, thread.id in waitingByOwner[ownerId].orEmpty()), warpsById[thread.warp]?.name, parentResolved = true)
+                    attention(thread, thread.id in waitingByOwner[ownerId].orEmpty()), warpsById[thread.warp]?.name, parentResolved = true,
+                    alerts = owner?.snapshot?.alerts?.get(thread.id) ?: 0)
             }
         }
 
         // threadTree.ts builds families before threadSegments looks at warps. Only a root sets a block's position.
-        val families = families(rows).filter { placement == null || it.first().thread.placement == placement }
+        val live = liveHosts ?: owners.filterValues { it.online && !it.syncing && !it.hubCopy && it.error == null }.keys
+        val display = owners[if (unified) preferredOrderingHost else orderingHost]
+        val saved = display?.savedOrder
+        val placed = if (saved.isNullOrEmpty() || placement == Placement.Retired) rows else buildMap {
+            // Match only rows still present. Unseen threads follow in their current order.
+            for (slot in saved) {
+                val row = rows[slot.key] ?: continue
+                if (!slot.dormant && row.thread.placement == slot.placement) put(slot.key, row)
+            }
+            putAll(rows)
+        }
+        val families = families(placed, live).filter { placement == null || it.first().thread.placement == placement }
         val ordered = when (placement) {
             Placement.Retired -> families.sortedByDescending { family -> family.maxOf { it.thread.lastUsedAt.orEmpty() } }
             null -> families.sortedBy { it.first().thread.placement != Placement.Active }
@@ -176,15 +202,15 @@ object ThreadGrouping {
                 else -> root.thread.id
             }
             val editor = if (!unified || warp == null) host else
-                (listOfNotNull(host, owners[root.hostId]) + orderedHosts).firstOrNull { h ->
-                    h.snapshot?.capabilities?.warpEdits == true && h.warps.any { it.id == warp.id }
-                } ?: orderedHosts.firstOrNull { h -> h.warps.any { it.id == warp.id } } ?: host
+                (listOfNotNull(host, owners[root.hostId]) + warpHosts).firstOrNull { h ->
+                    h.hasCurrentSnapshot && h.snapshot?.capabilities?.warpEdits == true && h.warps.any { it.id == warp.id }
+                } ?: warpHosts.firstOrNull { h -> h.warps.any { it.id == warp.id } } ?: host
             sections.add(WarpSection("$scope/${place.name.lowercase()}/$id", editor.id, warp?.id, place, warp?.name ?: "Threads", warp?.color, members))
         }
         return sections
     }
 
-    private fun families(rows: Map<ThreadKey, ThreadRow>): List<List<ThreadRow>> {
+    private fun families(rows: Map<ThreadKey, ThreadRow>, liveHosts: Set<String>): List<List<ThreadRow>> {
         val lookup = ParentLookup(rows.keys)
         fun parent(row: ThreadRow, followAuthors: Boolean): ThreadRow? {
             val thread = row.thread
@@ -215,7 +241,7 @@ object ThreadGrouping {
                     add(row)
                     pending.addAll(children[row.key].orEmpty().asReversed())
                 }
-            }
+            }.withChildWork(liveHosts)
         }
     }
 

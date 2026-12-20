@@ -1,4 +1,5 @@
 import { type ReactNode, type RefObject, useLayoutEffect, useRef } from 'react';
+import { focusPopup } from './inputModality';
 
 const EDGE = 8;
 
@@ -16,6 +17,7 @@ export function ContextMenu({
   className,
   label,
   tabIndex,
+  focusOnOpen,
   activeDescendant,
   children,
 }: {
@@ -26,11 +28,18 @@ export function ContextMenu({
   className?: string;
   label?: string;
   tabIndex?: number;
+  /** Simple status menus use default focus and arrow navigation. Other menus own their keys. */
+  focusOnOpen?: boolean;
   activeDescendant?: string;
   children: ReactNode;
 }) {
   const own = useRef<HTMLDivElement>(null);
   const menu = ref ?? own;
+  useLayoutEffect(() => {
+    if (!focusOnOpen) return;
+    const element = menu.current!;
+    focusPopup(element, element.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)'));
+  }, [focusOnOpen, menu]);
   useLayoutEffect(() => {
     const element = menu.current!;
     const place = () => {
@@ -52,7 +61,26 @@ export function ContextMenu({
       className={className ? `context-menu ${className}` : 'context-menu'}
       role="menu"
       aria-label={label}
-      tabIndex={tabIndex}
+      tabIndex={focusOnOpen ? -1 : tabIndex}
+      onKeyDown={
+        focusOnOpen
+          ? (event) => {
+              const direction = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+              if (!direction || event.defaultPrevented) return;
+              const items = [
+                ...event.currentTarget.querySelectorAll<HTMLElement>(
+                  'button:not(:disabled), a[href]',
+                ),
+              ];
+              if (!items.length) return;
+              const index = items.indexOf(document.activeElement as HTMLElement);
+              event.preventDefault();
+              event.stopPropagation();
+              const start = index < 0 && direction < 0 ? 0 : index;
+              items[(start + direction + items.length) % items.length].focus();
+            }
+          : undefined
+      }
       aria-activedescendant={activeDescendant}
     >
       {children}

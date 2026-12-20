@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { ChatgptUsageLink, planName } from './ChatgptControls';
+import { ProviderIcon } from './ProviderIcon';
+import { SavedResets } from './SavedResets';
 import { ContextMenu } from './ContextMenu';
 import { useDismiss } from './hooks';
 import {
@@ -23,17 +26,9 @@ import {
   useProviderWallets,
   walletTone,
 } from './providerWallets';
-import type { ProviderLimitWindow, ProviderLimits, ProviderWallet } from './types';
+import type { ProviderLimitWindow, ProviderLimits, ProviderWallet, ProviderPreset } from './types';
 
 const CLOCK_TICK_MS = 30_000;
-
-/** Shared click handler so every Refresh button counts under one telemetry name. */
-function runRefreshLimits(onStart?: () => void, onDone?: () => void, includeWallets = false) {
-  onStart?.();
-  const tasks = [refreshProviderLimits()];
-  if (includeWallets) tasks.push(refreshProviderWallets(true));
-  void Promise.allSettled(tasks).finally(() => onDone?.());
-}
 
 /**
  * Live wall clock: ticks every 30s while active and exposes an imperative
@@ -56,6 +51,7 @@ export function LimitMeterRow({ window, now }: { window: ProviderLimitWindow; no
   const tone = limitTone(remaining);
   const heading = windowHeading(window);
   const resetText = formatLimitReset(window.resetsAt, now);
+  const [exact, setExact] = useState(false);
   return (
     <div className="limit-meter" data-window={window.id} data-tone={tone}>
       <div className="limit-meter-head">
@@ -82,7 +78,18 @@ export function LimitMeterRow({ window, now }: { window: ProviderLimitWindow; no
       >
         <span className="limit-meter-fill" data-tone={tone} style={{ width: `${remaining}%` }} />
       </div>
-      {resetText && <div className="limit-meter-reset">{resetText}</div>}
+      {resetText && window.resetsAt && (
+        <button
+          className="limit-meter-reset"
+          type="button"
+          onClick={() => setExact(!exact)}
+          title={new Date(window.resetsAt).toLocaleString()}
+        >
+          <time dateTime={window.resetsAt}>
+            {exact ? `Resets ${new Date(window.resetsAt).toLocaleString()}` : resetText}
+          </time>
+        </button>
+      )}
     </div>
   );
 }
@@ -109,30 +116,60 @@ function otherPoolAlertParts(entry: ProviderLimits): string[] {
     });
 }
 
+const creditFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+
+function creditValue({ credits }: ProviderLimits) {
+  if (!credits) return null;
+  if (credits.unlimited) return 'Unlimited';
+  if (!credits.balance) return credits.hasCredits ? 'Available' : 'None';
+  const amount = Number(credits.balance);
+  return amount > 0 && amount < 0.01
+    ? `<${creditFormat.format(0.01)}`
+    : creditFormat.format(amount);
+}
+
+function creditLabel(limits: ProviderLimits) {
+  const { credits } = limits;
+  if (!credits) return null;
+  if (credits.unlimited) return 'Unlimited credits';
+  if (credits.balance) return `${creditValue(limits)} credits left`;
+  return credits.hasCredits ? 'Credits available' : 'No credits available';
+}
+
+export function CreditBalance({ limits }: { limits: ProviderLimits }) {
+  const { credits } = limits;
+  if (!credits) return null;
+  return (
+    <div className="usage-credits">
+      <span>Credits remaining</span>
+      <span className="usage-credit-value">
+        <span title={credits.unlimited ? undefined : credits.balance}>{creditValue(limits)}</span>
+        <LastChecked limits={limits} />
+      </span>
+    </div>
+  );
+}
+
 /** Renders top-level plan windows and/or named per-model usage pools without
  * duplicating a top-level mirror explicitly identified by `primaryPoolKey`. */
 function LimitMetersBody({ limits, now }: { limits: ProviderLimits; now: number }) {
   const pools = limits.pools ?? [];
-  if (pools.length === 0) {
-    return (
-      <div className="provider-limits-list">
-        {limits.windows.map((window) => (
-          <LimitMeterRow key={window.id} window={window} now={now} />
-        ))}
-      </div>
-    );
-  }
+  const plan = (
+    <div className="provider-limits-list">
+      {!limits.windows.length && <span>Plan limits not reported</span>}
+      {limits.windows.map((window) => (
+        <LimitMeterRow key={window.id} window={window} now={now} />
+      ))}
+    </div>
+  );
+  if (!pools.length) return plan;
   const showTopBlock = limits.windows.length > 0 && !topWindowsMirrorNamedPool(limits);
   return (
     <div className="provider-limits-pools">
       {showTopBlock && (
         <div className="provider-limits-pool" data-pool="plan">
           <div className="provider-limits-pool-head">Plan limits</div>
-          <div className="provider-limits-list">
-            {limits.windows.map((window) => (
-              <LimitMeterRow key={window.id} window={window} now={now} />
-            ))}
-          </div>
+          {plan}
         </div>
       )}
       {pools.map((pool) => (
@@ -149,73 +186,120 @@ function LimitMetersBody({ limits, now }: { limits: ProviderLimits; now: number 
   );
 }
 
-/**
- * Compact inline summary shown inside a collapsed Settings → Providers row
- * when an account has active usage limits (e.g. "5h 72% · 7d 84%").
- */
+/** Compact Settings summary, e.g. "5h 72% · 7d 84%". */
 export function ProviderLimitsInline({ limits }: { limits: ProviderLimits }) {
-  const summaryWindows = primaryLimitWindows(limits);
-  if (!summaryWindows.length) return null;
-  const tone = overallLimitTone(allLimitWindows(limits));
-  const summary = summaryWindows
-    .map((window) => `${shortWindowLabel(window)} ${clampPercent(window.remainingPercent)}%`)
-    .join(' · ');
+  const windows = primaryLimitWindows(limits);
+  const summary =
+    windows
+      .map((window) => `${shortWindowLabel(window)} ${clampPercent(window.remainingPercent)}%`)
+      .join(' · ') || creditLabel(limits);
+  if (!summary) return null;
   const tooltip = [
-    ...summaryWindows.map(
-      (window) => `${windowHeading(window)}: ${clampPercent(window.remainingPercent)}% left`,
-    ),
+    ...windows.map((window) => {
+      const at = window.resetsAt && Date.parse(window.resetsAt);
+      const reset =
+        typeof at === 'number' && Number.isFinite(at)
+          ? ` (resets ${new Date(at).toLocaleString()})`
+          : '';
+      return `${windowHeading(window)}: ${clampPercent(window.remainingPercent)}% left${reset}`;
+    }),
     ...otherPoolAlertParts(limits),
-  ].join(' · ');
+    creditLabel(limits),
+  ]
+    .filter(Boolean)
+    .join(' · ');
   return (
-    <span className="provider-limits-inline" data-tone={tone} title={tooltip}>
+    <span
+      className="provider-limits-inline"
+      data-tone={overallLimitTone(allLimitWindows(limits))}
+      title={tooltip}
+    >
       <span className="provider-limits-inline-dot" aria-hidden="true" />
       <span>{summary}</span>
     </span>
   );
 }
 
-/**
- * Detailed usage limits card shown inside an expanded Settings → Providers row.
- * Displays only remaining percentages and reset times — never dollar amounts.
- */
-export function ProviderLimitsCard({
+/** Named pools can have their own limits, even when the summary only shows the plan. */
+export function ProviderLimitPools({
   limits,
   nowOverride,
 }: {
   limits: ProviderLimits;
-  /** Deterministic timestamp override for tests and visual previews. */
   nowOverride?: number;
 }) {
   const [liveNow] = useLimitClock(nowOverride === undefined);
-  const now = nowOverride ?? liveNow;
-  const [refreshing, setRefreshing] = useState(false);
-  const allWindows = allLimitWindows(limits);
-  if (!allWindows.length) return null;
-  const tone = overallLimitTone(allWindows);
   return (
     <section
-      className="provider-limits-card"
       aria-label={`${limits.name} usage limits`}
-      data-tone={tone}
+      data-tone={overallLimitTone(allLimitWindows(limits))}
     >
-      <div className="provider-limits-card-head">
-        <span className="provider-limits-card-title">Usage limits</span>
-        <button
-          type="button"
-          className="provider-limits-refresh"
-          disabled={refreshing}
-          onClick={() =>
-            runRefreshLimits(
-              () => setRefreshing(true),
-              () => setRefreshing(false),
-            )
-          }
-        >
-          {refreshing ? 'Refreshing…' : 'Refresh'}
-        </button>
-      </div>
-      <LimitMetersBody limits={limits} now={now} />
+      <LimitMetersBody limits={limits} now={nowOverride ?? liveNow} />
     </section>
+  );
+}
+
+export function RefreshButton({
+  label,
+  refresh,
+  menu = false,
+  disabled = false,
+}: {
+  label: string;
+  refresh(): Promise<unknown>;
+  menu?: boolean;
+  disabled?: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  const title = busy ? 'Refreshing…' : label;
+  return (
+    <button
+      type="button"
+      className="provider-refresh"
+      role={menu ? 'menuitem' : undefined}
+      aria-label={title}
+      aria-busy={busy}
+      title={title}
+      disabled={busy || disabled}
+      onClick={() => {
+        setBusy(true);
+        void refresh().finally(() => setBusy(false));
+      }}
+    >
+      <svg
+        aria-hidden="true"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <path d="M20 5v6h-6M4 19v-6h6M19.5 10A8 8 0 0 0 5 7M4.5 14A8 8 0 0 0 19 17" />
+      </svg>
+    </button>
+  );
+}
+
+export function LastChecked({ limits, now }: { limits: ProviderLimits; now?: number }) {
+  const at = limits.checkedAt;
+  if (!at || !Number.isFinite(Date.parse(at))) return null;
+  const date = new Date(at);
+  const minutes =
+    now === undefined ? null : Math.max(0, Math.floor((now - date.getTime()) / 60_000));
+  const when =
+    minutes === null || minutes >= 60
+      ? date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+      : minutes
+        ? `${minutes} min ago`
+        : 'just now';
+  return (
+    <time className="muted" dateTime={at} title={date.toLocaleString()}>
+      {limits.account === 'chatgpt' ? 'Reported' : 'Checked'}{' '}
+      {minutes === null || minutes >= 60 ? `at ${when}` : when}
+    </time>
   );
 }
 
@@ -225,10 +309,13 @@ export function ProviderLimitsCard({
  * - Shows `%` rolling windows for active metered accounts.
  * - Shows exact `$` available balance cleanly when a pay-as-you-go wallet
  *   account is active (or the only metered/funded account).
- * - Hidden completely when no signed-in provider reports active limits or wallets.
+ * - For ChatGPT without a reading, offers the plan dashboard instead of a meter.
  */
 export function StatusLimitsWidget({
   activeAccount,
+  besideBackend = false,
+  markFor,
+  chatgptPlan,
   openEndpoints,
   limitsOverride,
   walletsOverride,
@@ -237,7 +324,12 @@ export function StatusLimitsWidget({
 }: {
   /** Signed-in account backing the active thread's model route, if any. */
   activeAccount?: string | null;
-  openEndpoints(): void;
+  /** The adjacent backend widget already shows this provider's name. */
+  besideBackend?: boolean;
+  markFor?: (account: string) => ProviderPreset | undefined;
+  /** Present only on a ready ChatGPT route. Null means the plan name is unknown. */
+  chatgptPlan?: string | null;
+  openEndpoints(account: string): void;
   /** Optional deterministic limits override for tests and visual previews. */
   limitsOverride?: ProviderLimits[];
   /** Optional deterministic wallets override for tests and visual previews. */
@@ -249,41 +341,28 @@ export function StatusLimitsWidget({
 }) {
   const subscribed = useProviderLimits();
   const subscribedWallets = useProviderWallets();
+  const chatgpt = activeAccount === 'chatgpt' && chatgptPlan !== undefined;
   const entries = limitsOverride ?? subscribed;
-  const walletEntries = useMemo(
-    () => walletsOverride ?? (limitsOverride ? [] : (subscribedWallets ?? [])),
-    [walletsOverride, limitsOverride, subscribedWallets],
+  const primary = selectPrimaryLimits(
+    chatgpt ? entries : entries?.filter((entry) => entry.account !== 'chatgpt'),
+    activeAccount,
   );
-  const primary = useMemo(
-    () => selectPrimaryLimits(entries, activeAccount),
-    [entries, activeAccount],
+  const chipWallet = selectPrimaryWallet(
+    walletsOverride ?? (limitsOverride ? [] : subscribedWallets),
+    activeAccount ?? primary?.account,
   );
-  const activeWallet = useMemo(
-    () =>
-      activeAccount ? walletEntries.find((entry) => entry.account === activeAccount) : undefined,
-    [walletEntries, activeAccount],
-  );
-  const primaryWallet = useMemo(
-    () => activeWallet ?? selectPrimaryWallet(walletEntries, activeAccount),
-    [activeWallet, walletEntries, activeAccount],
-  );
-  // Display the `$` wallet chip when the active thread uses that wallet,
-  // or when no `%` rolling-window limits exist at all.
-  const showWalletChip = !!activeWallet || (!primary && !!primaryWallet);
-  const chipWallet = showWalletChip ? primaryWallet : undefined;
+  const account = primary?.account ?? chipWallet?.account ?? (chatgpt ? 'chatgpt' : undefined);
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const inside = useMemo(() => [button, popover], []);
   const refocus = useRef(false);
-  const hasAny = (!!primary && !!entries?.length) || !!chipWallet;
-  const [prevHasAny, setPrevHasAny] = useState(hasAny);
-  if (prevHasAny !== hasAny) {
-    setPrevHasAny(hasAny);
-    if (!hasAny && anchor) setAnchor(null);
+  const [previousAccount, setPreviousAccount] = useState(account);
+  if (previousAccount !== account) {
+    setPreviousAccount(account);
+    setAnchor(null);
   }
-  const open = !!anchor && hasAny;
+  const open = !!anchor && !!account;
   const close = useCallback(() => {
     refocus.current = !!popover.current?.contains(document.activeElement);
     setAnchor(null);
@@ -293,39 +372,47 @@ export function StatusLimitsWidget({
   const now = nowOverride ?? liveNow;
 
   useEffect(() => {
-    if (!defaultOpen || !hasAny || anchor) return;
+    if (!defaultOpen || !account || anchor) return;
     const rect = button.current?.getBoundingClientRect();
     if (rect) setAnchor(rect);
-  }, [defaultOpen, hasAny, anchor]);
+  }, [defaultOpen, account, anchor]);
 
   useEffect(() => {
     if (!open) return;
-    if (!defaultOpen) {
-      popover.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
-    }
     const chip = button.current;
     return () => {
       const active = document.activeElement;
       if (refocus.current && (!active || active === document.body)) chip?.focus();
     };
-  }, [open, defaultOpen]);
+  }, [open]);
 
-  if (!hasAny) return null;
-
+  if (!account) return null;
+  const name = chipWallet?.name ?? primary?.name ?? 'ChatGPT';
+  const plan = chatgpt ? planName(chatgptPlan) : '';
+  const title = [name, plan].filter(Boolean).join(' ');
+  const refreshLabel = chipWallet && !primary ? 'Refresh balance' : 'Refresh limits';
   const primaryWindows = primary ? primaryLimitWindows(primary) : [];
-  const tone = chipWallet ? walletTone(chipWallet) : overallLimitTone(allLimitWindows(primary!));
+  const tone = chipWallet
+    ? walletTone(chipWallet)
+    : primary
+      ? overallLimitTone(allLimitWindows(primary))
+      : 'ok';
   const pillWindows = primaryWindows.slice(0, 2);
-  const poolAlertSummary = !chipWallet && primary ? otherPoolAlertParts(primary) : [];
   const tooltip = chipWallet
     ? `${chipWallet.name} (${chipWallet.walletLabel}) · ${formatMicroUsd(chipWallet.availableMicroUsd)} available. Click for details.`
-    : `${primary!.name} · ${[
-        ...primaryWindows.map((window) => {
-          const remaining = clampPercent(window.remainingPercent);
-          const reset = formatLimitReset(window.resetsAt, now);
-          return `${windowHeading(window)}: ${remaining}% left${reset ? ` (${reset})` : ''}`;
-        }),
-        ...poolAlertSummary,
-      ].join(' · ')}. Click for details.`;
+    : primary
+      ? `${title} · ${[
+          ...primaryWindows.map((window) => {
+            const remaining = clampPercent(window.remainingPercent);
+            const reset = formatLimitReset(window.resetsAt, now);
+            return `${windowHeading(window)}: ${remaining}% left${reset ? ` (${reset})` : ''}`;
+          }),
+          ...otherPoolAlertParts(primary),
+          creditLabel(primary),
+        ]
+          .filter(Boolean)
+          .join(' · ')}. Click for details.`
+      : `${title} · No usage reading yet`;
 
   return (
     <span className="usage-limits-anchor" data-widget="usage_limits">
@@ -335,7 +422,7 @@ export function StatusLimitsWidget({
         className="usage-limits-chip"
         data-tone={tone}
         data-mode={chipWallet ? 'wallet' : 'limits'}
-        aria-label={chipWallet ? `${chipWallet.name} balance` : `${primary!.name} usage limits`}
+        aria-label={chipWallet ? `${chipWallet.name} balance` : `${title} usage limits`}
         aria-haspopup="menu"
         aria-expanded={open}
         title={tooltip}
@@ -352,14 +439,17 @@ export function StatusLimitsWidget({
             if (nowOverride === undefined) refreshNow();
             setAnchor(event.currentTarget.getBoundingClientRect());
             if (!limitsOverride) void refreshProviderLimits();
-            if (!walletsOverride && walletEntries.length > 0) void refreshProviderWallets(true);
+            if (!walletsOverride && chipWallet) void refreshProviderWallets(true);
           }
         }}
       >
+        {(!besideBackend || plan) && (
+          <span className="usage-limits-key">{besideBackend ? plan : title}</span>
+        )}
+        {!chipWallet && !primary && <span>No usage reading yet</span>}
+        {!chipWallet && primary && !pillWindows.length && <span>{creditLabel(primary)}</span>}
         {chipWallet ? (
           <span className="usage-limits-pill-item usage-wallet-pill" data-tone={tone}>
-            <span className="provider-limits-inline-dot" aria-hidden="true" />
-            <span className="usage-limits-key">{chipWallet.name}</span>
             <span className="usage-limits-pct">{formatMicroUsd(chipWallet.availableMicroUsd)}</span>
           </span>
         ) : (
@@ -395,79 +485,76 @@ export function StatusLimitsWidget({
             y={anchor.top - 6}
             end
             className="usage-limits-menu"
-            label={chipWallet && !entries?.length ? 'Provider balance' : 'Usage limits'}
+            focusOnOpen={!defaultOpen}
+            label={chipWallet && !primary ? 'Provider balance' : 'Usage limits'}
           >
             <div className="usage-limits-popover-body">
-              {(entries ?? []).map((entry) => (
-                <section
-                  key={entry.account}
-                  className="usage-limits-section"
-                  aria-label={`${entry.name} usage limits`}
-                >
-                  <div className="usage-limits-section-head">
-                    <strong>{entry.name}</strong>
-                    <span className="usage-limits-section-sub">Usage limits</span>
+              <section
+                className="usage-limits-section"
+                aria-label={primary || !chipWallet ? `${name} usage limits` : `${name} balance`}
+              >
+                <div className="usage-limits-section-head">
+                  <strong>
+                    <ProviderIcon preset={markFor?.(account)} name={name} />
+                    {title}
+                    <RefreshButton
+                      menu
+                      label={refreshLabel}
+                      refresh={() =>
+                        Promise.allSettled([
+                          refreshProviderLimits(true),
+                          chipWallet && refreshProviderWallets(true),
+                        ])
+                      }
+                    />
+                  </strong>
+                  <span className="usage-limits-section-sub">
+                    {chipWallet?.walletLabel ?? 'Usage limits'}
+                  </span>
+                </div>
+                {primary && <LimitMetersBody limits={primary} now={now} />}
+                {primary?.credits && (
+                  <div className="usage-wallet-row">
+                    <span>Credits remaining</span>
+                    <strong title={primary.credits.unlimited ? undefined : primary.credits.balance}>
+                      {creditValue(primary)}
+                    </strong>
                   </div>
-                  <LimitMetersBody limits={entry} now={now} />
-                </section>
-              ))}
-              {walletEntries.map((wallet) => {
-                const wTone = walletTone(wallet);
-                return (
-                  <section
-                    key={`wallet:${wallet.account}`}
-                    className="usage-limits-section usage-wallet-section"
-                    aria-label={`${wallet.name} balance`}
-                    data-tone={wTone}
-                  >
-                    <div className="usage-limits-section-head">
-                      <strong>{wallet.name}</strong>
-                      <span className="usage-limits-section-sub">{wallet.walletLabel}</span>
-                    </div>
-                    <div className="usage-wallet-row">
-                      <strong className="usage-wallet-amount" data-tone={wTone}>
-                        {formatMicroUsd(wallet.availableMicroUsd)}
-                      </strong>
-                      <span className="usage-limits-section-sub">
-                        {wallet.availableMicroUsd <= 0
-                          ? 'Empty balance'
-                          : wallet.lowBalance
-                            ? 'Low balance'
-                            : 'Available credits'}
-                      </span>
-                    </div>
-                  </section>
-                );
-              })}
+                )}
+                {!primary && !chipWallet && (
+                  <div className="usage-missing">
+                    <span>No usage reading yet</span>
+                    <ChatgptUsageLink />
+                  </div>
+                )}
+                {chipWallet && (
+                  <div className="usage-wallet-row">
+                    <strong className="usage-wallet-amount" data-tone={tone}>
+                      {formatMicroUsd(chipWallet.availableMicroUsd)}
+                    </strong>
+                    <span className="usage-limits-section-sub">
+                      {chipWallet.availableMicroUsd <= 0
+                        ? 'Empty balance'
+                        : chipWallet.lowBalance
+                          ? 'Low balance'
+                          : 'Available credits'}
+                    </span>
+                  </div>
+                )}
+              </section>
             </div>
             <div className="host-chip-footer usage-limits-footer">
-              <button
-                type="button"
-                role="menuitem"
-                disabled={refreshing}
-                onClick={() =>
-                  runRefreshLimits(
-                    () => setRefreshing(true),
-                    () => setRefreshing(false),
-                    walletEntries.length > 0,
-                  )
-                }
-              >
-                {refreshing
-                  ? 'Refreshing…'
-                  : walletEntries.length > 0 && !entries?.length
-                    ? 'Refresh balance'
-                    : 'Refresh limits'}
-              </button>
+              {chatgpt && <SavedResets menu />}
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
                   close();
-                  openEndpoints();
+                  openEndpoints(account);
                 }}
               >
-                {chipWallet ? 'Add credits & providers…' : 'Manage providers…'}
+                {chipWallet ? 'Add credits & providers…' : 'Provider settings…'}
+                {primary && <LastChecked limits={primary} now={now} />}
               </button>
             </div>
           </ContextMenu>,

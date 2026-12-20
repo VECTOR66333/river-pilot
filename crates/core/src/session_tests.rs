@@ -102,6 +102,8 @@ async fn a_build_without_chatgpt_sign_in_has_no_chatgpt_methods() -> Result<()> 
     let (_root, core) = core()?;
     for method in [
         "chatgpt_status",
+        "chatgpt_resets",
+        "chatgpt_use_reset",
         "chatgpt_relay_begin",
         "chatgpt_sign_out",
         "chatgpt_retry",
@@ -3873,6 +3875,8 @@ async fn peer_and_non_user_actors_are_restricted_to_backend_allowlist() -> Resul
         #[cfg(river_pilot_chatgpt_sign_in)]
         for method in [
             "chatgpt_status",
+            "chatgpt_resets",
+            "chatgpt_use_reset",
             "chatgpt_relay_begin",
             "chatgpt_relay_finish",
             "chatgpt_relay_fail",
@@ -4699,6 +4703,10 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "web_search_set_key",
         "web_search_remove_key",
         "provider_sharing_set",
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_resets",
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_use_reset",
         "provider_billing",
         "provider_billing_checkout_subscription",
         "provider_billing_change_subscription",

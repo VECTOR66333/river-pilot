@@ -17,7 +17,6 @@ import ai.river.pilot.kit.PullRequestStage
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.stage
 import ai.river.pilot.kit.ThreadMark
-import ai.river.pilot.kit.mark
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -180,16 +179,15 @@ fun SearchScreen(
     onIndexReady: (DashboardSearch) -> Unit = {},
     onHeaderScrolled: (Boolean) -> Unit,
 ) {
-    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val computers = rememberThreadComputers(model)
+    val hosts = computers.hosts
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
-    val connection by model.store.connection.collectAsStateWithLifecycle()
-    val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
-    val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
+    val connection = computers.connection
     val docs by model.docs.hosts.collectAsStateWithLifecycle()
     val documentHosts = hosts.filter { it.snapshot?.capabilities?.documents == true }
     val ready = documentHosts.filter {
-        it.hasCurrentSnapshot && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open
+        it.hasCurrentSnapshot && it.id in computers.liveHosts
     }
     // Search can be the first tab to ask for documents. Never fetch bodies or wait on another host.
     for (host in ready) key(host.id) {
@@ -246,6 +244,8 @@ fun SearchScreen(
         },
         anyDashboardLoading = anyDashboardLoading, loadingDocuments = loadingDocuments,
         documentError = failedDocuments.isNotEmpty(),
+        silentSince = computers.silentSince,
+        liveHosts = computers.liveHosts,
         truncated = boards.values.any { it.moreHistory || it.truncated },
     ) {
         dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
@@ -278,6 +278,8 @@ internal fun SearchContent(
     loadingDocuments: Boolean = false,
     documentError: Boolean = false,
     truncated: Boolean = false,
+    silentSince: Map<String, String> = emptyMap(),
+    liveHosts: Set<String> = hosts.filter { it.hasCurrentSnapshot }.map { it.id }.toSet(),
     availability: LazyListScope.() -> Unit = {},
 ) {
     var query by rememberSaveable { mutableStateOf(initialQuery) }
@@ -318,15 +320,17 @@ internal fun SearchContent(
                     if (results.threads.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.tab_threads), stringResource(R.string.dashboard_count, results.threads.size)) }
                         itemsIndexed(results.threads, key = { _, row -> "thread/${row.id}" }) { i, row ->
+                            val mark = row.displayMark(silentSince[row.hostId], row.hostId in liveHosts)
                             SearchRow(
                                 row.thread.title.ifBlank { stringResource(R.string.search_untitled) },
                                 listOfNotNull(
                                     row.hostName.takeIf { hosts.size > 1 },
                                     row.warpName,
                                     row.searchFolder?.takeUnless { it == row.warpName },
-                                    row.activity ?: stringResource(R.string.search_backlog).takeIf { row.thread.placement == Placement.Backlog },
+                                    if (mark == ThreadMark.Cached) mark.localizedLabel()
+                                    else row.activity ?: stringResource(R.string.search_backlog).takeIf { row.thread.placement == Placement.Backlog },
                                 ).joinToString(" · "),
-                                first = i == 0, mark = row.mark, unread = row.thread.unread,
+                                first = i == 0, mark = mark, unread = row.thread.unread,
                                 modifier = Modifier.testTag("search-thread-${row.thread.id}"),
                             ) { actions.openThread(row.key) }
                         }
@@ -453,9 +457,20 @@ internal fun ThreadMark.localizedLabel(): String = stringResource(when (this) {
     ThreadMark.Waiting -> R.string.thread_mark_waiting
     ThreadMark.Failed -> R.string.thread_mark_failed
     ThreadMark.Disconnected -> R.string.thread_mark_disconnected
-    ThreadMark.Stopped -> R.string.thread_mark_stopped
     ThreadMark.Delegating -> R.string.thread_mark_delegating
+    ThreadMark.Stopped -> R.string.thread_mark_stopped
     ThreadMark.Running -> R.string.work_title
     ThreadMark.Unread -> R.string.thread_mark_unread
     ThreadMark.Quiet -> R.string.thread_mark_idle
+    ThreadMark.Cached -> R.string.connection_offline
+    ThreadMark.Sleeping -> R.string.thread_mark_sleeping
+    ThreadMark.Armed -> R.string.thread_mark_armed
+    ThreadMark.Cooldown -> R.string.thread_mark_cooldown
+    ThreadMark.Paused -> R.string.thread_mark_paused
+    ThreadMark.Silent -> R.string.thread_mark_silent
+    ThreadMark.OpenTask -> R.string.thread_mark_open_task
+    ThreadMark.Review -> R.string.thread_mark_review
+    ThreadMark.Ready -> R.string.thread_mark_ready
+    ThreadMark.Blocked -> R.string.thread_mark_blocked
+    ThreadMark.Draft -> R.string.thread_mark_draft
 })

@@ -32,6 +32,24 @@ struct ThreadStoreTests {
         return (store, socket, opener)
     }
 
+    @Test func ownerSilenceIsOnlyForTheCurrentRoute() throws {
+        let store = ThreadStore(relay: RelayClient(connector: ScriptedOpener(), timing: storeTiming))
+        defer { store.stop() }
+        let frame = Data(#"{"type":"hosts","hosts":[{"id":"h","name":"Computer","protocol":1,"version":"1","online":false,"silentSince":"2030-06-01T12:00:00Z"}]}"#.utf8)
+        guard case .hosts(let hosts) = try JSONDecoder().decode(RelayToClient.self, from: frame) else {
+            Issue.record("Expected a host list")
+            return
+        }
+        store.apply(.state(.open))
+        store.apply(.hosts(hosts))
+        #expect(store.silentAt["h"] == ISODate.parse("2030-06-01T12:00:15Z"))
+        store.apply(.hosts([]))
+        #expect(store.silentAt.isEmpty)
+        store.apply(.hosts(hosts))
+        store.apply(.state(.offline("Offline")))
+        #expect(store.silentAt.isEmpty)
+    }
+
     private func placementStore(
         _ threads: [RiverPilotThread], legacy: Bool = false, items: [Item] = [], sidebar: [SidebarThread]? = nil, retired: [String: String]? = nil
     ) async throws -> (ThreadStore, ScriptedSocket) {

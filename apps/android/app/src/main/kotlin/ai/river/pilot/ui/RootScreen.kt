@@ -14,12 +14,11 @@ import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.StopAllReport
 import ai.river.pilot.kit.ThreadGrouping
-import ai.river.pilot.kit.ThreadMark
+import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.WarpSection
 import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.isUnpairedHost
-import ai.river.pilot.kit.mark
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -284,20 +283,22 @@ private fun RootTabsShell(
     cachedSearchIndex: DashboardSearch?,
     onCachedSearchIndex: (DashboardSearch?) -> Unit,
 ) {
-    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val computers = rememberThreadComputers(model)
+    val hosts = computers.hosts
     val tab = model.selectedTab
     val preferred = model.unifiedOrderingHost(hosts)
     val observer = LocalChatRecompositionObserver.current
-    val fleet = remember(hosts, model.orderingHost, preferred) {
+    val fleet = remember(hosts, model.orderingHost, preferred, computers.liveHosts) {
         observer?.onRootFleetComputed()
-        ThreadTriage.fleet(hosts, includeBacklog = true, orderingHost = model.orderingHost, preferredOrderingHost = preferred)
+        ThreadTriage.fleet(hosts, includeBacklog = true, orderingHost = model.orderingHost, preferredOrderingHost = preferred, liveHosts = computers.liveHosts)
     }
-    val waitingCount = remember(fleet) { fleet.count { it.mark == ThreadMark.Waiting } }
+    val waitingCount = remember(fleet) { fleet.count { it.attention == Attention.Waiting } }
     val needs = model.store.needs.collectAsStateWithLifecycle()
     // A refresh that only changes request details need not invalidate the shell.
     val requests by remember(hosts, needs) { derivedStateOf { NeedsInbox.openCount(hosts, needs.value) } }
-    val chief = remember(fleet, preferred, model.orderingHost) {
-        ThreadTriage.chief(fleet, if (ThreadGrouping.isAllHosts(model.orderingHost)) preferred else model.orderingHost)
+    val chiefHost = if (ThreadGrouping.isAllHosts(model.orderingHost)) model.preferredComputer(hosts) else model.orderingHost
+    val chief = remember(fleet, chiefHost) {
+        ThreadTriage.chief(fleet, chiefHost)
     }
     observer?.let { SideEffect { it.onRootTabsShellComposed() } }
     val threads = tab == AppTab.Threads

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } fr
 import { createPortal } from 'react-dom';
 import { claimEscape } from './hooks';
 import { imeKey } from './keys';
+import { showInfoDialog } from './inputModality';
 
 /** Whether `target` is in an open menu, which takes the arrow keys itself. */
 export function inMenu(target: EventTarget | null): boolean {
@@ -96,7 +97,7 @@ export function Lightbox({
   useEffect(() => {
     const element = dialog.current!;
     const previous = document.activeElement;
-    element.showModal();
+    showInfoDialog(element);
     return () => {
       element.close();
       if (previous instanceof HTMLElement) previous.focus();

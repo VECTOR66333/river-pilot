@@ -506,7 +506,12 @@ class AppModel(
         return (hosts + pairings.filter { it.hostId !in byId }.map { HostState(it.hostId, it.hostName, online = false, lastSeen = 0L) }).sortedBy { it.id }
     }
 
+    /** A sleeping desktop still sets the order. Connectivity only chooses where to send work. */
     fun unifiedOrderingHost(hosts: List<HostState> = store.hosts.value): String? =
+        pairings.firstOrNull { p -> hosts.any { it.id == p.hostId && it.hasSidebarOrder } }?.hostId
+            ?: preferredComputer(hosts)
+
+    fun preferredComputer(hosts: List<HostState>): String? =
         pairings.firstOrNull { p -> hosts.any { it.id == p.hostId && it.online && it.snapshot != null } }?.hostId
             ?: pairings.firstOrNull { p -> hosts.any { it.id == p.hostId && it.snapshot != null } }?.hostId
             ?: hosts.firstOrNull { it.online && it.snapshot != null }?.id
@@ -521,7 +526,7 @@ class AppModel(
             sorted.firstOrNull { it.id == orderingHost }?.let { return it }
             if (isDirectlyPaired(orderingHost)) return null
         }
-        val preferred = unifiedOrderingHost(sorted)
+        val preferred = preferredComputer(sorted)
         if (preferred != null) {
             sorted.firstOrNull { it.id == preferred && it.online }?.let { return it }
         }

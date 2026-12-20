@@ -93,6 +93,10 @@ pub enum TeamRequest {
         version: u32,
         #[serde(default)]
         host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attestation: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relays: Vec<String>,
     },
     Pair {
         code: String,
@@ -269,13 +273,43 @@ pub async fn write_frame<T: Serialize>(send: &mut SendStream, value: &T) -> Resu
     Ok(())
 }
 
+type HostedSlots = (usize, HashMap<EndpointId, usize>);
+struct HostedSlotGuard(Arc<TeamLines>, EndpointId);
+
+impl Drop for HostedSlotGuard {
+    fn drop(&mut self) {
+        let mut g = self.0.hosted_slots.lock();
+        g.0 = g.0.saturating_sub(1);
+        if let Some(n) = g.1.get_mut(&self.1) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.1.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// Live welcomed `river-pilot/team/1` connections, tracked with weak handles.
 #[derive(Default)]
 pub struct TeamLines {
     by_peer: Mutex<PeerLines>,
+    hosted_slots: Mutex<HostedSlots>,
 }
 
 impl TeamLines {
+    fn try_reserve_hosted(self: &Arc<Self>, peer: EndpointId) -> Option<HostedSlotGuard> {
+        let mut g = self.hosted_slots.lock();
+        if g.0 >= river_pilot_net::admission::TEAM_CONNECTIONS
+            || g.1.get(&peer).copied().unwrap_or(0)
+                >= river_pilot_net::admission::TEAM_CONNECTIONS_PER_ID
+        {
+            return None;
+        }
+        g.0 += 1;
+        *g.1.entry(peer).or_insert(0) += 1;
+        Some(HostedSlotGuard(Arc::clone(self), peer))
+    }
+
     fn insert(&self, peer: EndpointId, w: &Arc<Welcomed>) -> usize {
         let id = w.connection().stable_id();
         let mut m = self.by_peer.lock();
@@ -362,15 +396,103 @@ pub fn team_iroh_wanted(c: &Core) -> bool {
     let peers =
         TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host).unwrap_or(false);
     let offer = shared_offers(&c.state.root).has_active(now);
+    let hosted_on = c.state.config.lock().team_sharing.hosted_directory_enabled;
+    let hosted = hosted_on && super::directories().iter().any(|d| d.is_available(c));
     c.state
         .config
         .lock()
         .team_sharing
-        .iroh_active(shares || peers || offer)
+        .iroh_active(shares || peers || offer || hosted)
 }
 
 fn peer_ok(c: &Core, id: &EndpointId) -> bool {
     sharing_enabled(c) && is_known_peer_in_memory(&c.state.root, &c.state.host, id)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnCheck {
+    Ok,
+    AttestationExpired,
+    Revoked,
+}
+
+fn check_conn(c: &Core, id: &EndpointId, attest_exp: Option<i64>) -> ConnCheck {
+    match attest_exp {
+        None => {
+            if peer_ok(c, id) {
+                ConnCheck::Ok
+            } else {
+                ConnCheck::Revoked
+            }
+        }
+        Some(exp) => {
+            let hosted_enabled = c.state.config.lock().team_sharing.hosted_directory_enabled;
+            if !sharing_enabled(c)
+                || !hosted_enabled
+                || !super::directories().iter().any(|d| d.is_available(c))
+            {
+                ConnCheck::Revoked
+            } else if chrono::Utc::now().timestamp() >= exp {
+                ConnCheck::AttestationExpired
+            } else {
+                ConnCheck::Ok
+            }
+        }
+    }
+}
+
+/// Restricts peer- or directory-supplied relay hints strictly to this daemon's own
+/// configured trusted relay URLs (zero arbitrary hostnames, zero DNS rebinding / SSRF).
+pub(crate) fn filter_trusted_hosted_relays(c: &Core, relays: Vec<String>) -> Vec<String> {
+    let configured = c
+        .state
+        .config
+        .lock()
+        .connections
+        .as_ref()
+        .map_or(river_pilot_net::settings::Relays::Public, |conn| {
+            conn.relays.clone()
+        });
+    let mut allowed: std::collections::HashSet<river_pilot_net::RelayUrl> = configured
+        .map()
+        .map(|m| m.urls::<std::collections::HashSet<_>>())
+        .unwrap_or_default();
+    for raw in super::current_team_relays() {
+        if let Ok(u) = raw.parse() {
+            allowed.insert(u);
+        }
+    }
+    relays
+        .into_iter()
+        .filter(|raw| {
+            raw.parse::<river_pilot_net::RelayUrl>()
+                .ok()
+                .is_some_and(|u| allowed.contains(&u))
+        })
+        .collect()
+}
+
+async fn verify_inbound_attestation(
+    c: &Core,
+    remote: EndpointId,
+    token: &str,
+    metrics: &TeamMetrics,
+) -> Option<super::VerifiedAttestation> {
+    if !sharing_enabled(c) || !c.state.config.lock().team_sharing.hosted_directory_enabled {
+        inc(&metrics.attestation_rejected);
+        return None;
+    }
+    for dir in super::directories() {
+        if !dir.is_available(c) {
+            continue;
+        }
+        if let Ok(Some(verified)) = dir.verify_attestation(c, remote, token).await {
+            inc(&metrics.attestation_verified);
+            return Some(verified);
+        }
+    }
+    inc(&metrics.attestation_rejected);
+    None
 }
 
 fn deny_resp(r: AuthDenyReason) -> TeamResponse {
@@ -439,9 +561,12 @@ impl TeamProtocol {
             }
             TeamRequest::Hello {
                 version: TEAM_WIRE_VERSION,
+                attestation,
+                relays,
                 ..
             } => {
-                self.on_hello(conn, &mut send, remote).await;
+                self.on_hello(conn, &mut send, remote, attestation, relays)
+                    .await;
             }
             TeamRequest::Hello { version, .. } => {
                 self.metrics
@@ -594,43 +719,70 @@ impl TeamProtocol {
         conn.refuse(Close::new(CloseCode::CANCELLED, "Pairing complete"));
     }
 
+    async fn refuse_hello(&self, send: &mut SendStream, conn: Unwelcomed, busy: bool, msg: &str) {
+        let (r, code, close) = if busy {
+            (ConnRefuseReason::Busy, "busy", CloseCode::RETRY)
+        } else {
+            (
+                ConnRefuseReason::Revoked,
+                "revoked",
+                CloseCode::TEAM_REVOKED,
+            )
+        };
+        self.metrics.record_connection_refused(r);
+        reject(send, conn, code, msg, close).await;
+    }
+
     async fn on_hello(
         self: Arc<Self>,
         conn: Unwelcomed,
         send: &mut SendStream,
         remote: EndpointId,
+        attestation: Option<String>,
+        relays: Vec<String>,
     ) {
-        if !peer_ok(&self.core, &remote) {
-            self.metrics
-                .record_connection_refused(ConnRefuseReason::Revoked);
-            return reject(
-                send,
-                conn,
-                "revoked",
-                "Peer not authorized",
-                CloseCode::TEAM_REVOKED,
+        let peer_str = remote.to_string();
+        let (caller, attest_exp, trusted_relays) = if let Some(tok) = attestation.as_deref() {
+            let Some(v) = verify_inbound_attestation(&self.core, remote, tok, &self.metrics).await
+            else {
+                return self
+                    .refuse_hello(send, conn, false, "Peer not authorized")
+                    .await;
+            };
+            let trusted = super::peers_config::validate_hints(relays, Vec::new())
+                .map(|(r, _)| filter_trusted_hosted_relays(&self.core, r))
+                .unwrap_or_default();
+            (v.caller, Some(v.exp), trusted)
+        } else if peer_ok(&self.core, &remote) {
+            (
+                ExternalCallerIdentity::peer(peer_str.clone()),
+                None,
+                Vec::new(),
             )
-            .await;
-        }
+        } else {
+            return self
+                .refuse_hello(send, conn, false, "Peer not authorized")
+                .await;
+        };
+        let _hosted_slot = if attest_exp.is_some() {
+            let Some(slot) = self.lines.try_reserve_hosted(remote) else {
+                return self
+                    .refuse_hello(send, conn, true, "Too many team connections")
+                    .await;
+            };
+            Some(slot)
+        } else {
+            None
+        };
         #[cfg(test)]
         hit_gate("before_welcome", &self.core.state.host).await;
         // Revocation re-check #1: strictly BEFORE `Unwelcomed::welcome`.
-        if !peer_ok(&self.core, &remote) {
+        if check_conn(&self.core, &remote, attest_exp) != ConnCheck::Ok {
             self.metrics
                 .record_revocation_recheck(RevokeRecheckPoint::BeforeWelcome);
-            self.metrics
-                .record_connection_refused(ConnRefuseReason::Revoked);
-            return reject(
-                send,
-                conn,
-                "revoked",
-                "Peer revoked",
-                CloseCode::TEAM_REVOKED,
-            )
-            .await;
+            return self.refuse_hello(send, conn, false, "Peer revoked").await;
         }
-        let peer_str = remote.to_string();
-        let Ok(w) = conn.welcome(peer_str.clone()).map(Arc::new) else {
+        let Ok(w) = conn.welcome(peer_str).map(Arc::new) else {
             return;
         };
         #[cfg(test)]
@@ -659,13 +811,21 @@ impl TeamProtocol {
         #[cfg(test)]
         hit_gate("after_insert", &self.core.state.host).await;
         // Revocation re-check #2: strictly AFTER `TeamLines::insert` (closes TOCTOU gap).
-        if !peer_ok(&self.core, &remote) {
+        if check_conn(&self.core, &remote, attest_exp) != ConnCheck::Ok {
             self.metrics
                 .record_revocation_recheck(RevokeRecheckPoint::AfterInsert);
             self.metrics
                 .record_connection_refused(ConnRefuseReason::Revoked);
             w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
             return;
+        }
+        if !trusted_relays.is_empty() {
+            super::iroh_transport::record_hosted_peer_relays(
+                &self.core.state.root,
+                remote,
+                trusted_relays,
+            )
+            .await;
         }
         inc(&self.metrics.connections_welcomed);
         let ver = TeamSharingDb::open_if_exists_read_only(&self.core.state.root)
@@ -682,7 +842,6 @@ impl TeamProtocol {
         if write_frame(send, &ack).await.is_err() {
             return;
         }
-        let caller = ExternalCallerIdentity::peer(peer_str);
         let mut inflight = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -690,7 +849,7 @@ impl TeamProtocol {
                 s = w.connection().accept_bi(), if inflight.len() < MAX_TEAM_BIDI_STREAMS as usize => {
                     let Ok((tx, rx)) = s else { break; };
                     let (p, w, caller) = (self.clone(), w.clone(), caller.clone());
-                    inflight.push(tokio::spawn(async move { p.on_rpc(w, remote, caller, tx, rx).await; }));
+                    inflight.push(tokio::spawn(async move { p.on_rpc(w, remote, caller, attest_exp, tx, rx).await; }));
                 }
             }
         }
@@ -702,14 +861,30 @@ impl TeamProtocol {
         w: Arc<Welcomed>,
         remote: EndpointId,
         caller: ExternalCallerIdentity,
+        attest_exp: Option<i64>,
         mut tx: SendStream,
         mut rx: RecvStream,
     ) {
-        if !peer_ok(&self.core, &remote) {
-            self.metrics
-                .record_revocation_recheck(RevokeRecheckPoint::OnRpc);
-            w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
-            return;
+        match check_conn(&self.core, &remote, attest_exp) {
+            ConnCheck::Ok => {}
+            ConnCheck::AttestationExpired => {
+                self.metrics
+                    .record_revocation_recheck(RevokeRecheckPoint::OnRpc);
+                let _ = write_frame(
+                    &mut tx,
+                    &err_resp("attestation_expired", "Attestation expired"),
+                )
+                .await;
+                let _ = timeout(Duration::from_millis(200), tx.stopped()).await;
+                w.close(&Close::new(CloseCode::TEAM_REVOKED, "Attestation expired"));
+                return;
+            }
+            ConnCheck::Revoked => {
+                self.metrics
+                    .record_revocation_recheck(RevokeRecheckPoint::OnRpc);
+                w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
+                return;
+            }
         }
         let req = match read_frame_counted::<_, TeamRequest>(
             &mut rx,
@@ -730,13 +905,21 @@ impl TeamProtocol {
             let _ = write_frame(&mut tx, &err_resp("busy", "Server busy")).await;
             return;
         };
+        #[cfg(test)]
+        hit_gate("before_rpc_dispatch", &self.core.state.host).await;
         let (core, metrics) = (self.core.clone(), self.metrics.clone());
         let resp = match tokio::task::spawn_blocking(move || {
-            if !peer_ok(&core, &remote) {
-                metrics.record_revocation_recheck(RevokeRecheckPoint::OnRpc);
-                return Ok(err_resp("revoked", "Peer revoked"));
+            match check_conn(&core, &remote, attest_exp) {
+                ConnCheck::Ok => dispatch_rpc(&core, &caller, req),
+                ConnCheck::AttestationExpired => {
+                    metrics.record_revocation_recheck(RevokeRecheckPoint::OnRpc);
+                    Ok(err_resp("attestation_expired", "Attestation expired"))
+                }
+                ConnCheck::Revoked => {
+                    metrics.record_revocation_recheck(RevokeRecheckPoint::OnRpc);
+                    Ok(err_resp("revoked", "Peer revoked"))
+                }
             }
-            dispatch_rpc(&core, &caller, req)
         })
         .await
         {
@@ -751,7 +934,13 @@ impl TeamProtocol {
             }
         };
         drop(permit);
+        let expired =
+            matches!(resp, TeamResponse::Error { ref code, .. } if code == "attestation_expired");
         let _ = write_frame(&mut tx, &resp).await;
+        if expired {
+            let _ = timeout(Duration::from_millis(200), tx.stopped()).await;
+            w.close(&Close::new(CloseCode::TEAM_REVOKED, "Attestation expired"));
+        }
     }
 }
 
@@ -872,7 +1061,11 @@ fn deliver_result_idempotent(
             inc(&metrics.deliver_result_idempotent_replay);
             (rt.caller_thread_id, None)
         } else {
+            let was_hosted = rt.state == "pending_hosted";
             if now > rt.deadline_ms {
+                if was_hosted {
+                    super::lower_hosted_fence_if_idle(c, &db, now);
+                }
                 inc(&metrics.deliver_result_rejected_auth);
                 return Ok(deny_resp(AuthDenyReason::PeerNotAdmitted));
             }
@@ -903,12 +1096,17 @@ fn deliver_result_idempotent(
             };
             // Commit durably under FULL before marking route delivered so a power cut cannot
             // drop an acknowledged reply while leaving the route marked delivered.
-            match c.state.store.lock().with_durable_commit(|store| {
+            // Bind result before `match` so the `store` MutexGuard drops before lowering the fence.
+            let inserted = c.state.store.lock().with_durable_commit(|store| {
                 store.insert_peer_event(&rt.caller_thread_id, &from, &ev)
-            }) {
+            });
+            match inserted {
                 Err(error) if error.is::<crate::store::Deleted>() => {
                     rt.state = "delivered".to_owned();
                     db.upsert_request_route(&rt)?;
+                    if was_hosted {
+                        super::lower_hosted_fence_if_idle(c, &db, now);
+                    }
                     inc(&metrics.deliver_result_delivered);
                     return Ok(TeamResponse::ResultDelivered);
                 }
@@ -916,6 +1114,9 @@ fn deliver_result_idempotent(
             }
             rt.state = "delivered".to_owned();
             db.upsert_request_route(&rt)?;
+            if was_hosted {
+                super::lower_hosted_fence_if_idle(c, &db, now);
+            }
             inc(&metrics.deliver_result_delivered);
             (rt.caller_thread_id, Some(ev))
         }

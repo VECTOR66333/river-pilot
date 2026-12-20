@@ -35,6 +35,7 @@ data class HostInfo(
     val online: Boolean? = null,
     val synced: Boolean? = null,
     val directPair: Boolean? = null,
+    val silentSince: String? = null,
 ) {
     /** Older daemons list only reachable hosts. A connected peer can still be syncing. */
     val isAway: Boolean get() = online == false

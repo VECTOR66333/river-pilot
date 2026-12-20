@@ -64,12 +64,14 @@ internal class PhoneStorage(root: File, relay: String) {
     private data class Sidebar(
         val id: String, val name: String, val lastSeen: Long,
         val snapshot: Snapshot? = null, val replica: Snapshot? = null,
+        val savedOrder: List<SidebarPosition>? = null,
     ) {
         fun offline(): HostState? {
             val data = replica ?: snapshot ?: return null
             return HostState(
                 id, name, online = false, lastSeen = lastSeen, snapshot = data,
                 warps = data.warps.orEmpty(), repoUrls = data.repoUrls.orEmpty(), hubCopy = replica != null,
+                savedOrder = savedOrder,
             )
         }
     }
@@ -198,8 +200,11 @@ internal class PhoneStorage(root: File, relay: String) {
     }
 
     private fun writeSidebar(file: File, snapshot: Snapshot, host: HostState): Boolean {
-        fun record(data: Snapshot) = if (host.hubCopy) Sidebar(host.id, host.name, host.lastSeen, replica = data)
-            else Sidebar(host.id, host.name, host.lastSeen, snapshot = data)
+        fun record(data: Snapshot) = Sidebar(
+            host.id, host.name, host.lastSeen,
+            snapshot = data.takeUnless { host.hubCopy }, replica = data.takeIf { host.hubCopy },
+            savedOrder = host.savedOrder,
+        )
         if (writeBoundedRecord(file, record(snapshot), SIDEBAR_BYTES)) return true
 
         // Fallback tiers only run for >8 MiB snapshots: check fit with a zero-disk counting sink
@@ -238,6 +243,8 @@ internal class PhoneStorage(root: File, relay: String) {
                             delegation = thread.delegation,
                             lastUsedAt = thread.lastUsedAt,
                             sidebarPending = thread.sidebarPending,
+                            indicator = thread.indicator,
+                            delegate = thread.delegate,
                         )
                     }
 
@@ -284,12 +291,15 @@ internal class PhoneStorage(root: File, relay: String) {
                 }
         if (fit(minimal.copy(sidebarThreads = cappedRows))) return true
 
+        // If even capped titles overflow, prefer caching rows to keeping the extra order keys.
+        fun partial(count: Int) = record(minimal.copy(sidebarThreads = cappedRows.take(count)))
+            .copy(savedOrder = host.savedOrder?.let { emptyList() })
         var low = 0
-        var high = cappedRows.size - 1
+        var high = cappedRows.size
         var bestMid = -1
         while (low <= high) {
             val mid = (low + high) ushr 1
-            val attempt = record(minimal.copy(sidebarThreads = cappedRows.take(mid)))
+            val attempt = partial(mid)
             if (fitsWithinLimit(attempt, SIDEBAR_BYTES)) {
                 bestMid = mid
                 low = mid + 1
@@ -300,7 +310,7 @@ internal class PhoneStorage(root: File, relay: String) {
         if (bestMid >= 0) {
             return writeBoundedRecord(
                 file,
-                record(minimal.copy(sidebarThreads = cappedRows.take(bestMid))),
+                partial(bestMid),
                 SIDEBAR_BYTES,
             )
         }

@@ -206,6 +206,7 @@ fn format_pr_row(pr: &Value, thread_host: &Value, thread_title: &Value) -> Value
         "threadId": pr["threadId"], "threadHost": thread_host, "threadTitle": clipped(thread_title, 240),
         "title": clipped(&pr["title"], 500), "state": pr["state"],
         "isDraft": pr["isDraft"], "checks": pr["checks"],
+        "checkUnavailable": pr["error"].as_str().is_some_and(|e| !e.is_empty()),
         "reviewDecision": pr["reviewDecision"], "mergeQueue": pr["mergeQueue"]["state"],
         "autoMerge": pr["autoMerge"].is_object(), "lastCheckedAt": pr["lastCheckedAt"],
     })

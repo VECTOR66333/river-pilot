@@ -9,6 +9,8 @@ import { DaemonCapabilities } from '../src/hooks';
 import { problemOf, problemText } from '../src/providerCheck';
 import { search } from '../src/AddProvider';
 import { loadPresets } from '../src/ProviderSettings';
+import { resetProviderLimitsForTest } from '../src/providerLimits';
+import { resetProviderBillingForTests } from '../src/providerBilling';
 import { Settings } from '../src/Settings';
 import {
   defaultConfig,
@@ -216,6 +218,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  resetProviderLimitsForTest();
+  resetProviderBillingForTests();
   container.remove();
   vi.resetAllMocks();
   vi.restoreAllMocks();
@@ -418,6 +422,166 @@ it('lists each provider as one row that says how it stands, and opens on its set
   expect(row('openai').querySelector('[role="alert"]')!.textContent).toBe(
     'OPENAI_API_KEY isn’t set in the environment River Pilot started from. Paste the key instead, or set the variable and restart River Pilot.',
   );
+});
+
+it('shows the current plan once and lets the user refresh it without opening a second disclosure', async () => {
+  native.statuses.hosted = { ...signedOut(), signedIn: true, ready: true };
+  const fallback = vi.mocked(backend).getMockImplementation()!;
+  let displayName = 'Starter';
+  vi.mocked(backend).mockImplementation(async (method, params) =>
+    method === 'provider_billing'
+      ? {
+          accounts: ['hosted'],
+          billing: [
+            {
+              account: 'hosted',
+              name: 'Hosted',
+              signIn: 1,
+              plan: { displayName, planId: 'free', priceKind: 'free' },
+            },
+          ],
+        }
+      : fallback(method, params),
+  );
+  await show({ providers: own([hosted()]), signIns: { hosted: signIn } });
+  await openRow('hosted');
+  const billing = row('hosted').querySelector<HTMLElement>(
+    'section[aria-label="Hosted plan and billing"]',
+  )!;
+  expect(billing.closest('details')).toBeNull();
+  expect(row('hosted').textContent?.match(/Starter/g)).toHaveLength(1);
+  displayName = 'Updated plan';
+  expect(buttons(billing)).toHaveLength(0);
+  const refresh = container.querySelectorAll<HTMLButtonElement>(
+    'button[aria-label="Refresh providers"]',
+  );
+  expect(refresh).toHaveLength(1);
+  vi.mocked(backend).mockClear();
+  await click(refresh[0]);
+  expect(vi.mocked(backend).mock.calls.map(([method]) => method)).toEqual(
+    expect.arrayContaining([
+      'models',
+      'provider_billing',
+      'provider_limits',
+      'refresh_provider_wallets',
+    ]),
+  );
+  expect(billing.textContent).toContain(displayName);
+  expect(billing.textContent).not.toContain('Starter');
+});
+
+it('keeps usage on its own row across refreshes, unsaved edits and account changes', async () => {
+  const chat = { ...hosted('chatgpt', 'chatgpt', 'ChatGPT'), preset: 'chatgpt' };
+  host.presets = [
+    ...PRESETS,
+    preset('chatgpt', 'sign-in', 10, { name: 'ChatGPT', signIn: 'chatgpt', providers: [chat] }),
+  ];
+  const ready = { ...signedOut(), signedIn: true, ready: true, email: 'fixture@example.invalid' };
+  const chatgpt = chatgptAccount({ ...ready, plan: 'Pro' });
+  native.statuses.hosted = { ...ready, email: 'team@example.invalid' };
+  const fallback = vi.mocked(backend).getMockImplementation()!;
+  vi.mocked(backend).mockImplementation(async (method, params) =>
+    method === 'provider_limits'
+      ? {
+          accounts: ['hosted', 'chatgpt'],
+          limits: [
+            {
+              account: 'hosted',
+              name: 'Hosted',
+              signIn: 1,
+              checkedAt: '2026-12-03T14:05:00Z',
+              windows: [{ id: 'daily', label: 'Daily', remainingPercent: 62 }],
+            },
+            {
+              account: 'chatgpt',
+              name: 'ChatGPT',
+              signIn: 1,
+              windows: [],
+              credits: { balance: '7.25', unlimited: false, hasCredits: true },
+            },
+          ],
+        }
+      : fallback(method, params),
+  );
+  const config = {
+    providers: own([
+      hosted(),
+      { ...hosted('second-api', 'hosted'), api: 'messages' },
+      chat,
+      keyed('router', 'Router'),
+    ]),
+    signIns: { hosted: signIn },
+  };
+  await show(config, { chatgpt });
+  expect(row('chatgpt').textContent).toContain('7.25 credits left');
+  expect(row('chatgpt').querySelector('[role="progressbar"]')).toBeNull();
+  expect(container.querySelectorAll('.provider-limits-inline')).toHaveLength(2);
+  await openRow('router');
+  await click(row('router').querySelector<HTMLElement>('summary')!);
+  const endpoint = labelled('router base URL');
+  expect(endpoint.value).toBe('https://router.example/v1');
+  await type(endpoint, 'https://staged.example/v1');
+  await click(
+    container.querySelector<HTMLButtonElement>('button[aria-label="Refresh providers"]')!,
+  );
+  expect(row('hosted').querySelector('.provider-limits-inline')?.textContent).toBe('Daily 62%');
+  expect(row('hosted').textContent).toContain('team@example.invalid');
+  expect(row('hosted').textContent).not.toContain('7.25');
+  expect(labelled('router base URL')).toBe(endpoint);
+  expect(endpoint.value).toBe('https://staged.example/v1');
+  expect(labelled('router name').value).toBe('Router');
+  expect(row('router').querySelector('[aria-label="Replace router key"]')).not.toBeNull();
+  expect(action).not.toHaveBeenCalled();
+  await show(config, { chatgpt: { ...chatgpt, stale: true } });
+  expect(row('chatgpt').querySelector('.provider-limits-inline')).toBeNull();
+  expect(row('chatgpt').querySelector('a')).toBeNull();
+  expect(container.textContent).not.toContain('7.25');
+  await openRow('hosted');
+  expect(labelled('hosted base URL')).toBeNull();
+  expect(row('hosted').textContent).toContain('Messages');
+  expect(row('hosted').querySelector('.provider-limits-inline')?.textContent).toBe('Daily 62%');
+  expect(row('hosted').querySelector('[role="progressbar"]')).toBeNull();
+  const footer = row('hosted').querySelector('.provider-details')!.lastElementChild!;
+  expect(footer.getAttribute('datetime')).toBe('2026-12-03T14:05:00Z');
+});
+
+it('keeps Sign out with the account identity and opens help without closing Settings', async () => {
+  const chat = { ...hosted('chatgpt', 'chatgpt', 'ChatGPT'), preset: 'chatgpt' };
+  host.presets = [
+    ...PRESETS,
+    preset('chatgpt', 'sign-in', 10, { name: 'ChatGPT', signIn: 'chatgpt', providers: [chat] }),
+  ];
+  const chatgpt = chatgptAccount({
+    ...signedOut(),
+    signedIn: true,
+    ready: true,
+    plan: 'pro',
+    email: 'test@example.invalid',
+  });
+  await show({ providers: own([chat]) }, { chatgpt });
+  await openRow('chatgpt');
+  const first = row('chatgpt').querySelector('.provider-details')!.firstElementChild!;
+  expect(first.contains(labelled('chatgpt name'))).toBe(true);
+  const actions = buttons(first);
+  expect(actions.map((b) => b.title || b.textContent)).toEqual(['Move up', 'Move down', 'Remove']);
+  expect(actions[0].disabled).toBe(true);
+  for (const b of actions.filter((b) => b.title)) {
+    expect(b.textContent).toBe('');
+    expect(b.getAttribute('aria-label')).toBeTruthy();
+  }
+  expect(row('chatgpt').querySelector('.reset-link')).toBeNull();
+  await click(button('How providers work'));
+  const guide = container.querySelector('dialog[open]')!;
+  expect(guide.querySelectorAll('code')).toHaveLength(3);
+  await press(guide.querySelector('button')!, 'Escape');
+  expect(container.querySelector('dialog')).toBeNull();
+  expect(close).not.toHaveBeenCalled();
+  const identity = row('chatgpt').querySelector<HTMLElement>(
+    'section[aria-label="ChatGPT account"]',
+  )!;
+  expect(identity.querySelector('[role="status"]')?.textContent).toContain('test@example.invalid');
+  await click(button('Sign out', identity));
+  expect(chatgpt.act).toHaveBeenCalledWith('sign_out');
 });
 
 it('saves a provider’s edits as the whole provider list, keeping the others', async () => {
@@ -1539,7 +1703,7 @@ it('offers Try again inside an expanded ChatGPT row when session refresh failed'
   await show({ providers: [chatgpt] }, { chatgpt: expired });
   expect(status('chatgpt')).toBe('Sign in again');
   await openRow('chatgpt');
-  expect(row('chatgpt').textContent).toContain('tester@example.com · plus · Session expired');
+  expect(row('chatgpt').textContent).toContain('tester@example.com · Plus · Session expired');
   expect(row('chatgpt').querySelector('[role="alert"]')?.textContent).toBe(
     'Your ChatGPT session expired. Try again or sign in again.',
   );

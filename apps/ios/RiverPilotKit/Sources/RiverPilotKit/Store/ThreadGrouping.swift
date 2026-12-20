@@ -20,20 +20,29 @@ public struct ThreadRow: Identifiable, Hashable, Sendable {
     public var hostId: String
     public var hostName: String
     public var hostOnline: Bool
+    /// The connection is open and the owner has supplied a current snapshot.
+    public var live: Bool
     public var thread: RiverPilotThread
+    /// For the Needs you list and folding only. A pending approval need not stop the turn.
     public var attention: Attention
+    public var alerts: Int
+    public var requestCount: Int
+    public var childWork: ChildWork?
     public var warpName: String?
     public var resolvedParentKey: ThreadKey??
 
     public init(
         hostId: String, hostName: String, hostOnline: Bool, thread: RiverPilotThread,
-        attention: Attention, warpName: String? = nil, resolvedParentKey: ThreadKey?? = nil
+        attention: Attention, live: Bool? = nil, alerts: Int = 0, requestCount: Int = 0, warpName: String? = nil, resolvedParentKey: ThreadKey?? = nil
     ) {
         self.hostId = hostId
         self.hostName = hostName
         self.hostOnline = hostOnline
+        self.live = live ?? hostOnline
         self.thread = thread
         self.attention = attention
+        self.alerts = alerts
+        self.requestCount = requestCount
         self.warpName = warpName
         self.resolvedParentKey = resolvedParentKey
     }
@@ -113,6 +122,13 @@ public struct RetiredArchive: Hashable, Sendable {
     }
 }
 
+extension Snapshot {
+    public var requestCounts: [String: Int] {
+        Dictionary(grouping: items.filter(\.isPendingRequest), by: \.threadId)
+            .mapValues { Set($0.map(\.id)).count }
+    }
+}
+
 public enum ThreadGrouping {
     public static let allHosts = "all"
 
@@ -128,15 +144,24 @@ public enum ThreadGrouping {
         return .idle
     }
 
+    /// Search can open a thread outside the selected computer's sidebar.
+    public static func familyRow(
+        for key: ThreadKey, hosts: [HostState], orderingHost: String?, preferredOrderingHost: String?, liveHosts: Set<String>? = nil
+    ) -> ThreadRow? {
+        func row(_ display: String?) -> ThreadRow? {
+            byWarp(hosts: hosts, orderingHost: display, preferredOrderingHost: preferredOrderingHost, liveHosts: liveHosts)
+                .lazy.flatMap(\.rows).first { $0.key == key }
+        }
+        return row(orderingHost) ?? (isAllHosts(orderingHost) ? nil : row(nil))
+    }
+
     /// Each desktop owns its sidebar order, including positions of replicated threads.
     public static func byWarp(
         hosts: [HostState], orderingHost: String? = nil, placement: Placement? = nil,
-        preferredOrderingHost: String? = nil, pairedHostNames: [String: String] = [:]
+        preferredOrderingHost: String? = nil, pairedHostNames: [String: String] = [:], liveHosts: Set<String>? = nil
     ) -> [WarpSection] {
         let owners = Dictionary(hosts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let waitingByOwner = owners.mapValues { owner in
-            Set(owner.snapshot?.items.filter(\.isPendingRequest).map(\.threadId) ?? [])
-        }
+        let waitingByOwner = owners.mapValues { $0.snapshot?.requestCounts ?? [:] }
         var directOwned: [ThreadKey: RiverPilotThread] = [:], retiredByOwner: [String: Set<String>] = [:]
         for h in hosts {
             guard let s = h.snapshot else { continue }
@@ -190,10 +215,13 @@ public enum ThreadGrouping {
                     ?? ThreadHostAvailability.cleanHostDisplayName(name)
                     ?? ThreadHostAvailability.ownerHostName(hostId: ownerId, threadId: thread.id, hosts: hosts, pairedName: pairedHostNames[ownerId]) ?? ""
                 displays[key] = host
+                let alerts = owner?.snapshot?.alerts[thread.id] ?? 0
+                let requests = waitingByOwner[ownerId]?[thread.id] ?? 0
                 rows.append(ThreadRow(
                     hostId: ownerId, hostName: hostName, hostOnline: owner?.online == true, thread: thread,
-                    attention: waitingByOwner[ownerId]?.contains(thread.id) == true ? .waiting
-                        : attention(thread, items: [], alerts: owner?.snapshot?.alerts[thread.id] ?? 0),
+                    attention: requests > 0 ? .waiting : attention(thread, items: [], alerts: alerts),
+                    live: liveHosts?.contains(ownerId) ?? (owner?.online == true && owner?.error == nil && owner?.hubCopy == false),
+                    alerts: alerts, requestCount: requests,
                     warpName: thread.warp.flatMap { warpsById[$0]?.name }))
             }
         }
@@ -281,7 +309,7 @@ public enum ThreadGrouping {
                 family.append(member)
                 pending.append(contentsOf: (children[member.key] ?? []).reversed())
             }
-            return family
+            return family.withChildWork()
         }
     }
 
@@ -317,10 +345,11 @@ public enum ThreadGrouping {
             guard let snapshot = host.snapshot else { continue }
             let name = ThreadHostAvailability.cleanHostDisplayName(host.name)
                 ?? ThreadHostAvailability.cleanHostDisplayName(pairedHostNames[host.id]) ?? ""
+            let requests = snapshot.requestCounts
             func row(_ thread: RiverPilotThread) -> ThreadRow {
                 ThreadRow(
                     hostId: host.id, hostName: name, hostOnline: host.online, thread: thread, attention: .idle,
-                    resolvedParentKey: .some(nil))
+                    alerts: snapshot.alerts[thread.id] ?? 0, requestCount: requests[thread.id] ?? 0, resolvedParentKey: .some(nil))
             }
             var full: Set<String> = []
             for thread in snapshot.threads where thread.placement == .retired {

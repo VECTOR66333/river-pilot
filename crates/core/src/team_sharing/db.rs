@@ -46,6 +46,8 @@ CREATE INDEX IF NOT EXISTS team_reply_outbox_retry ON team_reply_outbox(next_ret
 CREATE TABLE IF NOT EXISTS share_activity(share_id TEXT PRIMARY KEY,last_read_at_ms INTEGER,last_request_at_ms INTEGER,last_request_peer TEXT);
 CREATE TABLE IF NOT EXISTS directory_share_versions(target_kind TEXT NOT NULL CHECK(target_kind IN ('thread','warp')),target_id TEXT NOT NULL,remote_share_id TEXT NOT NULL DEFAULT '',remote_version INTEGER NOT NULL DEFAULT 0,policy_version INTEGER NOT NULL DEFAULT 0,applied_remote_version INTEGER NOT NULL DEFAULT 0,revoked_remote_version INTEGER NOT NULL DEFAULT 0,applied_revoked_version INTEGER NOT NULL DEFAULT 0,local_pending INTEGER NOT NULL DEFAULT 0,pending_kind TEXT NOT NULL DEFAULT '',pending_gen INTEGER NOT NULL DEFAULT 0,pending_expected_version INTEGER,pending_observed_version INTEGER NOT NULL DEFAULT 0,ever_published INTEGER NOT NULL DEFAULT 0,cleared_unconfirmed_revoke INTEGER NOT NULL DEFAULT 0,synced_local_version INTEGER NOT NULL DEFAULT 0,policy_digest TEXT NOT NULL DEFAULT '',pending_policy_digest TEXT NOT NULL DEFAULT '',PRIMARY KEY(target_kind,target_id));
 CREATE TRIGGER IF NOT EXISTS dir_share_versions_clear_on_reset AFTER DELETE ON team_meta WHEN OLD.key='host_id' BEGIN DELETE FROM directory_share_versions; END;
+CREATE TABLE IF NOT EXISTS hosted_peer_relays(peer_id TEXT PRIMARY KEY,relays_json TEXT NOT NULL,updated_at_ms INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS hosted_peer_relays_clear_on_reset AFTER DELETE ON team_meta WHEN OLD.key='host_id' BEGIN DELETE FROM hosted_peer_relays; END;
 ";
 
 const STALE_SHARE: &str = "Team share changed or was revoked while awaiting approval";
@@ -1733,6 +1735,12 @@ impl TeamSharingDb {
         Ok(())
     }
 
+    /// Commits a pending outbound request route via `TeamSharingDb::durable` (`synchronous=FULL`,
+    /// macOS `fullfsync=ON`, and WAL checkpoint) so power loss cannot lose an accepted reply route.
+    pub fn upsert_request_route_durable(&mut self, r: &RemoteRequestRoute) -> Result<()> {
+        self.durable(|db| db.upsert_request_route(r))
+    }
+
     pub fn get_request_route(&self, id: &str) -> Result<Option<RemoteRequestRoute>> {
         self.query_one(
             "SELECT json_object('requestId',request_id,'peerId',peer_id,'callerThreadId',caller_thread_id,'shareId',share_id,'deadlineMs',deadline_ms,'state',state) FROM remote_request_routes WHERE request_id=?1",
@@ -1745,6 +1753,58 @@ impl TeamSharingDb {
             "DELETE FROM remote_request_routes WHERE request_id=?1",
             [id],
         )? > 0)
+    }
+
+    pub fn upsert_hosted_peer_relays(&mut self, peer_id: &str, relays: &[String]) -> Result<()> {
+        let json = serde_json::to_string(relays)?;
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO hosted_peer_relays(peer_id,relays_json,updated_at_ms) VALUES(?1,?2,?3) ON CONFLICT(peer_id) DO UPDATE SET relays_json=excluded.relays_json,updated_at_ms=excluded.updated_at_ms",
+            params![peer_id, json, now],
+        )?;
+        self.conn.execute(
+            "DELETE FROM hosted_peer_relays WHERE peer_id NOT IN (SELECT peer_id FROM hosted_peer_relays ORDER BY updated_at_ms DESC LIMIT 256)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn hosted_peer_relays(&self, peer_id: &str) -> Result<Vec<String>> {
+        let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_peer_relays')";
+        if !self.conn.query_row(q, [], |r| r.get::<_, bool>(0))? {
+            return Ok(Vec::new());
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT relays_json FROM hosted_peer_relays WHERE peer_id=?1",
+                [peer_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn has_pending_hosted_request_routes(&self, now: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_request_routes WHERE state='pending_hosted' AND deadline_ms>?1)",
+            [now],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn prune_expired_pending_hosted_routes(&mut self, now: i64) -> Result<Option<i64>> {
+        self.conn.execute(
+            "DELETE FROM remote_request_routes WHERE state='pending_hosted' AND deadline_ms<=?1",
+            [now],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT MIN(deadline_ms) FROM remote_request_routes WHERE state='pending_hosted'",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )?)
     }
 
     pub fn enqueue_reply(&mut self, e: &TeamReplyOutboxEntry) -> Result<()> {
@@ -1801,7 +1861,7 @@ impl TeamSharingDb {
         self.durable(|db| {
             let tx = db.write_tx()?;
             let (next_ver, host_id) = (bump_version(&tx)?, read_meta(&tx, META_HOST_ID)?);
-            tx.execute_batch("DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM directory_share_versions; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;")?;
+            tx.execute_batch("DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM directory_share_versions; DELETE FROM hosted_peer_relays; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;")?;
             write_meta(&tx, META_SHARE_SET_VERSION, &next_ver.to_string())?;
             if let Some(host) = host_id {
                 write_meta(&tx, META_HOST_ID, &host)?;
@@ -1847,6 +1907,14 @@ impl TeamSharingDb {
                 out.push(format!("{n} {label}"));
             }
         }
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM remote_request_routes WHERE state='pending_hosted' AND deadline_ms>?1",
+            [now_ms()],
+            |r| r.get(0),
+        )?;
+        if n > 0 {
+            out.push(format!("{n} pending hosted team request route(s)"));
+        }
         Ok(out)
     }
 
@@ -1881,8 +1949,15 @@ impl TeamSharingDb {
                 }
             }
             tx.execute("DELETE FROM share_activity", [])?;
+            tx.execute("DELETE FROM hosted_peer_relays", [])?;
             tx.commit()?;
             Ok(cleared)
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_batch_for_test(&self, sql: &str) -> Result<()> {
+        self.conn.execute_batch(sql)?;
+        Ok(())
     }
 }

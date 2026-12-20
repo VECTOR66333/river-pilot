@@ -42,6 +42,7 @@ public struct DashboardPR: Codable, Hashable, Sendable, Identifiable {
     public var lastCheckedAt: String?
     /// Each check by name, where the host lists them.
     public var checkDetails: [PullRequestCheck]? = nil
+    public var checkUnavailable: Bool?
 
     public var statusLabel: String {
         if mergeQueue == "queued" { return "Queued to merge" }

@@ -16,9 +16,11 @@ public struct HostInfo: Codable, Hashable, Sendable, Identifiable {
     public var synced: Bool?
     /// Whether the listed computer can offer the phone a pairing of its own.
     public var directPair: Bool?
+    /// A quiet or reconnecting peer link, as observed by the listing computer.
+    public var silentSince: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, online, synced, directPair
+        case id, name, version, online, synced, directPair, silentSince
         case protocolVersion = "protocol"
     }
 

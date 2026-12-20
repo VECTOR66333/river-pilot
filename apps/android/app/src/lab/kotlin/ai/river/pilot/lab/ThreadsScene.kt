@@ -380,7 +380,10 @@ private fun ThreadPage(id: String, samples: ThreadSamples, clearance: Dp) {
         clearance,
         rows,
         "studio",
-        pullRequests = remember(samples.hosts) { threadPullRequests(samples.hosts.first()) },
+        pullRequests =
+            remember(samples.hosts) {
+                threadPullRequests(samples.hosts.first()).mapValues { listOf(it.value) }
+            },
         busy = emptySet(),
         collapsed = samples.collapsed,
         foldIdle = false,

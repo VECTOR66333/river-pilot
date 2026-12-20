@@ -122,6 +122,277 @@ pub(crate) async fn seed(session: &Session, expires_at: u64) -> String {
     token
 }
 
+async fn usage_request(listener: &TcpListener, account: &str) -> TcpStream {
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(stream.read_u8().await.unwrap());
+    }
+    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+    assert!(request.starts_with("get /usage http/1.1\r\n"));
+    assert!(request.contains("\r\nauthorization: bearer "));
+    assert!(request.contains(&format!("\r\nchatgpt-account-id: {account}\r\n")));
+    stream
+}
+
+async fn reply_usage(mut stream: TcpStream) {
+    let body = json!({
+        "rate_limit": {
+            "primary_window": null,
+            "secondary_window": {"used_percent": 8.5, "limit_window_seconds": 604800, "reset_at": now()+3600}
+        },
+        "credits": {"has_credits": true, "unlimited": false, "balance":"59073.5396690000"}
+    }).to_string();
+    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn login_seeds_usage_before_a_message_and_shares_the_read_with_the_desktop() {
+    let root = TempDir::new().unwrap();
+    let issuer = server(200, token_response("login"), None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = open_session(&root, &issuer.issuer);
+    Arc::get_mut(&mut session).unwrap().usage_fixture =
+        Some(format!("http://{}/usage", listener.local_addr().unwrap()));
+    let url = Url::parse(&session.begin().await.unwrap()).unwrap();
+    assert_eq!(callback(&url, &parameter(&url, "state")).await, 200);
+    let request = usage_request(&listener, "account-1").await;
+    assert!(session.status().ready);
+    assert!(session.usage().is_none());
+    tokio::join!(session.ensure_usage(false), reply_usage(request));
+    let reading = session.usage().unwrap();
+    assert_eq!(reading.windows.len(), 1);
+    assert_eq!(reading.windows[0].label, "7d");
+    assert_eq!(reading.windows[0].remaining_percent, 91);
+    assert_eq!(
+        reading.credits.unwrap().balance.as_deref(),
+        Some("59073.5396690000")
+    );
+    let mut reopened = open_session(&root, &issuer.issuer);
+    Arc::get_mut(&mut reopened).unwrap().usage_fixture = session.usage_fixture.clone();
+    assert!(reopened.usage().is_none());
+    tokio::join!(reopened.ensure_usage(false), async {
+        reply_usage(usage_request(&listener, "account-1").await).await;
+    });
+    assert_eq!(reopened.usage().unwrap().windows[0].remaining_percent, 91);
+    // Even if a credit balance survives a scheduled reset, the UI can request
+    // a replacement window. Two concurrent refreshes share one response.
+    reopened.inner.lock().usage.as_mut().unwrap().windows[0].resets_at =
+        Some("2000-01-01T00:00:00Z".into());
+    assert!(reopened.usage().unwrap().windows.is_empty());
+    // A remount after a missed timer must also replace a partial snapshot.
+    *reopened.usage_fetch.lock().await = None;
+    tokio::join!(reopened.ensure_usage(false), async {
+        reply_usage(usage_request(&listener, "account-1").await).await;
+    });
+    assert_eq!(reopened.usage().unwrap().windows.len(), 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            reopened.ensure_usage(true),
+            reopened.ensure_usage(true),
+            async {
+                reply_usage(usage_request(&listener, "account-1").await).await;
+            }
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(reopened.usage().unwrap().windows[0].remaining_percent, 91);
+}
+
+#[tokio::test]
+async fn late_baseline_never_overwrites_live_usage_or_crosses_sign_ins() {
+    let root = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = open_session(&root, "https://example.invalid");
+    Arc::get_mut(&mut session).unwrap().usage_fixture =
+        Some(format!("http://{}/usage", listener.local_addr().unwrap()));
+    session.replace_test_account("first", "fixture");
+    let (generation, account) = session.preview_session().unwrap();
+    let auth = Arc::clone(&session).pinned_auth(generation, account);
+    tokio::join!(session.ensure_usage(false), async {
+        let request = usage_request(&listener, "first").await;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "50".parse().unwrap());
+        auth.observe_response(
+            &"https://chatgpt.com/backend-api/codex/responses"
+                .parse()
+                .unwrap(),
+            &headers,
+        );
+        reply_usage(request).await;
+    });
+    assert_eq!(session.usage().unwrap().windows[0].remaining_percent, 50);
+    tokio::join!(session.ensure_usage(true), async {
+        let request = usage_request(&listener, "first").await;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "57".parse().unwrap());
+        auth.observe_response(
+            &"https://chatgpt.com/backend-api/codex/responses"
+                .parse()
+                .unwrap(),
+            &headers,
+        );
+        reply_usage(request).await;
+    });
+    assert_eq!(session.usage().unwrap().windows[0].remaining_percent, 43);
+    session.replace_test_account("second", "fixture");
+    tokio::join!(session.ensure_usage(false), async {
+        let request = usage_request(&listener, "second").await;
+        session.replace_test_account("third", "fixture");
+        reply_usage(request).await;
+    });
+    assert!(session.usage().is_none());
+    tokio::join!(session.ensure_usage(false), async {
+        let mut request = usage_request(&listener, "third").await;
+        request
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_millis(100), session.ensure_usage(false))
+        .await
+        .unwrap();
+    assert!(session.usage().is_none());
+    assert!(session.status().ready);
+}
+
+async fn reset_exchange(listener: &TcpListener, method: &str, response: Value) -> Value {
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut raw = Vec::new();
+    while !raw.ends_with(b"\r\n\r\n") {
+        raw.push(stream.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(raw).unwrap().to_ascii_lowercase();
+    let suffix = if method == "post" { "/consume" } else { "" };
+    assert!(head.starts_with(&format!(
+        "{method} /rate-limit-reset-credits{suffix} http/1.1\r\n"
+    )));
+    assert!(head.contains("\r\nchatgpt-account-id: fixture\r\n"));
+    assert!(head.contains("\r\nauthorization: bearer fixture\r\n"));
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map(|n| n.parse().unwrap())
+        .unwrap_or(0);
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload).await.unwrap();
+    let body = response.to_string();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(reply.as_bytes()).await.unwrap();
+    if length == 0 {
+        Value::Null
+    } else {
+        serde_json::from_slice(&payload).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn chatgpt_resets_are_filtered_confirmed_once_and_bound_to_the_login() {
+    let root = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = open_session(&root, "https://example.invalid");
+    Arc::get_mut(&mut session).unwrap().usage_fixture =
+        Some(format!("http://{}/usage", listener.local_addr().unwrap()));
+    assert!(session.saved_resets().await.is_err());
+    session.replace_test_account("fixture", "fixture");
+    let available = json!({"id":"reset-1","reset_type":"codex_rate_limits","status":"available","expires_at":"2099-01-01T00:00:00Z"});
+    let inventory = json!({"credits":[
+        {"id":"other","reset_type":"other","status":"available"},
+        {"id":"spent","reset_type":"codex_rate_limits","status":"used"},
+        {"id":"old","reset_type":"codex_rate_limits","status":"available","expires_at":"2020-01-01T00:00:00Z"},
+        {"id":"later","reset_type":"codex_rate_limits","status":"available","expires_at":null},
+        available,available
+    ]});
+    let (list, _) = tokio::join!(
+        session.saved_resets(),
+        reset_exchange(&listener, "get", inventory.clone())
+    );
+    let list = list.unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(!serde_json::to_string(&list).unwrap().contains("reset-1"));
+    assert!(session.use_reset("reset-1").await.is_err());
+    let (generation, account) = session.preview_session().unwrap();
+    let auth = Arc::clone(&session).pinned_auth(generation, account);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-codex-primary-used-percent", "100".parse().unwrap());
+    auth.observe_response(
+        &"https://chatgpt.com/backend-api/codex/responses"
+            .parse()
+            .unwrap(),
+        &headers,
+    );
+    assert!(session.usage().is_some());
+    let choice = &list[0].choice;
+    let (first, duplicate, body) = tokio::join!(biased;
+        session.use_reset(choice), session.use_reset(choice),
+        reset_exchange(&listener,"post",json!({"code":"reset","windows_reset":2})));
+    assert!(duplicate.is_err());
+    assert_eq!(
+        serde_json::to_value(first.unwrap()).unwrap(),
+        json!({"code":"reset","windows_reset":2})
+    );
+    assert_eq!(
+        body,
+        json!({"credit_id":"reset-1","redeem_request_id":choice})
+    );
+    assert!(session.usage().is_none());
+    let url = "https://chatgpt.com/backend-api/codex/responses"
+        .parse()
+        .unwrap();
+    auth.observe_response(&url, &headers);
+    assert!(
+        session.usage().is_none(),
+        "a pre-reset request was still in flight"
+    );
+    let (generation, account) = session.preview_session().unwrap();
+    let next = Arc::clone(&session).pinned_auth(generation, account);
+    headers.insert("x-codex-primary-used-percent", "1".parse().unwrap());
+    next.observe_response(&url, &headers);
+    assert_eq!(session.usage().unwrap().windows[0].remaining_percent, 99);
+    assert!(session.use_reset(choice).await.is_err());
+    let (list, _) = tokio::join!(
+        session.saved_resets(),
+        reset_exchange(&listener, "get", inventory)
+    );
+    session.replace_test_account("fixture", "fixture");
+    assert!(session.use_reset(&list.unwrap()[0].choice).await.is_err());
+}
+
+#[test]
+fn usage_drops_elapsed_windows_and_stale_credit_balances_without_guessing_a_refill() {
+    let root = TempDir::new().unwrap();
+    let session = open_session(&root, "https://example.invalid");
+    session.replace_test_account("fixture", "fixture");
+    let (generation, account) = session.preview_session().unwrap();
+    let pinned = Arc::clone(&session).pinned_auth(generation, account);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-codex-primary-used-percent", "50".parse().unwrap());
+    headers.insert("x-codex-credits-unlimited", "false".parse().unwrap());
+    headers.insert("x-codex-credits-has-credits", "1".parse().unwrap());
+    let url = "https://chatgpt.com/backend-api/codex/responses"
+        .parse()
+        .unwrap();
+    pinned.observe_response(&url, &headers);
+    assert_eq!(session.usage().unwrap().windows.len(), 1);
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    session.inner.lock().usage.as_mut().unwrap().windows[0].resets_at = Some(past.clone());
+    let usage = session.usage().unwrap();
+    assert!(usage.windows.is_empty());
+    assert!(usage.credits.unwrap().has_credits);
+    session.inner.lock().usage.as_mut().unwrap().checked_at = Some(past);
+    assert!(session.usage().is_none());
+}
+
 fn parameter(url: &Url, name: &str) -> String {
     url.query_pairs()
         .find(|(key, _)| key == name)

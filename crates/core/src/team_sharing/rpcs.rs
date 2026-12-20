@@ -189,9 +189,24 @@ async fn mutate<T>(c: &Core, f: impl FnOnce(&mut Store, bool) -> MutOut<T>) -> R
     Ok((val, ver))
 }
 pub(crate) fn sync_share_fence(c: &Core) -> Result<()> {
-    let (_g, mut st) = (lock_share_mutations(), c.state.store.lock());
-    let on = ro(c, |d| d.has_any_shares())?.unwrap_or(false);
-    set_fence_durable(&mut st, on)
+    let res = (|| -> Result<bool> {
+        let (_g, mut st) = (lock_share_mutations(), c.state.store.lock());
+        let now = chrono::Utc::now().timestamp_millis();
+        let (on, hosted_out) = ro(c, |d| {
+            Ok((
+                d.has_any_shares()?,
+                d.has_pending_hosted_request_routes(now)?,
+            ))
+        })?
+        .unwrap_or((false, false));
+        set_fence_durable(&mut st, on)?;
+        set_hosted_outbound_fence_durable(&mut st, hosted_out)?;
+        Ok(hosted_out)
+    })();
+    if !matches!(res, Ok(false)) {
+        super::iroh_transport::schedule_hosted_fence_reconcile(c);
+    }
+    res.map(|_| ())
 }
 pub(crate) async fn upsert_live(c: &Core, w: OptS<'_>, mut up: Up, exp: Exp<'_>) -> ShareRes {
     let exact = exp.is_some();
@@ -577,24 +592,31 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
                 .parse()
                 .context("Invalid peerId")?;
             let pid = ep.to_string();
-            let (removed, rev, ver) = {
+            let (removed, rev, ver, wake_reaper) = {
                 let (_g, mut st) = (lock_share_mutations(), c.state.store.lock());
                 let mut cfg = TeamPeersConfig::load_for_host(&c.state.root, &c.state.host)?;
                 let removed = cfg.remove(&pid);
                 if removed {
                     cfg.save(&c.state.root, &c.state.host)?;
                 }
-                let ver = if let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)?
-                    && db.remove_peer_acl_and_routes(&pid)?
-                {
-                    Some(db.share_set_version()?)
-                } else {
-                    None
-                };
+                let (mut ver, mut wake_reaper) = (None, false);
+                if let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? {
+                    if db.remove_peer_acl_and_routes(&pid)? {
+                        ver = Some(db.share_set_version()?);
+                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    if !db.has_pending_hosted_request_routes(now)? {
+                        set_hosted_outbound_fence_durable(&mut st, false)?;
+                        wake_reaper = true;
+                    }
+                }
                 let rev = cancel_peer_reqs(&mut st, &pid)?;
                 let _ = st.cancel_external_team_requests_for_peer(&pid)?;
-                (removed, rev, ver)
+                (removed, rev, ver, wake_reaper)
             };
+            if wake_reaper {
+                super::iroh_transport::wake_hosted_fence_reaper(&c.state.root);
+            }
             if !rev.is_empty() {
                 finish_revoked_external_turns(c, &rev).await;
             }

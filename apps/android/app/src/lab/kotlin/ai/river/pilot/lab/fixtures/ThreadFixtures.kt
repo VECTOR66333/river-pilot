@@ -9,6 +9,7 @@ import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadIndicator
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.TranscriptState
@@ -55,7 +56,15 @@ internal fun threadHost(
         )
     val threads =
         listOf(
-                row("chief", "Chief of Staff", 9, "staff"),
+                row("chief", "Chief of Staff", 9, "staff")
+                    .copy(
+                        indicator =
+                            ThreadIndicator(
+                                persistent = true,
+                                tick = true,
+                                sleepUntil = threadTime.plusSeconds(3600).toString(),
+                            )
+                    ),
                 row(
                     "restart",
                     "Restart from the last good checkpoint",
@@ -73,8 +82,10 @@ internal fun threadHost(
                 ),
                 row("warmup", "Compare warmup schedules", 1, "training", ThreadStatus.Running),
                 row("report", "Publish the eval report", 7, "evals", ThreadStatus.Waiting),
-                row("loader", "Speed up the data loader", 38, "evals"),
-                row("notes", "Weekly run notes", 75),
+                row("loader", "Speed up the data loader", 38, "evals", ThreadStatus.Failed)
+                    .copy(unread = true),
+                row("notes", "Weekly run notes", 75)
+                    .copy(indicator = ThreadIndicator(privateThread = true)),
                 row("sweep", "Sweep the learning rate", 1440),
                 row("tokenizer", "Retrain the tokenizer", 1440 * 30),
                 row("baseline", "Reproduce the baseline", 1440 * 65),

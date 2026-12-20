@@ -3,6 +3,7 @@ import { ErrorDetails } from './ErrorDetails';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openWebUrl, safeWebUrl } from './openLink';
+import { reportUnscoped } from './report';
 import type { SignInConfig } from './types';
 
 export interface ChatgptStatus {
@@ -154,14 +155,19 @@ function useAccount(
   enabled = true,
 ) {
   const [status, setStatus] = useState<ChatgptStatus | null>(null);
+  const [stale, setStale] = useState(false);
   const [phase, setPhase] = useState<Operation | null>(null);
   const [error, setError] = useState('');
   const busy = useRef(false);
   const requests = useRef({ generation: 0 });
   const refresh = useCallback(async () => {
     const current = ++requests.current.generation;
+    // Keep the controls mounted, but don't pair the previous plan with a
+    // new reading while the host confirms which account is signed in.
+    if (read === chatgptStatus) setStale(true);
     const status = await read();
     if (current === requests.current.generation) {
+      setStale(false);
       setStatus(status);
       setError('');
     }
@@ -214,13 +220,53 @@ function useAccount(
   /** Runs `operation`; true once it and the refresh after it succeeded. */
   const act = async (operation: Operation): Promise<boolean> =>
     (await perform(operation)) !== undefined;
-  return { status, phase, error, act, perform };
+  return { status, phase, error, act, perform, stale };
 }
 
 type Account = ReturnType<typeof useAccount>;
 
 /** An account's status and operations; `perform` runs those with an answer. */
-export type ChatgptAccount = Omit<Account, 'perform'> & { perform?: Account['perform'] };
+export type ChatgptAccount = Omit<Account, 'perform' | 'stale'> & {
+  perform?: Account['perform'];
+  stale?: boolean;
+};
+
+export function readyChatgpt(account: ChatgptAccount) {
+  const { status, phase } = account;
+  return phase === null &&
+    !account.stale &&
+    !account.error &&
+    status?.signedIn &&
+    status.ready &&
+    !status.pending &&
+    !status.requiresReauth &&
+    !status.unavailable
+    ? status
+    : undefined;
+}
+
+export function planName(plan?: string | null) {
+  const name = plan?.trim();
+  return name ? name[0].toLocaleUpperCase() + name.slice(1) : '';
+}
+
+// OpenAI's plan dashboard opens in the user's browser, not with Pilot's session.
+const USAGE_URL = 'https://chatgpt.com/settings/usage';
+
+export function ChatgptUsageLink() {
+  return (
+    <a
+      href={USAGE_URL}
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        event.preventDefault();
+        void openWebUrl(USAGE_URL).catch(reportUnscoped);
+      }}
+    >
+      Manage usage in ChatGPT
+    </a>
+  );
+}
 
 export function ChatgptControls({
   account,
@@ -328,9 +374,9 @@ export function AccountControls({
                               status.signedInBy
                                 ? `Signed in by ${status.signedInBy}`
                                 : status.email || 'Signed in',
-                              status.plan,
+                              (heading || !status.ready) && planName(status.plan),
                               status.ready
-                                ? 'Account ready'
+                                ? heading && 'Account ready'
                                 : status.requiresReauth
                                   ? 'Session expired'
                                   : 'Account not ready',

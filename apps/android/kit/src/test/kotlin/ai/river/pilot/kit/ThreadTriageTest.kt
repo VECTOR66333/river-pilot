@@ -26,6 +26,19 @@ class ThreadTriageTest {
     }
 
     @Test
+    fun pendingApprovalDoesNotReplaceAnActiveOrFailedTurn() {
+        val running = thread("running", status = ThreadStatus.Running)
+        val failed = thread("failed", status = ThreadStatus.Failed)
+        val approval = fixture.items.first { it.isPendingRequest && it.kind == ItemKind.Approval }
+        val rows = listOf(running, failed)
+        val snapshot = fixture.copy(threads = rows, sidebarThreads = null, alerts = emptyMap(), items = rows.map { approval.copy(threadId = it.id) })
+        val sidebar = ThreadTriage.sections(listOf(host("local", snapshot)), "local", Placement.Active).flatMap { it.rows }.associateBy { it.thread.id }
+        assertEquals(ThreadMark.Running, sidebar.getValue(running.id).mark)
+        assertEquals(ThreadMark.Failed, sidebar.getValue(failed.id).mark)
+        assertEquals(Attention.Waiting, sidebar.getValue(running.id).attention)
+    }
+
+    @Test
     fun pinnedChiefShowsActivityFromThePreferredOwnerEvenOutsideItsActiveSidebar() {
         val searching = fixture.threads.first { it.status == ThreadStatus.Running }.copy(delegate = true, placement = Placement.Backlog)
         val approval = fixture.items.first { it.kind == ItemKind.Approval && it.isPendingRequest }

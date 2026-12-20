@@ -11,6 +11,7 @@ import {
 import { createPortal } from 'react-dom';
 import { ContextMenu } from './ContextMenu';
 import { claimEscape, useDismiss } from './hooks';
+import { focusPopup } from './inputModality';
 
 /** One item of an `ActionMenu`; `separator` draws a rule above it. */
 export interface MenuAction {
@@ -156,11 +157,12 @@ export function ActionMenu({
     const previous = document.activeElement;
     if (preserveSelection) {
       preservedSelection.current = snapshotSelection();
-    } else {
-      (
-        menu.current?.querySelector<HTMLElement>('[role="menuitem"][aria-current="true"]') ??
-        menu.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')
-      )?.focus();
+    } else if (menu.current) {
+      focusPopup(
+        menu.current,
+        menu.current.querySelector<HTMLElement>('[role="menuitem"][aria-current="true"]') ??
+          menu.current.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])'),
+      );
     }
     return () => {
       // Restore focus when closing the menu leaves focus nowhere (for example when the
@@ -311,7 +313,7 @@ export function ActionMenu({
       event.key === 'ArrowDown'
         ? (current + 1) % items.length
         : event.key === 'ArrowUp'
-          ? (current - 1 + items.length) % items.length
+          ? (Math.max(current, 0) - 1 + items.length) % items.length
           : event.key === 'Home'
             ? 0
             : event.key === 'End'
@@ -350,7 +352,7 @@ export function ActionMenu({
         end={at.end}
         label={label}
         className={className}
-        tabIndex={preserveSelection ? -1 : undefined}
+        tabIndex={-1}
         activeDescendant={preserveSelection && active >= 0 ? `${menuId}-${active}` : undefined}
       >
         {actions.map((action, index) => (

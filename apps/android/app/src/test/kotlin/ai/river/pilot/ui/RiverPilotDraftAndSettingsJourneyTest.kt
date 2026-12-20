@@ -445,7 +445,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
             }
         }
 
-        header.assertIsDisplayed().assertTextContains("Working · River Pilot")
+        header.assertIsDisplayed().assertTextContains("Waiting on 1 tool · River Pilot")
         val requiredHeight =
             with(Density(compose.density.density, 2f)) { 22.sp.toPx() + 16.sp.toPx() }
         assertTrue(
@@ -454,7 +454,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         )
         recovery.assertDoesNotExist()
         status(ThreadStatus.Failed)
-        header.assertTextContains("Stopped · River Pilot")
+        header.assertTextContains("Failed · River Pilot")
         recovery
             .assertIsDisplayed()
             .assertTextContains("This thread stopped before it finished")

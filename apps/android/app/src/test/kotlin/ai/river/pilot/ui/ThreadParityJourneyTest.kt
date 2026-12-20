@@ -163,7 +163,7 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    fun rowsCountOnlyOpenRequestsAndAlertsAndAnnounceTheOwnersPullRequest() {
+    fun rowsCountOpenControlsSeparatelyFromAlertsAndAnnounceTheOwnersPullRequest() {
         connect()
         settled { model.dashboard.snapshots.value.containsKey(host.id) }
         fun state(id: String) =
@@ -174,17 +174,17 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         assertTrue(state(host.waitingThread).contains("Pull request 12, Ready to merge"))
         assertTrue(state(host.waitingThread).contains("1 waiting"))
         assertFalse(state(host.approvalThread).contains("Pull request"))
-        assertTrue(state(host.approvalThread).contains("2 waiting"))
+        assertTrue(state(host.approvalThread).contains("1 waiting"))
         compose
             .onNode(
-                hasAnyAncestor(hasTestTag("thread-${host.approvalThread}")) and hasText("2"),
+                hasAnyAncestor(hasTestTag("thread-${host.approvalThread}")) and hasText("1"),
                 useUnmergedTree = true,
             )
             .assertIsDisplayed()
         host.resolveRequest("ap1")
         host.resolveRequest("q1")
         settled { model.store.host(host.id)?.snapshot?.items?.none { it.isPendingRequest } == true }
-        assertTrue(state(host.approvalThread).contains("1 waiting"))
+        assertFalse(state(host.approvalThread).contains("waiting"))
         assertFalse(state(host.waitingThread).contains("waiting"))
         assertTrue(state(host.waitingThread).contains("Pull request 12"))
 
@@ -198,7 +198,8 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("sidebar-options").performClick()
         compose.onNodeWithText("Retired").performScrollTo().performClick()
         waitFor("thread-$id")
-        assertTrue(state(id).contains("1 waiting"))
+        assertTrue(state(id).contains("Retired"))
+        assertFalse(state(id).contains("waiting"))
     }
 
     @Test
@@ -212,11 +213,22 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
                 threadHost = host.secondHost,
                 lastCheckedAt = "2026-10-01T10:00:00Z",
             )
+        val first = pr.copy(url = "https://github.com/a/project/pull/2", lastCheckedAt = null)
         val rows =
-            listOf(HostedPR(host.id, newer), HostedPR(host.secondHost, pr), HostedPR(host.id, pr))
-        val latest = latestThreadPRs(rows)
-        assertEquals(newer, latest[ThreadKey(host.secondHost, pr.threadId)])
-        assertEquals(pr, latest[ThreadKey(host.id, pr.threadId)])
+            listOf(
+                HostedPR(host.id, newer),
+                HostedPR(host.secondHost, pr),
+                HostedPR(host.id, pr),
+                HostedPR(host.id, first),
+            )
+        val grouped = openThreadPRs(rows)
+        assertEquals(listOf(newer), grouped[ThreadKey(host.secondHost, pr.threadId)])
+        assertEquals(listOf(first, pr), grouped[ThreadKey(host.id, pr.threadId)])
+        val key = ThreadKey(host.secondHost, pr.threadId)
+        assertTrue(openThreadPRs(rows, setOf(host.id)).getValue(key).single().checkUnavailable)
+        assertFalse(
+            openThreadPRs(rows, setOf(host.secondHost)).getValue(key).single().checkUnavailable
+        )
     }
 
     @Test

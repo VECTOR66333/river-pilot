@@ -38,7 +38,7 @@ struct ThreadChatFeatureTests {
         #expect(listed.read(PlanDetail(id: "p", state: "completed")) == nil)
     }
 
-    @Test func thePullRequestsDotShowsTheWorstOfItsChecks() throws {
+    @Test func thePullRequestDotFollowsChecksNotReviewDecisions() throws {
         func pr(checks: String?, review: String? = nil) throws -> DashboardPR {
             let value: JSONValue = [
                 "id": "1", "url": "https://example.test/pr/1", "number": 1, "threadId": "t", "threadTitle": "T", "title": "PR",
@@ -47,9 +47,80 @@ struct ThreadChatFeatureTests {
             ]
             return try value.decode()
         }
-        #expect(ThreadChips.checkColor(try pr(checks: "failed", review: "APPROVED")) == Theme.Palette.error)
-        #expect(ThreadChips.checkColor(try pr(checks: "pending")) == Theme.Palette.warning)
-        #expect(ThreadChips.checkColor(try pr(checks: "passed")) == Theme.Palette.success)
-        #expect(ThreadChips.checkColor(try pr(checks: nil)) == Theme.Palette.subtle)
+        var failed = try pr(checks: "failed", review: "APPROVED")
+        let failing = try pr(checks: "failing")
+        #expect(ThreadPRBadge.Checks(failing) == .failed)
+        let pending = try pr(checks: "pending")
+        let passed = try pr(checks: "passed", review: "CHANGES_REQUESTED")
+        let unknown = try pr(checks: nil)
+        #expect(ThreadPRBadge(prs: [passed, failed], live: true).checks.color == Theme.Palette.error)
+        #expect(ThreadPRBadge(prs: [pending], live: true).checks.color == Theme.Palette.warning)
+        #expect(ThreadPRBadge(prs: [pending, passed], live: true).checks.color == Theme.Palette.success)
+        #expect(ThreadPRBadge(prs: [unknown], live: true).checks.color == Theme.Palette.subtle)
+        failed.isDraft = true
+        failed.lastCheckedAt = "2030-06-01T12:00:00Z"
+        let draft = ThreadPRBadge(prs: [failed], live: true)
+        #expect(draft.checks == .unknown)
+        #expect(draft.label(stale: true) != draft.label(stale: false))
+        #expect(draft.freshUntil == ISODate.parse("2030-06-01T12:02:00Z"))
+        #expect(ThreadPRBadge(prs: [failed], live: false).freshUntil == .distantPast)
+        failed.checkUnavailable = true
+        #expect(ThreadPRBadge(prs: [failed], live: true).freshUntil == .distantPast)
+    }
+
+    @Test func headerFamilyDependsOnSidebarRowsNotTranscriptActivity() {
+        let parent = RiverPilotThread(id: "t", title: "Build")
+        var child = RiverPilotThread(id: "c", title: "Child", status: .running, parent: parent.id)
+        func query(_ items: [Item]) -> ThreadFamilyQuery {
+            let snapshot = Snapshot(threads: [parent, child], items: items)
+            let host = HostState(id: "h", name: "Computer", online: true, lastSeen: Date(), snapshot: snapshot)
+            return ThreadFamilyQuery(key: ThreadKey(host: "h", thread: parent.id), hosts: [host], orderingHost: nil, preferredOrderingHost: nil, liveHosts: [host.id])
+        }
+        let working = query([])
+        #expect(working.resolve() == .working)
+        #expect(working == query([Item(id: "a", threadId: "t", kind: .approval, text: "", state: .pending)]))
+        child.status = .failed
+        let blocked = query([])
+        #expect(working != blocked && blocked.resolve() == .blocked)
+    }
+
+    @Test func collapsedWarpIncludesRequestsInFinishedBranchesOnlyWhenSelected() {
+        func row(_ id: String, parent: ThreadKey? = nil) -> ThreadRow {
+            ThreadRow(hostId: "h", hostName: "Computer", hostOnline: true, thread: RiverPilotThread(id: id, title: id),
+                      attention: .waiting, requestCount: 1, resolvedParentKey: parent)
+        }
+        let parent = row("parent")
+        var child = row("child", parent: parent.key)
+        child.thread.delegation = "finished"
+        let nested = row("nested", parent: child.key)
+        let sibling = row("sibling", parent: parent.key)
+        let rows = [parent, child, nested, sibling]
+        #expect(WarpActivity(rows: rows).requests == 2)
+        #expect(WarpActivity(rows: rows, selected: sibling.key).requests == 2)
+        #expect(WarpActivity(rows: rows, selected: nested.key).requests == 4)
+    }
+
+    @Test func headerAndRowSeparateWorkingFromTheRequestBadge() throws {
+        var thread = RiverPilotThread(id: "t", title: "Build", status: .running)
+        let item = Item(id: "a", threadId: "t", kind: .approval, text: "", state: .pending)
+        let snapshot = Snapshot(threads: [thread], items: [item, item], alerts: ["t": 1])
+        let host = HostState(id: "h", name: "Computer", online: true, lastSeen: Date(), snapshot: snapshot)
+        let row = try #require(ThreadGrouping.byWarp(hosts: [host]).first?.rows.first)
+        let counts = WarpActivity(rows: [row])
+        #expect(counts.working == 1 && counts.waiting == 0 && counts.requests == 1)
+        var cached = row
+        cached.live = false
+        #expect(WarpActivity(rows: [cached]).working == 0)
+        #expect(cached.mark.state == .running)
+        for source in [row, nil] {
+            let status = ThreadIndicators(thread: thread, row: source, snapshot: snapshot, silent: false)
+            #expect(status.mark.state == .running && status.requests == 1)
+            #expect(status.accessibilityLabel.contains("working"))
+            let offline = ThreadIndicators(thread: thread, row: source, snapshot: snapshot, silent: false, connection: "Computer offline")
+            #expect(offline.mark.shape == .ring && offline.requests == 1)
+            #expect(offline.accessibilityLabel.contains("offline"))
+        }
+        thread.status = .failed
+        #expect(ThreadIndicators(thread: thread, row: nil, snapshot: snapshot, silent: false).mark.state == .failed)
     }
 }

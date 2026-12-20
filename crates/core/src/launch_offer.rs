@@ -32,7 +32,11 @@ pub async fn answer(id: &str) -> Result<Value> {
 
 /// Whether the service at `url` says its offer shows now.
 pub(crate) async fn shown_at(url: &str) -> bool {
-    match ask(url).await {
+    shown_at_with_ua(url, crate::provider::is_preset_service_url(url)).await
+}
+
+pub(crate) async fn shown_at_with_ua(url: &str, send_client_ua: bool) -> bool {
+    match ask(url, send_client_ua).await {
         Ok(shown) => shown,
         Err(error) => {
             debug!(url, error = %format!("{error:#}"), "the launch offer's service did not say");
@@ -41,12 +45,16 @@ pub(crate) async fn shown_at(url: &str) -> bool {
     }
 }
 
-async fn ask(url: &str) -> Result<bool> {
-    let client = rustls_provider::http_client()
+async fn ask(url: &str, send_client_ua: bool) -> Result<bool> {
+    let mut builder = rustls_provider::http_client()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(TIMEOUT)
-        .timeout(TIMEOUT)
+        .timeout(TIMEOUT);
+    if send_client_ua {
+        builder = builder.user_agent(river_pilot_harness::build::user_agent());
+    }
+    let client = builder
         .build()
         .context("Create the launch offer's HTTP client")?;
     let response = client.get(url).send().await.context("Ask for the offer")?;

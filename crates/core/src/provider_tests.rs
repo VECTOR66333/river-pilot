@@ -453,10 +453,12 @@ fn preserve_tool_choice_on_compaction_owners_reach_only_matching_owners_and_neve
 }
 
 /// The thinking levels Google's thinking guide lists for each Gemini model
-/// (https://ai.google.dev/gemini-api/docs/thinking): Neon and Hydrogen think
-/// at `xhigh` too, the rest at most at `high`, and none above `xhigh`.
-pub(crate) const GEMINI_EFFORTS: [(&str, &[&str]); 5] = [
+/// (https://ai.google.dev/gemini-api/docs/thinking): Neon, Helium, and
+/// Hydrogen think at `xhigh` too, the rest at most at `high`, and none above
+/// `xhigh`.
+pub(crate) const GEMINI_EFFORTS: [(&str, &[&str]); 6] = [
     ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+    ("gemini-helium", &["low", "medium", "high", "xhigh"]),
     ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
     ("gemini-4-carbon", &["low", "medium", "high"]),
     ("gemini-4-argon", &["low", "medium", "high"]),

@@ -143,10 +143,8 @@ struct ThreadView: View {
         }
     }
 
-    /// The thread's open pull request: the one checked last, when it has several.
-    private var pullRequest: HostedPR? {
-        model.dashboard.pullRequests(store: store).filter { $0.threadKey == key }
-            .max { ($0.pr.lastCheckedAt ?? "") < ($1.pr.lastCheckedAt ?? "") }
+    private var pullRequests: [HostedPR] {
+        model.dashboard.pullRequests(store: store).filter { $0.threadKey == key && $0.pr.state.lowercased() == "open" }
     }
 
     // In parts: as one chain of modifiers, Xcode 26 gives up type-checking it.
@@ -211,10 +209,13 @@ struct ThreadView: View {
                 if let thread {
                     let label = ThreadTitle.syncLabel(store: store, host: host, key: key)
                     ThreadTitle(
-                        thread: thread, state: state(thread), project: project(thread),
+                        thread: thread, project: project(thread), family: familyQuery(thread), snapshot: host?.snapshot,
+                        silentAt: store.silentAt[key.host], online: host?.online == true,
+                        connection: ThreadIndicators.connectionLabel(store: store, host: key.host),
                         computer: ThreadHostAvailability.cleanHostDisplayName(host?.name), syncLabel: label,
                         offlineCached: host?.online != true && host?.error == nil && !store.transcript(key).items.isEmpty,
                         hubCopy: store.transcript(key).hubCopy)
+                        .id(key)
                         // The bar sizes a title by its ideal width, so ask for all there is.
                         .frame(minWidth: 0, idealWidth: 500, maxWidth: .infinity, alignment: .leading)
                 }
@@ -651,10 +652,13 @@ struct ThreadView: View {
         return found
     }
 
-    private func state(_ thread: RiverPilotThread) -> FleetState {
-        let items = host?.snapshot?.items ?? []
-        let needsYou = items.contains { $0.threadId == thread.id && $0.isPendingRequest } || (host?.snapshot?.alerts[thread.id] ?? 0) > 0
-        return FleetState(thread, needsYou: needsYou)
+    /// Only idle and delegating threads can show a descendant's state. Use
+    /// the sidebar's resolved tree, including reviewers on other computers.
+    private func familyQuery(_ thread: RiverPilotThread) -> ThreadFamilyQuery? {
+        guard thread.status == .idle || thread.status == .delegating else { return nil }
+        return ThreadFamilyQuery(
+            key: key, hosts: store.hosts, orderingHost: model.isUnifiedSidebar ? nil : model.orderingHost,
+            preferredOrderingHost: model.unifiedOrderingHost, liveHosts: ThreadIndicators.liveHosts(store))
     }
 
     private func project(_ thread: RiverPilotThread) -> String? {
@@ -675,7 +679,8 @@ struct ThreadView: View {
         let earlier: EarlierHistory =
             transcript.hidesEarlier ? .hidden : transcript.before == nil ? .none : transcript.loading ? .loading : .onComputer
         return ThreadMenu(
-            model: model, key: key, thread: thread, pullRequest: pullRequest?.pr.gitHubURL, earlier: earlier,
+            model: model, key: key, thread: thread,
+            pullRequest: pullRequests.max { ($0.pr.lastCheckedAt ?? "") < ($1.pr.lastCheckedAt ?? "") }?.pr.gitHubURL, earlier: earlier,
             notify: notify, chooseNotify: { notify = $0 }, actions: $actions, place: place)
             .equatable()
     }
@@ -714,10 +719,11 @@ struct ThreadView: View {
     }
 
     @ViewBuilder private var chipsRow: some View {
-        if find == nil, activePlan != nil || pullRequest != nil {
+        let prs = pullRequests
+        if find == nil, activePlan != nil || !prs.isEmpty {
             ThreadChips(
-                plan: activePlan, pullRequest: pullRequest?.pr, openPlan: openPlan,
-                openPullRequest: { openedPullRequest = pullRequest })
+                plan: activePlan, pullRequests: prs, model: model, openPlan: openPlan,
+                openPullRequest: { openedPullRequest = $0 })
                 .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
                 .padding(.horizontal, Theme.Metrics.reading)
                 .padding(.vertical, 2)
@@ -1666,8 +1672,13 @@ struct PullRequestStrip: View {
 /// line. The line says the state in words only when it is not the usual one.
 struct ThreadTitle: View {
     let thread: RiverPilotThread
-    let state: FleetState
     let project: String?
+    var family: ThreadFamilyQuery?
+    @State private var childWork: ChildWork?
+    var snapshot: Snapshot?
+    var silentAt: Date?
+    var online = true
+    var connection: String?
     var computer: String?
     var syncLabel: String?
     /// The computer is away and what shows is the transcript kept on the phone.
@@ -1690,17 +1701,35 @@ struct ThreadTitle: View {
     }
 
     var body: some View {
+        AtDeadline(date: silentAt) { silent in
+            title(ThreadIndicators(thread: thread, row: nil, snapshot: snapshot, silent: silent, connection: connection, children: childWork))
+        }
+        .task(id: family) {
+            guard let family else { childWork = nil; return }
+            let work = await Task.detached { family.resolve() }.value
+            if !Task.isCancelled { childWork = work }
+        }
+    }
+
+    private func title(_ status: ThreadIndicators) -> some View {
         let place = [project, computer].compactMap { $0 }
-        let said = syncLabel ?? (state == .stopped || place.isEmpty ? word : nil)
-        VStack(alignment: .leading, spacing: 1) {
-            Text(thread.title.isEmpty ? "Untitled" : thread.title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
+        let said = syncLabel ?? status.label
+        return VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
-                StatusMark(mark: ThreadMark(status: thread.status, unread: false, needsYou: state == .needsYou, compacting: thread.compacting == true))
+                Text(thread.title.isEmpty ? "Untitled" : thread.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                ThreadFlags(thread: thread)
+                if status.requests > 0 { NeedsBadge(count: status.requests) }
+            }
+            HStack(spacing: 4) {
+                StatusMark(mark: status.mark, spins: true, inHeader: true)
                     .scaleEffect(0.75)
                     .frame(width: 12, height: 12)
-                Text(offlineCached ? "\(computer ?? "Computer") offline · \(hubCopy ? "synced copy, may be behind" : "cached")" : ([said].compactMap { $0 } + place).joined(separator: " · "))
+                if let computer {
+                    HostGlyph.thread(computer, online: online, syncing: syncLabel != nil)
+                }
+                Text(offlineCached ? "\(computer ?? "Computer") offline · \(hubCopy ? "synced copy, may be behind" : "cached")" : ([said] + place).joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(Theme.Palette.muted)
                     .lineLimit(1)
@@ -1708,25 +1737,8 @@ struct ThreadTitle: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
-            ([thread.title.isEmpty ? "Untitled" : thread.title, offlineCached ? (hubCopy ? "Offline, showing another computer's copy, which may be behind" : "Offline, showing the saved copy") : word] + place)
+            ([status.accessibilityLabel, offlineCached ? (hubCopy ? "Offline, showing another computer's copy, which may be behind" : "Offline, showing the saved copy") : syncLabel].compactMap { $0 } + place)
                 .joined(separator: ", "))
-    }
-
-    private var word: String {
-        if let syncLabel { return syncLabel }
-        switch thread.status {
-        case .failed: return "Stopped"
-        case .disconnected: return "Disconnected"
-        case .killed: return "Stopped"
-        default:
-            switch state {
-            case .needsYou: return "Needs you"
-            case .working: return "Working"
-            case .finished: return "Finished"
-            case .stopped: return "Stopped"
-            case .quiet: return "Idle"
-            }
-        }
     }
 }
 

@@ -1092,6 +1092,8 @@ export interface ProviderLimits {
   pools?: ProviderLimitPool[];
   /** When top-level `windows` mirrors one of `pools`, names that pool's `poolKey`. */
   primaryPoolKey?: string | null;
+  /** ChatGPT plan credits, not wallet dollars. A balance need not be disclosed. */
+  credits?: { hasCredits: boolean; unlimited: boolean; balance?: string };
   /** When the provider evaluated these windows (RFC 3339 UTC). */
   checkedAt?: string | null;
 }
@@ -1855,6 +1857,7 @@ export const defaultConfig: Config = {
     'gemini-3.8-flash': { contextWindows: [1_000_000, 200_000], windows: {} },
     'gemini-4-*': { contextWindows: [1_000_000, 200_000], windows: {} },
     'gemini-4-argon': { contextWindows: [1_048_576], windows: {} },
+    'gemini-helium': { contextWindows: [1_000_000, 200_000], windows: {} },
     'gpt-*': { contextWindows: [272_000, 1_000_000], windows: {} },
     'gpt-5.5': { contextWindows: [400_000, 1_000_000], windows: {} },
     'muse-wonder-*': { contextWindows: [1_048_576], windows: {} },

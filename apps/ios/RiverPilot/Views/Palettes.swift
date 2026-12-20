@@ -171,6 +171,29 @@ extension EnvironmentValues {
 }
 
 extension Theme {
+    /// The desktop uses its text colour for the arc and the Mac palette
+    /// for a default iPhone. The sidebar alone overrides warning marks.
+    static let threadInk = threadColor { palette, dark in
+        switch palette {
+        case .standard, .clearwater: dark ? 0xededef : 0x17191c
+        case .riverPilot: dark ? 0xe5e5e5 : 0x262626
+        case .sakura: dark ? 0xfdf4f8 : 0x3b2030
+        case .genesis: dark ? 0xffe6c4 : 0x0c0618
+        }
+    }
+    static let threadMuted = threadColor { $0.colors(dark: $1)?.muted ?? ($1 ? 0xb8bbc2 : 0x4d535c) }
+    static let threadSubtle = threadColor { $0.colors(dark: $1)?.subtle ?? ($1 ? 0xa3a7b0 : 0x5a606a) }
+    static let threadWarning = threadColor { palette, dark in
+        palette == .genesis ? (dark ? 0xff3d2e : 0xd10f1f) : (dark ? 0xeeb02e : 0xb07200)
+    }
+
+    private nonisolated static func threadColor(_ value: @escaping @Sendable (PaletteID, Bool) -> UInt32) -> Color {
+        Color(uiColor: UIColor { traits in
+            let hex = value(traits.palette, traits.userInterfaceStyle == .dark)
+            return UIColor(red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+        })
+    }
+
     /// A colour that follows the theme, or `standard`, the phone's own, under the default one.
     nonisolated static func themed(_ role: PaletteRole, _ standard: UIColor) -> Color {
         Color(uiColor: UIColor { traits in

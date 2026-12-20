@@ -264,6 +264,7 @@ export function Settings({
   const searching = searchTerms(filter).length > 0;
   const searchBox = useRef<HTMLInputElement>(null);
   const body = useRef<HTMLDivElement>(null);
+  const [providerTools, setProviderTools] = useState<HTMLDivElement | null>(null);
   const results = useSettingsSearch(body, filter);
   // A group to scroll to once its page shows: one a search result's heading
   // opens, or a deep-link target when Settings opens there.
@@ -614,6 +615,9 @@ export function Settings({
         <div className="settings-main">
           <div className="settings-head">
             <h3>{searching ? 'Search results' : LABELS[section]}</h3>
+            {!searching && section === 'endpoints' && (
+              <div className="provider-tools" ref={setProviderTools} />
+            )}
             <button type="button" aria-label="Close settings" onClick={leave}>
               ×
             </button>
@@ -1168,6 +1172,7 @@ export function Settings({
             {shown('endpoints') && (
               <SettingsPage {...page('endpoints')} reveal={reveal}>
                 <ProviderSettings
+                  toolbar={providerTools}
                   initialProvider={
                     typeof initial === 'object' && initial.page === 'endpoints'
                       ? initial.providerId

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AttachState } from '../src/HostChip';
 import { hostsSnapshot, isHostRefusal, setHostsForTest } from '../src/hosts';
 import { OfflineHosts } from '../src/OfflineHosts';
+import { trackInputModality } from '../src/inputModality';
 import { StatusBar } from '../src/StatusBar';
 import { ThreadNotice } from '../src/ThreadNotice';
 import { shouldStartupPrefetch } from '../src/transcripts';
@@ -89,6 +90,34 @@ it("opens the Status board's host table from the status-bar host, and closes on 
   });
   expect(popover()).toBeNull();
   expect(document.activeElement).toBe(chip());
+});
+
+it('opens by pointer without choosing an action and lets the keyboard enter from either end', () => {
+  const stop = trackInputModality();
+  try {
+    renderBar();
+    for (const key of ['ArrowUp', 'ArrowDown']) {
+      act(() => {
+        chip().dispatchEvent(new Event('pointerdown', { bubbles: true }));
+        chip().click();
+      });
+      expect(document.activeElement).toBe(popover());
+      const actions = popover()!.querySelectorAll('[role="menuitem"]');
+      act(() => {
+        popover()!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      });
+      expect(document.activeElement).toBe(actions[key === 'ArrowDown' ? 0 : actions.length - 1]);
+      act(() => {
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        );
+      });
+      expect(document.activeElement).toBe(chip());
+    }
+  } finally {
+    stop();
+    delete document.documentElement.dataset.input;
+  }
 });
 
 it('leaves focus alone when it had already left the popover, so an unpinned bar can hide', () => {
@@ -176,11 +205,7 @@ it('shows live remote VM migration progress in StatusBar popover and ThreadNotic
 
   act(() => {
     root.render(
-      <ThreadNotice
-        thread={threads[1]}
-        save={vi.fn(async () => threads[1])}
-        fail={vi.fn()}
-      />,
+      <ThreadNotice thread={threads[1]} save={vi.fn(async () => threads[1])} fail={vi.fn()} />,
     );
   });
   const notice = container.querySelector<HTMLElement>('.thread-notice[data-kind="migrating"]');
@@ -188,7 +213,7 @@ it('shows live remote VM migration progress in StatusBar popover and ThreadNotic
   expect(notice!.textContent).toContain('Migrating vm-1 to River Pilot — Linking tool captures');
   expect(notice!.textContent).toContain('47%');
   expect(notice!.textContent).toContain('146,450 / 311,614 files');
-  expect(notice!.textContent).toContain("Why it’s taking a moment:");
+  expect(notice!.textContent).toContain('Why it’s taking a moment:');
   expect(notice!.textContent).toContain('16.4 GB database');
   const bar = notice!.querySelector('[role="progressbar"]');
   expect(bar?.getAttribute('aria-valuenow')).toBe('47');
@@ -202,17 +227,14 @@ it('shows clean needs-update notice on a thread whose host needs River Pilot ins
         id: 'vm',
         name: 'vm-1',
         state: 'incompatible',
-        error: 'River Pilot is not installed on vm-1 yet — waiting for it to upgrade, or click Update to install it.',
+        error:
+          'River Pilot is not installed on vm-1 yet — waiting for it to upgrade, or click Update to install it.',
       },
     ],
   });
   act(() => {
     root.render(
-      <ThreadNotice
-        thread={threads[1]}
-        save={vi.fn(async () => threads[1])}
-        fail={vi.fn()}
-      />,
+      <ThreadNotice thread={threads[1]} save={vi.fn(async () => threads[1])} fail={vi.fn()} />,
     );
   });
   const notice = container.querySelector<HTMLElement>('.thread-notice[data-kind="incompatible"]');
@@ -242,11 +264,7 @@ it('distinguishes refused hosts from needs-update hosts and guards invalid times
   // Refused hosts must NOT show the "needs a River Pilot update" banner above threads!
   act(() => {
     root.render(
-      <ThreadNotice
-        thread={threads[1]}
-        save={vi.fn(async () => threads[1])}
-        fail={vi.fn()}
-      />,
+      <ThreadNotice thread={threads[1]} save={vi.fn(async () => threads[1])} fail={vi.fn()} />,
     );
   });
   expect(container.querySelector('.thread-notice[data-kind="incompatible"]')).toBeNull();
@@ -259,7 +277,8 @@ it('distinguishes refused hosts from needs-update hosts and guards invalid times
     state: 'incompatible' as const,
     shared: true,
     needsUpdate: true,
-    error: 'River Pilot is not installed on vm-1 yet — waiting for it to upgrade, or click Update to install it.',
+    error:
+      'River Pilot is not installed on vm-1 yet — waiting for it to upgrade, or click Update to install it.',
   };
   expect(isHostRefusal(missingShared, true)).toBe(false);
   setHostsForTest({
@@ -269,11 +288,7 @@ it('distinguishes refused hosts from needs-update hosts and guards invalid times
   });
   act(() => {
     root.render(
-      <ThreadNotice
-        thread={threads[1]}
-        save={vi.fn(async () => threads[1])}
-        fail={vi.fn()}
-      />,
+      <ThreadNotice thread={threads[1]} save={vi.fn(async () => threads[1])} fail={vi.fn()} />,
     );
   });
   const sharedMissingNotice = container.querySelector<HTMLElement>(
@@ -367,11 +382,7 @@ it('distinguishes refused hosts from needs-update hosts and guards invalid times
   });
   act(() => {
     root.render(
-      <ThreadNotice
-        thread={threads[1]}
-        save={vi.fn(async () => threads[1])}
-        fail={vi.fn()}
-      />,
+      <ThreadNotice thread={threads[1]} save={vi.fn(async () => threads[1])} fail={vi.fn()} />,
     );
   });
   const mig = container.querySelector<HTMLElement>('.thread-notice[data-kind="migrating"]');

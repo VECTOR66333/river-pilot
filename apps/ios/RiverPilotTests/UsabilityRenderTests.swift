@@ -15,16 +15,16 @@ struct UsabilityRenderTests {
             VStack(alignment: .leading, spacing: 16) {
                 ThreadTitle(
                     thread: RiverPilotThread(id: "a", title: "Refund rounding bug", lastUsedAt: Date().ISO8601Format(), status: .idle),
-                    state: .quiet, project: "Payments")
+                    project: "Payments")
                 ThreadTitle(
                     thread: RiverPilotThread(id: "b", title: "Profile cold start", lastUsedAt: Date().ISO8601Format(), status: .running, runningTools: ["bash"]),
-                    state: .working, project: "Infra", syncLabel: "Syncing…")
+                    project: "Infra", syncLabel: "Syncing…")
                 ThreadTitle(
                     thread: RiverPilotThread(id: "c", title: "Reconcile ledger exports", lastUsedAt: Date().ISO8601Format(), status: .idle),
-                    state: .quiet, project: nil, syncLabel: "Resyncing…")
+                    project: nil, syncLabel: "Resyncing…")
                 ThreadTitle(
                     thread: RiverPilotThread(id: "d", title: "Deploy canary", lastUsedAt: Date().ISO8601Format(), status: .failed),
-                    state: .stopped, project: "Release", syncLabel: "Sync error")
+                    project: "Release", syncLabel: "Sync error")
             }
             .padding()
         }
