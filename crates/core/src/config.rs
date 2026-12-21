@@ -78,6 +78,10 @@ pub struct Config {
     /// reads both.
     #[serde(skip_deserializing)]
     pub chat_tables: ChatTables,
+    /// Chat bidi layout from `chat-direction.toml`: separate from older
+    /// strict config readers, and independent of application chrome.
+    #[serde(skip_deserializing)]
+    pub chat_direction: ChatDirection,
     /// What the window's title bar shows, from `title-bar.toml`: its own
     /// file, so builds that reject unknown keys in `config.toml` still read
     /// the rest after a rollback.
@@ -1168,6 +1172,24 @@ impl Default for ChatTables {
 
 impl_side_file!(ChatTables, "chat-tables.toml", "chat tables");
 
+/// Base direction of prose and editable text in chat, never application
+/// chrome. Technical runs keep LTR direction and their own bidi isolation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChatDirection {
+    pub mode: ChatTextDirection,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatTextDirection {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+impl_side_file!(ChatDirection, "chat-direction.toml", "chat text direction");
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct TitleBar {
@@ -1736,6 +1758,7 @@ impl Default for Config {
             editor: Editor::default(),
             chat: Chat::default(),
             chat_tables: ChatTables::default(),
+            chat_direction: ChatDirection::default(),
             title_bar: TitleBar::default(),
             sidebar: Sidebar::default(),
             sidebar_tabs: SidebarTabs::default(),
@@ -2275,6 +2298,7 @@ fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.composer = Composer::load(path)?;
     config.chat = Chat::load(path)?;
     config.chat_tables = ChatTables::load(path)?;
+    config.chat_direction = ChatDirection::load(path)?;
     config.title_bar = TitleBar::load(path)?;
     config.sidebar = Sidebar::load(path)?;
     config.sidebar_tabs = SidebarTabs::load(path)?;
@@ -2359,6 +2383,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("telemetry");
     root.remove("composer");
     root.remove("chat");
+    root.remove("chatDirection");
     root.remove("chatTables");
     root.remove("titleBar");
     root.remove("sidebar");
@@ -4374,6 +4399,7 @@ impl WatchedSettings {
                 Composer::path(path),
                 Chat::path(path),
                 ChatTables::path(path),
+                ChatDirection::path(path),
                 TitleBar::path(path),
                 Sidebar::path(path),
                 SidebarTabs::path(path),
@@ -5264,6 +5290,7 @@ fn patch_locked(
         ),
         ("updates", Updates::path, Updates::patch),
         ("chat", Chat::path, Chat::patch),
+        ("chatDirection", ChatDirection::path, ChatDirection::patch),
         ("chatTables", ChatTables::path, ChatTables::patch),
         ("titleBar", TitleBar::path, TitleBar::patch),
         ("sidebar", Sidebar::path, Sidebar::patch),

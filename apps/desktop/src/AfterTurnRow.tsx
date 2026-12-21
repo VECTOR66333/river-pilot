@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { act } from './api';
 import { imeKey } from './keys';
 import { MentionTextarea } from './MentionTextarea';
@@ -15,6 +15,7 @@ import {
 } from './attachmentReferences';
 import { findLinkedFile } from './linkedFiles';
 import type { PendingSend } from './outbox';
+import { ChatTextDirection } from './chatTypography';
 import type { Action, Attachment, QueuedMessage, Thread } from './types';
 
 /** A message as an edit leaves it. */
@@ -55,6 +56,7 @@ export function AfterTurnRow({
   takeFocus?: boolean;
 }) {
   const [editing, setEditing] = useState<boolean>();
+  const direction = useContext(ChatTextDirection);
   const [draft, setDraft] = useState(message.item.text);
   // A save on its way, which may yet be refused: its text and the files it leaves.
   const [saved, setSaved] = useState<Edited>();
@@ -199,7 +201,7 @@ export function AfterTurnRow({
     </button>
   );
   return (
-    <li data-after-turn-id={request}>
+    <li data-after-turn-id={request} dir={direction}>
       <span className="after-turn-label">After this turn</span>
       {open && leaving === undefined ? (
         <>

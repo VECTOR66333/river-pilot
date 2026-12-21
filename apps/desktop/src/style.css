@@ -1947,6 +1947,44 @@ nav {
   overflow-wrap: anywhere;
   font-size: var(--font-reading);
 }
+
+/* Chat direction belongs to user content, never the application's chrome. */
+.markdown[dir='rtl'],
+[dir='rtl'] .markdown,
+.message[dir='rtl'] .user-text {
+  direction: rtl;
+  text-align: start;
+}
+/* A bidi isolate keeps embedded English and punctuation with their own run. */
+.markdown a,
+.markdown code,
+.markdown :is(pre, table, kbd, samp, var),
+.message[dir] .attachments,
+.message[dir] :is(.message-reference, .message-from),
+.mention-overlay :is(.mention, .attachment) {
+  unicode-bidi: isolate;
+}
+.markdown :is(code, pre, table, kbd, samp, var) {
+  direction: ltr;
+}
+.markdown :is(code, pre) {
+  text-align: left;
+}
+/* Thread/file labels are technical runs even inside a Persian sentence. */
+.mention-overlay :is(.mention, .attachment) {
+  direction: ltr;
+}
+.mention-input[dir='rtl'] textarea,
+.new-thread-bar textarea[dir='rtl'] {
+  text-align: start;
+}
+.message.peer[dir] :is(.trace, .peer-reply-header) {
+  direction: ltr;
+}
+/* Card and answer controls follow the window, not the message's language. */
+.message[dir='rtl'] .markdown :is(button, input) {
+  direction: ltr;
+}
 .markdown h1 {
   font-size: 24px;
   line-height: 1.35;

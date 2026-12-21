@@ -69,8 +69,10 @@ export function NewThreadBar({
   start,
   fail,
   autoFocus = true,
+  direction = 'ltr',
 }: {
   autoFocus?: boolean;
+  direction?: 'ltr' | 'rtl';
   /** Starts a thread with `prompt` as its first message; false when no thread was started. */
   start(prompt: string): Promise<boolean>;
   fail(error: unknown): void;
@@ -97,6 +99,8 @@ export function NewThreadBar({
       }}
     >
       <textarea
+        dir={direction}
+        className={direction === 'rtl' ? 'chat-rtl' : undefined}
         ref={box}
         aria-label="Message"
         placeholder="Tell your agent what to do…"

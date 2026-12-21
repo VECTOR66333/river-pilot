@@ -150,6 +150,38 @@ it('saves chat and editor font sizes independently', async () => {
   });
 });
 
+it('persists the selected chat text direction through the shared config update path', async () => {
+  let save!: () => void;
+  vi.mocked(action).mockReturnValue(
+    new Promise<void>((resolve) => {
+      save = resolve;
+    }),
+  );
+  await renderSettings(defaultConfig);
+  await go('Appearance');
+  const select = [...container.querySelectorAll('label')]
+    .find((label) => label.textContent?.includes('Chat text direction'))!
+    .querySelector('select')!;
+  expect(select.value).toBe('ltr');
+  expect(Array.from(select.options).map((option) => option.value)).toEqual(['ltr', 'rtl']);
+  await act(async () => {
+    select.value = 'rtl';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { chatDirection: { mode: 'rtl' } },
+  });
+  await expect.poll(() => select.value).toBe('rtl');
+  await act(async () => save());
+  // The saved config arrives after the daemon's patch request completes.
+  await renderSettings({ ...defaultConfig, chatDirection: { mode: 'rtl' } });
+  const saved = [...container.querySelectorAll('label')]
+    .find((label) => label.textContent?.includes('Chat text direction'))!
+    .querySelector('select')!;
+  expect(saved.value).toBe('rtl');
+});
+
 it('keeps the latest report over the message box as a choice of this device, not of the host', async () => {
   await go('Appearance');
   const toggle = input('Keep the latest report over the message box');

@@ -6385,7 +6385,12 @@ export function App() {
             />
           ) : (
             <div className="welcome" data-tauri-drag-region="deep">
-              <NewThreadBar start={startThread} fail={fail} autoFocus={autoFocusChat} />
+              <NewThreadBar
+                start={startThread}
+                fail={fail}
+                autoFocus={autoFocusChat}
+                direction={config.chatDirection?.mode ?? 'ltr'}
+              />
             </div>
           )}
         </RenderFailure>

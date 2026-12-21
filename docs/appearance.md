@@ -274,6 +274,22 @@ with live reload. An attached desktop uses its daemon's settings. Older builds
 ignore the separate file on rollback; a desktop attached to a daemon without
 chat-font support keeps the original 14 px chat text and hides the control.
 
+## Chat text direction
+
+**Settings → Appearance → Text → Chat text direction** sets chat prose and
+the message box to **Left to right** (the default) or **Right to left**. The
+choice applies immediately through the normal live config reload and persists
+on restart. It does not mirror the sidebar, navigation, or other application
+controls. Persian and Arabic text align and flow right to left; code, tables,
+links, and attachment labels remain LTR with bidi isolation, so technical runs
+stay usable inside mixed-language paragraphs.
+
+The setting is saved as `mode = "ltr"` or `mode = "rtl"` in
+`chat-direction.toml` beside `config.toml`. It is separate because older
+builds strictly reject unknown keys in `chat.toml`; rolling back keeps the
+configuration readable. A desktop attached to a daemon without this setting
+hides the control and keeps the existing LTR behavior.
+
 ## Full-width tables
 
 Chat text sits in a column at most 760 px wide, so a wide table scrolls

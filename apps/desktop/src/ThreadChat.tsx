@@ -56,7 +56,7 @@ import {
   useDraftSuggestion,
   useDraftSuggestionDebug,
 } from './draftSuggestion';
-import { ChatFontSize } from './chatTypography';
+import { ChatTextDirection, ChatTypography } from './chatTypography';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { PeerExchange, PeerMessage } from './PeerMessage';
 import { copyRichSelection } from './richCopy';
@@ -654,6 +654,7 @@ export function ThreadChat({
     autoFocus && focused && !pendingApprovals.length && !revealsDocked,
   );
   const chatFontSize = config.chat?.fontSize ?? 14;
+  const chatDirection = config.chatDirection?.mode ?? 'ltr';
   useGrowWithText(composer, draft, chatFontSize);
   const sendKey = label(config, 'send');
   const afterTurnKey = label(config, 'send_after_turn');
@@ -1708,7 +1709,7 @@ export function ThreadChat({
   ]);
 
   return (
-    <ChatFontSize value={chatFontSize}>
+    <ChatTypography fontSize={chatFontSize} direction={chatDirection}>
       <ThreadHeader thread={thread} details={details} detailsError={detailsError} />
       <ThreadNotice thread={thread} stale={history.stale} save={save} fail={fail} />
       {showAlertBanner && <ThreadAlertBanner alerts={openAlerts} onJump={jumpToItem} fail={fail} />}
@@ -2476,7 +2477,7 @@ export function ThreadChat({
           </div>
         </div>
       </div>
-    </ChatFontSize>
+    </ChatTypography>
   );
 }
 
@@ -2625,6 +2626,7 @@ export const Transcript = memo(function Transcript({
   const liveTasks = busy
     ? entries.findLast((entry) => entry.kind === 'assistant' && hasTaskList(entry.text))?.id
     : undefined;
+  const direction = useContext(ChatTextDirection);
   const rows: (Item | CollapsedSpan)[] = listed
     ? withSends(
         answersLast(listed.filter((row) => row.kind === 'collapsed' || visible(row))),
@@ -2752,7 +2754,7 @@ export const Transcript = memo(function Transcript({
         ) : entry.kind === 'approval' ? (
           <p className="muted">{entry.text}</p>
         ) : (
-          <div className="markdown">
+          <div className="markdown" dir={direction}>
             <LiveTasks.Provider value={entry.id === liveTasks}>
               <Markdown
                 text={entry.text}
@@ -2950,6 +2952,7 @@ function CollapsedEntry({
   fail: ThreadProps['fail'];
   fork: ThreadProps['fork'];
 }) {
+  const direction = useContext(ChatTextDirection);
   if (entry.kind === 'peers') {
     return <PeerMessage row={entry} cwd={cwd} openDocument={openDocument} fail={fail} />;
   }
@@ -3003,7 +3006,7 @@ function CollapsedEntry({
           </span>
         </div>
       )}
-      <div className="markdown">
+      <div className="markdown" dir={direction}>
         <LiveTasks.Provider value={entry.id === liveTasks}>
           <Markdown
             text={entry.text}
@@ -3223,6 +3226,7 @@ const NoticeMessage = memo(function NoticeMessage({
   // While River Pilot has no model it can use, an error setting one up answers
   // points at that setup.
   const setup = useContext(ProviderSetup);
+  const direction = useContext(ChatTextDirection);
   return (
     <article className={`message ${error ? 'error' : 'recovery'}`} data-item-id={item.id}>
       <details className="trace" onToggle={(event) => setExpanded(event.currentTarget.open)}>
@@ -3249,7 +3253,7 @@ const NoticeMessage = memo(function NoticeMessage({
             {error ? (
               <pre className="error-detail">{error.detail}</pre>
             ) : (
-              <div className="markdown">
+              <div className="markdown" dir={direction}>
                 <Markdown text={item.text} at={item.at} cwd={cwd} openDocument={openDocument} />
               </div>
             )}
@@ -3415,6 +3419,7 @@ export const UserMessage = memo(function UserMessage({
   fork?: ThreadProps['fork'];
 }) {
   const show = useContext(ShowTranscriptItem);
+  const direction = useContext(ChatTextDirection);
   const references = useContext(ThreadRepositories);
   const message = messageOf(item);
   const pageReply = message.type === 'text' ? message.page : undefined;
@@ -3483,6 +3488,7 @@ export const UserMessage = memo(function UserMessage({
     !item.attachments?.length;
   return (
     <article
+      dir={direction}
       className={`message ${item.from ? 'peer' : 'user'}${answers?.length ? ' answer' : ''}${sendState ? ' pending-submission' : ''}`}
       data-item-id={item.id}
       data-anchor-id={unwritten ? question?.id : undefined}

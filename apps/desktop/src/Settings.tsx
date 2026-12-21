@@ -909,6 +909,24 @@ export function Settings({
                         <p className="muted">
                           Messages and the message box only; the rest of the window keeps its size.
                         </p>
+                        {config.chatDirection && (
+                          <label>
+                            <span>Chat text direction</span>
+                            <select
+                              aria-label="Chat text direction"
+                              data-search="chatDirection.mode rtl ltr right-to-left bidirectional bidi"
+                              value={String(
+                                edits.get('chatDirection.mode')?.value ?? config.chatDirection.mode,
+                              )}
+                              onChange={(event) => {
+                                void set(['chatDirection', 'mode'], event.target.value);
+                              }}
+                            >
+                              <option value="ltr">Left to right (default)</option>
+                              <option value="rtl">Right to left</option>
+                            </select>
+                          </label>
+                        )}
                         {config.chatTables && (
                           <ChoiceTiles
                             label="Tables in a reply"

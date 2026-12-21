@@ -20,7 +20,7 @@ import {
 import { isUploading, withSettledUploads } from './attachmentReferences';
 import { PictureThumbnail } from './PictureThumbnail';
 
-import { ChatFontSize } from './chatTypography';
+import { ChatFontSize, ChatTextDirection } from './chatTypography';
 
 type Props = Omit<
   ComponentProps<'textarea'>,
@@ -99,6 +99,7 @@ export function MentionTextarea({
   ...props
 }: Props) {
   const fontSize = useContext(ChatFontSize);
+  const direction = useContext(ChatTextDirection);
   const view = useMemo(() => composerText(value), [value]);
   const input = useRef<HTMLTextAreaElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
@@ -362,7 +363,7 @@ export function MentionTextarea({
   parts.push(view.shown.slice(last));
 
   return (
-    <div className="mention-input">
+    <div className="mention-input" dir={direction}>
       <textarea
         {...props}
         ref={input}

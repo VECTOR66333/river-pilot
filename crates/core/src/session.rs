@@ -2862,6 +2862,7 @@ const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
     "layout",
     "editor",
     "chat",
+    "chatDirection",
     "chatTables",
     "titleBar",
     "sidebar",

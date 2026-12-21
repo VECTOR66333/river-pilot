@@ -1481,6 +1481,8 @@ export interface Config {
   chat?: { fontSize: number };
   /** Absent on older daemons: keep tables in the text column and do not offer the setting. */
   chatTables?: { fullWidth: boolean };
+  /** Absent on older daemons: keep LTR chat prose and do not offer the setting. */
+  chatDirection?: { mode: 'ltr' | 'rtl' };
   /** Absent on older daemons: name the warp ahead of the title and do not offer the setting. */
   titleBar?: { warpName: boolean };
   /**
@@ -1867,6 +1869,7 @@ export const defaultConfig: Config = {
   editor: { fontSize: 11, lineHeight: 1.1 },
   chat: { fontSize: 14 },
   chatTables: { fullWidth: true },
+  chatDirection: { mode: 'ltr' },
   titleBar: { warpName: true },
   sidebar: { foldIdle: true },
   sidebarTabs: { needsYou: false },

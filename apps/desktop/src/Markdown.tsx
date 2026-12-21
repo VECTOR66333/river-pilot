@@ -234,15 +234,22 @@ function MarkdownCode({ children, className, node }: ComponentProps<'code'> & Ex
   if (language === 'math')
     return <Tex tex={text} display={/\bmath-display\b/.test(className ?? '')} />;
   if (language) return <HighlightedCode text={text} language={language} className={className} />;
-  if (insideLink || !inline) return <code className={className}>{children}</code>;
+  if (insideLink || !inline)
+    return (
+      <code dir="ltr" className={className}>
+        {children}
+      </code>
+    );
 
   const matched = resolveInlineFileReference(text, basenames);
   return matched ? (
     <PathChip href={matched.href} visibleText={text}>
-      <code>{children}</code>
+      <code dir="ltr">{children}</code>
     </PathChip>
   ) : (
-    <code className={className}>{children}</code>
+    <code dir="ltr" className={className}>
+      {children}
+    </code>
   );
 }
 
@@ -313,7 +320,9 @@ const HighlightedCode = memo(function HighlightedCode({
   const current = result?.text === text && result.language === language ? result : undefined;
   return (
     <>
-      <code className={className}>{current?.content ?? text}</code>
+      <code dir="ltr" className={className}>
+        {current?.content ?? text}
+      </code>
       {current?.error && <span role="alert">{current.error}</span>}
     </>
   );
@@ -472,6 +481,7 @@ function WebLink({
     <>
       <a
         ref={anchorRef}
+        dir="ltr"
         href={href}
         draggable={false}
         className={className}
@@ -1436,7 +1446,7 @@ function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
   }
 
   return (
-    <div className="markdown-code-block" ref={block}>
+    <div dir="ltr" className="markdown-code-block" ref={block}>
       {diagram !== undefined ? (
         <MermaidDiagram text={diagram} />
       ) : math !== undefined ? (
