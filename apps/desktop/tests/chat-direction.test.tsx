@@ -78,7 +78,9 @@ it.each(['ltr', 'rtl'] as const)(
         </ChatTextDirection>,
       ),
     );
-    expect(container.querySelector('.message.user')?.getAttribute('dir')).toBe(direction);
+    const user = container.querySelector<HTMLElement>('.message.user')!;
+    expect(user.getAttribute('dir')).toBe(direction);
+    expect(getComputedStyle(user).alignItems).toBe(direction === 'rtl' ? 'flex-start' : 'flex-end');
     expect(container.querySelector('.mention-input')?.getAttribute('dir')).toBe(direction);
     const pre = container.querySelector<HTMLElement>('pre')!;
     const codeBlock = pre.parentElement!;
@@ -108,6 +110,9 @@ it('switches existing prose live without reversing application chrome', async ()
     ),
   );
   expect(container.querySelector('.message.user')?.getAttribute('dir')).toBe('rtl');
+  expect(getComputedStyle(container.querySelector<HTMLElement>('.message.user')!).alignItems).toBe(
+    'flex-start',
+  );
   expect(container.querySelector('.mention-input')?.getAttribute('dir')).toBe('rtl');
   expect(container.querySelector('code')?.getAttribute('dir')).toBe('ltr');
   expect(container.querySelector('a')?.getAttribute('dir')).toBe('ltr');

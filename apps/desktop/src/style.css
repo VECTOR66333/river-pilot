@@ -1955,6 +1955,10 @@ nav {
   direction: rtl;
   text-align: start;
 }
+/* Keep sent bubbles on the right; this does not mirror application chrome. */
+.message.user[dir='rtl'] {
+  align-items: flex-start;
+}
 /* A bidi isolate keeps embedded English and punctuation with their own run. */
 .markdown a,
 .markdown code,
