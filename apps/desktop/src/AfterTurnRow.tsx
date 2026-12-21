@@ -201,7 +201,7 @@ export function AfterTurnRow({
     </button>
   );
   return (
-    <li data-after-turn-id={request} dir={direction}>
+    <li data-after-turn-id={request}>
       <span className="after-turn-label">After this turn</span>
       {open && leaving === undefined ? (
         <>
@@ -237,7 +237,7 @@ export function AfterTurnRow({
         </>
       ) : (
         <>
-          <span className="after-turn-text">
+          <span className="after-turn-text" dir={direction}>
             {plainText(text) || files.map((file) => file.name).join(', ')}
           </span>
           {actionable && (

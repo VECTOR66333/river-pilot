@@ -1959,19 +1959,21 @@ nav {
 .markdown a,
 .markdown code,
 .markdown :is(pre, table, kbd, samp, var),
-.message[dir] .attachments,
+.message[dir] .message-attachments,
 .message[dir] :is(.message-reference, .message-from),
-.mention-overlay :is(.mention, .attachment) {
+.mention-overlay :is(.composer-mention, .composer-attachment) {
   unicode-bidi: isolate;
 }
-.markdown :is(code, pre, table, kbd, samp, var) {
+.markdown a,
+.markdown :is(code, pre, table, kbd, samp, var),
+.message[dir] :is(.message-attachments, .message-reference, .message-from) {
   direction: ltr;
 }
 .markdown :is(code, pre) {
   text-align: left;
 }
 /* Thread/file labels are technical runs even inside a Persian sentence. */
-.mention-overlay :is(.mention, .attachment) {
+.mention-overlay :is(.composer-mention, .composer-attachment) {
   direction: ltr;
 }
 .mention-input[dir='rtl'] textarea,
