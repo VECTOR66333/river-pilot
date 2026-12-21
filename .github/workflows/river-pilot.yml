@@ -932,6 +932,18 @@ jobs:
           pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir "$env:RUNNER_TEMP\river-pilot-windows-check"
           if ($LASTEXITCODE -ne 0) { throw "windows-smoke-test.ps1 failed" }
 
+      # Temporary build-only branch: expose this exact local-candidate build
+      # without enabling any signing or publication job.
+      - name: Share the unsigned RTL Windows candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-rtl-windows-x86_64
+          path: |
+            ${{ runner.temp }}/river-pilot-windows-check/River-Pilot-windows-x86_64-setup.exe
+            ${{ runner.temp }}/river-pilot-windows-check/River-Pilot-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 3
+
   # The Windows x86_64 desktop installers (NSIS .exe, WiX .msi), portable .zip,
   # and updater .tar.gz. Advisory: if it fails, macOS and Linux releases still
   # publish without blocking. Runs with `contents: read` only (zero OIDC or
